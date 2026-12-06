@@ -1,0 +1,11 @@
+@Listen.Api_HostAddress = http://localhost:5085
+
+GET {{Listen.Api_HostAddress}}/openapi/v1.json
+Accept: application/json
+
+###
+
+GET {{Listen.Api_HostAddress}}/weatherforecast/
+Accept: application/json
+
+###
