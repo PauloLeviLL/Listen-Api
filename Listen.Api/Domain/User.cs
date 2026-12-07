@@ -11,4 +11,5 @@ public class User
     public DateTime CreatedAtUtc { get; set; } = DateTime.UtcNow;
 
     public ICollection<TrackReference> LikedTracks { get; set; } = new List<TrackReference>();
+    public ICollection<Playlist> Playlists { get; set; } = new List<Playlist>();
 }

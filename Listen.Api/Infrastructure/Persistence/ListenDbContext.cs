@@ -7,6 +7,8 @@ public class ListenDbContext(DbContextOptions<ListenDbContext> options) : DbCont
 {
     public DbSet<User> Users => Set<User>();
     public DbSet<TrackReference> TrackReferences => Set<TrackReference>();
+    public DbSet<Playlist> Playlists => Set<Playlist>();
+    public DbSet<PlaylistTrack> PlaylistTracks => Set<PlaylistTrack>();
 
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
@@ -37,6 +39,36 @@ public class ListenDbContext(DbContextOptions<ListenDbContext> options) : DbCont
             entity.HasOne(t => t.User)
                 .WithMany(u => u.LikedTracks)
                 .HasForeignKey(t => t.UserId)
+                .OnDelete(DeleteBehavior.Cascade);
+        });
+
+        modelBuilder.Entity<Playlist>(entity =>
+        {
+            entity.HasKey(p => p.Id);
+            entity.Property(p => p.Name).HasMaxLength(120).IsRequired();
+            entity.Property(p => p.Description).HasMaxLength(500);
+
+            entity.HasOne(p => p.User)
+                .WithMany(u => u.Playlists)
+                .HasForeignKey(p => p.UserId)
+                .OnDelete(DeleteBehavior.Cascade);
+        });
+
+        modelBuilder.Entity<PlaylistTrack>(entity =>
+        {
+            entity.HasKey(pt => pt.Id);
+            entity.Property(pt => pt.Provider).HasMaxLength(40).IsRequired();
+            entity.Property(pt => pt.ExternalId).HasMaxLength(128).IsRequired();
+            entity.Property(pt => pt.Title).HasMaxLength(300).IsRequired();
+            entity.Property(pt => pt.Artist).HasMaxLength(200).IsRequired();
+            entity.Property(pt => pt.Album).HasMaxLength(200).IsRequired();
+            entity.Property(pt => pt.ArtworkUrl).HasMaxLength(512);
+
+            entity.HasIndex(pt => new { pt.PlaylistId, pt.Provider, pt.ExternalId }).IsUnique();
+
+            entity.HasOne(pt => pt.Playlist)
+                .WithMany(p => p.Tracks)
+                .HasForeignKey(pt => pt.PlaylistId)
                 .OnDelete(DeleteBehavior.Cascade);
         });
     }

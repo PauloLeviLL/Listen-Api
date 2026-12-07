@@ -65,5 +65,6 @@ app.MapGet("/health", () => Results.Ok(new { status = "ok" }));
 app.MapAuthEndpoints();
 app.MapCatalogEndpoints();
 app.MapLibraryEndpoints();
+app.MapPlaylistEndpoints();
 
 app.Run();
