@@ -1,0 +1,165 @@
+using System.IdentityModel.Tokens.Jwt;
+using System.Security.Claims;
+using System.Text;
+using Google.Apis.Auth;
+using Listen.Api.Contracts;
+using Listen.Api.Domain;
+using Listen.Api.Infrastructure.Persistence;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.IdentityModel.Tokens;
+
+namespace Listen.Api.Services;
+
+public class AuthService(ListenDbContext db, IConfiguration configuration)
+{
+    private const string DefaultJwtSecret = "listen-dev-super-secret-jwt-key-minimum-32-chars!!";
+
+    public async Task<(AuthResponse? Response, string? Error)> RegisterAsync(
+        RegisterRequest request,
+        CancellationToken ct)
+    {
+        var name = request.Name.Trim();
+        var email = request.Email.Trim().ToLowerInvariant();
+
+        if (string.IsNullOrWhiteSpace(name) || name.Length < 2)
+            return (null, "Informe um nome com pelo menos 2 caracteres.");
+
+        if (string.IsNullOrWhiteSpace(email) || !email.Contains('@'))
+            return (null, "Informe um e-mail válido.");
+
+        if (string.IsNullOrWhiteSpace(request.Password) || request.Password.Length < 6)
+            return (null, "A senha deve ter pelo menos 6 caracteres.");
+
+        var exists = await db.Users.AnyAsync(u => u.Email == email, ct);
+        if (exists)
+            return (null, "Já existe uma conta cadastrada com este e-mail.");
+
+        var user = new User
+        {
+            Name = name,
+            Email = email,
+            PasswordHash = BCrypt.Net.BCrypt.HashPassword(request.Password)
+        };
+
+        db.Users.Add(user);
+        await db.SaveChangesAsync(ct);
+
+        return (CreateAuthResponse(user), null);
+    }
+
+    public async Task<(AuthResponse? Response, string? Error)> LoginAsync(
+        LoginRequest request,
+        CancellationToken ct)
+    {
+        var email = request.Email.Trim().ToLowerInvariant();
+
+        var user = await db.Users.FirstOrDefaultAsync(u => u.Email == email, ct);
+        if (user is null || string.IsNullOrWhiteSpace(user.PasswordHash))
+            return (null, "E-mail ou senha inválidos.");
+
+        var validPassword = BCrypt.Net.BCrypt.Verify(request.Password, user.PasswordHash);
+        if (!validPassword)
+            return (null, "E-mail ou senha inválidos.");
+
+        return (CreateAuthResponse(user), null);
+    }
+
+    public async Task<(AuthResponse? Response, string? Error)> LoginWithGoogleAsync(
+        GoogleLoginRequest request,
+        CancellationToken ct)
+    {
+        if (string.IsNullOrWhiteSpace(request.IdToken))
+            return (null, "Token do Google não informado.");
+
+        GoogleJsonWebSignature.Payload payload;
+        try
+        {
+            var clientId = configuration["Auth:GoogleClientId"];
+            var settings = string.IsNullOrWhiteSpace(clientId)
+                ? new GoogleJsonWebSignature.ValidationSettings()
+                : new GoogleJsonWebSignature.ValidationSettings { Audience = [clientId] };
+
+            payload = await GoogleJsonWebSignature.ValidateAsync(request.IdToken, settings);
+        }
+        catch
+        {
+            return (null, "Token do Google inválido ou expirado.");
+        }
+
+        var email = payload.Email.Trim().ToLowerInvariant();
+        var user = await db.Users.FirstOrDefaultAsync(
+            u => u.GoogleSubjectId == payload.Subject || u.Email == email,
+            ct);
+
+        if (user is null)
+        {
+            user = new User
+            {
+                Name = string.IsNullOrWhiteSpace(payload.Name) ? email.Split('@')[0] : payload.Name.Trim(),
+                Email = email,
+                GoogleSubjectId = payload.Subject,
+                AvatarUrl = payload.Picture
+            };
+            db.Users.Add(user);
+        }
+        else
+        {
+            user.GoogleSubjectId ??= payload.Subject;
+            if (string.IsNullOrWhiteSpace(user.AvatarUrl) && !string.IsNullOrWhiteSpace(payload.Picture))
+            {
+                user.AvatarUrl = payload.Picture;
+            }
+        }
+
+        await db.SaveChangesAsync(ct);
+        return (CreateAuthResponse(user), null);
+    }
+
+    public async Task<UserProfileResponse?> GetProfileAsync(Guid userId, CancellationToken ct)
+    {
+        var user = await db.Users.AsNoTracking().FirstOrDefaultAsync(u => u.Id == userId, ct);
+        return user is null ? null : MapProfile(user);
+    }
+
+    private AuthResponse CreateAuthResponse(User user)
+    {
+        var secret = configuration["Auth:JwtSecret"];
+        if (string.IsNullOrWhiteSpace(secret) || secret.Length < 32)
+            secret = DefaultJwtSecret;
+
+        var issuer = configuration["Auth:Issuer"] ?? "Listen.Api";
+        var audience = configuration["Auth:Audience"] ?? "Listen.Clients";
+        var expiresAt = DateTime.UtcNow.AddDays(30);
+
+        var claims = new[]
+        {
+            new Claim(JwtRegisteredClaimNames.Sub, user.Id.ToString()),
+            new Claim(ClaimTypes.NameIdentifier, user.Id.ToString()),
+            new Claim(JwtRegisteredClaimNames.Email, user.Email),
+            new Claim(ClaimTypes.Name, user.Name)
+        };
+
+        var key = new SymmetricSecurityKey(Encoding.UTF8.GetBytes(secret));
+        var credentials = new SigningCredentials(key, SecurityAlgorithms.HmacSha256);
+
+        var token = new JwtSecurityToken(
+            issuer: issuer,
+            audience: audience,
+            claims: claims,
+            expires: expiresAt,
+            signingCredentials: credentials
+        );
+
+        var encodedToken = new JwtSecurityTokenHandler().WriteToken(token);
+        return new AuthResponse(encodedToken, expiresAt, MapProfile(user));
+    }
+
+    private static UserProfileResponse MapProfile(User user) =>
+        new(
+            user.Id,
+            user.Name,
+            user.Email,
+            user.AvatarUrl,
+            !string.IsNullOrWhiteSpace(user.GoogleSubjectId)
+        );
+}
