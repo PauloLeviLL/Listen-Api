@@ -8,7 +8,6 @@ var builder = WebApplication.CreateBuilder(args);
 builder.Services.AddDbContext<ListenDbContext>(options =>
     options.UseNpgsql(builder.Configuration.GetConnectionString("DefaultConnection")));
 
-builder.Services.AddHttpClient<AudiusProvider>();
 builder.Services.AddSingleton<YouTubeProvider>();
 
 builder.Services.AddCors(options =>
@@ -71,7 +70,7 @@ app.MapGet("/api/library/likes", async (
             t.Artist,
             t.Album,
             t.DurationSeconds,
-            t.ArtworkUrl,
+            t.ArtworkUrl ?? string.Empty,
             $"{baseUrl}/api/catalog/stream/{t.ExternalId}"
         ))
         .ToListAsync(ct);
