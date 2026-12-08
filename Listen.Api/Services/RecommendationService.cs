@@ -33,7 +33,12 @@ public sealed class RecommendationService(
         "reaction",
         "tutorial",
         "cover de",
-        "ai cover"
+        "ai cover",
+        "type beat",
+        "free for profit",
+        "free beat",
+        "(free)",
+        "[free"
     ];
 
     private static readonly HashSet<string> StopWords =
@@ -94,7 +99,7 @@ public sealed class RecommendationService(
         }
 
         await db.SaveChangesAsync(ct);
-        cache.Remove($"recs:{userId}");
+        cache.Remove($"recs:{userId}:v3");
     }
 
     public async Task SyncLikeSignalAsync(
@@ -134,7 +139,7 @@ public sealed class RecommendationService(
         }
 
         await db.SaveChangesAsync(ct);
-        cache.Remove($"recs:{userId}");
+        cache.Remove($"recs:{userId}:v3");
     }
 
     public async Task SyncPlaylistAddSignalAsync(
@@ -173,7 +178,7 @@ public sealed class RecommendationService(
         }
 
         await db.SaveChangesAsync(ct);
-        cache.Remove($"recs:{userId}");
+        cache.Remove($"recs:{userId}:v3");
     }
 
     public async Task RecordSearchQueryAsync(Guid userId, string query, CancellationToken ct = default)
@@ -209,7 +214,7 @@ public sealed class RecommendationService(
         string baseUrl,
         CancellationToken ct = default)
     {
-        var cacheKey = $"recs:{userId}:v2";
+        var cacheKey = $"recs:{userId}:v3";
         if (cache.TryGetValue(cacheKey, out RecommendationsResponse? cached) && cached is not null)
             return cached;
 
@@ -286,9 +291,10 @@ public sealed class RecommendationService(
 
         if (discoveryQueries.Count == 0)
         {
-            discoveryQueries.Add("radiohead topic");
-            discoveryQueries.Add("foo fighters topic");
-            discoveryQueries.Add("mpb indie rock topic");
+            discoveryQueries.Add("radiohead ok computer topic");
+            discoveryQueries.Add("foo fighters the colour and the shape topic");
+            discoveryQueries.Add("queen sheer heart attack topic");
+            discoveryQueries.Add("pantera cowboys from hell topic");
         }
 
         var discoveryPool = new List<YouTubeCatalogTrack>();
@@ -352,28 +358,28 @@ public sealed class RecommendationService(
             .Take(12)
             .ToList();
 
-        // Monta cards quadrados de "Álbuns para você" agrupando faixas oficiais por artista/lançamento
         var albumSeedTracks = dailyMix
             .Concat(filteredDiscovery)
             .DistinctBy(t => YouTubeProvider.BuildCanonicalTrackKey(t.Artist, t.Title))
             .ToList();
 
         var albums = new List<RecommendedAlbumResponse>();
-        var usedAlbumKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var usedAlbumArtists = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
         foreach (var seed in albumSeedTracks)
         {
             if (albums.Count >= 6) break;
 
+            var artistKey = seed.Artist.Trim();
+            if (string.IsNullOrWhiteSpace(artistKey) || !usedAlbumArtists.Add(artistKey))
+                continue;
+
             var albumName = string.IsNullOrWhiteSpace(seed.Album) || seed.Album == "YouTube"
                 ? seed.Title
                 : seed.Album;
 
-            var albumKey = $"{seed.Artist.Trim()}::{albumName.Trim()}";
-            if (!usedAlbumKeys.Add(albumKey)) continue;
-
             var relatedTracks = albumSeedTracks
-                .Where(t => string.Equals(t.Artist.Trim(), seed.Artist.Trim(), StringComparison.OrdinalIgnoreCase))
+                .Where(t => string.Equals(t.Artist.Trim(), artistKey, StringComparison.OrdinalIgnoreCase))
                 .Take(8)
                 .ToList();
 
@@ -393,8 +399,8 @@ public sealed class RecommendationService(
         var shelves = new List<RecommendationShelfResponse>
         {
             new(
-                "mixes-musicas",
-                "Mixes de músicas",
+                "daily-mix",
+                "Mix Diário",
                 "Faixas oficiais selecionadas com base no que você ouve e curte",
                 dailyMix
             ),
