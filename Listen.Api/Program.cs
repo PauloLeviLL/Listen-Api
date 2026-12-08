@@ -19,6 +19,7 @@ var jwtAudience = builder.Configuration["Auth:Audience"] ?? "Listen.Clients";
 builder.Services.AddDbContext<ListenDbContext>(options =>
     options.UseNpgsql(builder.Configuration.GetConnectionString("DefaultConnection")));
 
+builder.Services.AddMemoryCache();
 builder.Services.AddSingleton<YouTubeProvider>();
 builder.Services.AddScoped<AuthService>();
 

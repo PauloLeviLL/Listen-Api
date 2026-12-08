@@ -1,7 +1,9 @@
 using System.Text.RegularExpressions;
+using Microsoft.Extensions.Caching.Memory;
 using YoutubeExplode;
 using YoutubeExplode.Common;
 using YoutubeExplode.Search;
+using YoutubeExplode.Videos;
 using YoutubeExplode.Videos.Streams;
 
 namespace Listen.Api.Infrastructure.Providers;
@@ -17,7 +19,7 @@ public sealed record YouTubeCatalogTrack(
     string StreamUrl
 );
 
-public sealed class YouTubeProvider
+public sealed class YouTubeProvider(IMemoryCache cache)
 {
     private readonly YoutubeClient _youtube = new();
 
@@ -28,35 +30,60 @@ public sealed class YouTubeProvider
         CancellationToken ct = default)
     {
         var normalizedQuery = query.Trim();
+        var cacheKey = $"yt:search:v2:{normalizedQuery.ToLowerInvariant()}:{limit}:{baseUrl}";
+
+        if (cache.TryGetValue(cacheKey, out IReadOnlyList<YouTubeCatalogTrack>? cached) && cached is not null)
+            return cached;
+
         var effectiveQuery = string.IsNullOrWhiteSpace(normalizedQuery)
             ? "mpb rock nacional internacional musica"
             : normalizedQuery;
 
-        var rawVideos = new List<VideoSearchResult>();
-        var fetchTarget = Math.Max(limit * 3, 45);
+        var candidateVideos = new List<VideoSearchResult>();
+        var fetchTarget = Math.Max(limit, 18);
 
         await foreach (var video in _youtube.Search.GetVideosAsync(effectiveQuery).WithCancellation(ct))
         {
-            rawVideos.Add(video);
-            if (rawVideos.Count >= fetchTarget)
+            var seconds = (int)(video.Duration?.TotalSeconds ?? 0);
+            if (seconds <= 0 || seconds > 900)
+                continue;
+
+            candidateVideos.Add(video);
+            if (candidateVideos.Count >= fetchTarget)
                 break;
         }
 
-        var scoredTracks = rawVideos
-            .Where(v => !string.IsNullOrWhiteSpace(v.Id.Value) && !string.IsNullOrWhiteSpace(v.Title))
-            .Select(v => new
+        using var concurrency = new SemaphoreSlim(6);
+
+        var detailTasks = candidateVideos.Select(async video =>
+        {
+            await concurrency.WaitAsync(ct);
+            try
             {
-                Video = v,
-                DurationSeconds = (int)(v.Duration?.TotalSeconds ?? 0),
-                Score = ScoreVideo(v, normalizedQuery)
-            })
-            .Where(x => x.Score > int.MinValue)
-            .OrderByDescending(x => x.Score)
+                var details = await _youtube.Videos.GetAsync(video.Id, ct);
+                return new EnrichedVideo(video, details, details.Engagement.ViewCount);
+            }
+            catch
+            {
+                return new EnrichedVideo(video, null, 0L);
+            }
+            finally
+            {
+                concurrency.Release();
+            }
+        });
+
+        var enriched = await Task.WhenAll(detailTasks);
+
+        var orderedTracks = enriched
+            .Where(x => !string.IsNullOrWhiteSpace(x.SearchVideo.Id.Value) && !string.IsNullOrWhiteSpace(x.SearchVideo.Title))
+            .OrderByDescending(x => x.Views)
             .Take(limit)
-            .Select(x => MapToTrack(x.Video, x.DurationSeconds, baseUrl))
+            .Select(x => MapToTrack(x.SearchVideo, x.Details, baseUrl))
             .ToList();
 
-        return scoredTracks;
+        cache.Set(cacheKey, (IReadOnlyList<YouTubeCatalogTrack>)orderedTracks, TimeSpan.FromMinutes(15));
+        return orderedTracks;
     }
 
     public async Task<string?> GetAudioStreamUrlAsync(string videoId, CancellationToken ct = default)
@@ -64,81 +91,48 @@ public sealed class YouTubeProvider
         if (string.IsNullOrWhiteSpace(videoId))
             return null;
 
+        var cacheKey = $"yt:stream:{videoId}";
+        if (cache.TryGetValue(cacheKey, out string? cachedUrl) && !string.IsNullOrWhiteSpace(cachedUrl))
+            return cachedUrl;
+
         var manifest = await _youtube.Videos.Streams.GetManifestAsync(videoId, ct);
         var audioStream = manifest
             .GetAudioOnlyStreams()
             .OrderByDescending(s => s.Bitrate)
             .FirstOrDefault();
 
+        if (!string.IsNullOrWhiteSpace(audioStream?.Url))
+            cache.Set(cacheKey, audioStream.Url, TimeSpan.FromMinutes(30));
+
         return audioStream?.Url;
     }
 
-    private static int ScoreVideo(VideoSearchResult video, string rawQuery)
+    private static YouTubeCatalogTrack MapToTrack(VideoSearchResult searchVideo, Video? details, string baseUrl)
     {
-        var seconds = (int)(video.Duration?.TotalSeconds ?? 0);
+        var durationSeconds = (int)(details?.Duration?.TotalSeconds ?? searchVideo.Duration?.TotalSeconds ?? 0);
+        var rawTitle = details?.Title ?? searchVideo.Title;
+        var rawArtist = details?.Author.ChannelTitle ?? searchVideo.Author.ChannelTitle;
 
-        if (seconds <= 0)
-            return int.MinValue;
+        var cleanTitle = CleanTitle(rawTitle);
+        var cleanArtist = CleanArtist(rawArtist);
 
-        var score = 0;
-
-        if (seconds is >= 75 and <= 600)
-            score += 40;
-        else if (seconds is > 600 and <= 1200)
-            score += 10;
-        else if (seconds > 1200)
-            score -= 55;
-        else
-            score -= 20;
-
-        var titleLower = video.Title.ToLowerInvariant();
-        var authorLower = video.Author.ChannelTitle.ToLowerInvariant();
-
-        if (titleLower.Contains("official audio") || titleLower.Contains("áudio oficial") || titleLower.Contains("clipe oficial"))
-            score += 15;
-
-        if (authorLower.EndsWith(" - topic") || authorLower.Contains("vevo"))
-            score += 15;
-
-        if (titleLower.Contains("mix") || titleLower.Contains("playlist") || titleLower.Contains("compilation") || titleLower.Contains("horas") || (titleLower.Contains("ao vivo") && seconds > 900))
-            score -= 25;
-
-        if (!string.IsNullOrWhiteSpace(rawQuery))
-        {
-            var terms = rawQuery
-                .ToLowerInvariant()
-                .Split(' ', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
-
-            foreach (var term in terms)
-            {
-                if (titleLower.Contains(term))
-                    score += 20;
-                if (authorLower.Contains(term))
-                    score += 20;
-            }
-        }
-
-        return score;
-    }
-
-    private static YouTubeCatalogTrack MapToTrack(VideoSearchResult video, int durationSeconds, string baseUrl)
-    {
-        var cleanTitle = CleanTitle(video.Title);
-        var cleanArtist = CleanArtist(video.Author.ChannelTitle);
-        var thumbnailUrl = video.Thumbnails
+        var thumbnailUrl = details?.Thumbnails
             .OrderByDescending(t => t.Resolution.Area)
             .FirstOrDefault()?.Url
-            ?? $"https://i.ytimg.com/vi/{video.Id.Value}/hqdefault.jpg";
+            ?? searchVideo.Thumbnails
+                .OrderByDescending(t => t.Resolution.Area)
+                .FirstOrDefault()?.Url
+            ?? $"https://i.ytimg.com/vi/{searchVideo.Id.Value}/hqdefault.jpg";
 
         return new YouTubeCatalogTrack(
             "youtube",
-            video.Id.Value,
+            searchVideo.Id.Value,
             cleanTitle,
             cleanArtist,
             "YouTube",
             durationSeconds,
             thumbnailUrl,
-            $"{baseUrl}/api/catalog/stream/{video.Id.Value}"
+            $"{baseUrl}/api/catalog/stream/{searchVideo.Id.Value}"
         );
     }
 
@@ -153,4 +147,6 @@ public sealed class YouTubeProvider
         var cleaned = Regex.Replace(channelTitle, @"\s*-\s*Topic$", string.Empty, RegexOptions.IgnoreCase);
         return Regex.Replace(cleaned, @"\s{2,}", " ").Trim();
     }
+
+    private sealed record EnrichedVideo(VideoSearchResult SearchVideo, Video? Details, long Views);
 }
