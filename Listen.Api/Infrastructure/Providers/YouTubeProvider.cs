@@ -1,6 +1,8 @@
 using System.Text.RegularExpressions;
+using Listen.Api.Contracts;
 using Microsoft.Extensions.Caching.Memory;
 using YoutubeExplode;
+using YoutubeExplode.Channels;
 using YoutubeExplode.Common;
 using YoutubeExplode.Playlists;
 using YoutubeExplode.Search;
@@ -84,7 +86,7 @@ public sealed class YouTubeProvider(IMemoryCache cache)
         CancellationToken ct = default)
     {
         var normalizedQuery = query.Trim();
-        var cacheKey = $"yt:search:v8:{normalizedQuery.ToLowerInvariant()}:{limit}:{officialOnly}:{baseUrl}";
+        var cacheKey = $"yt:search:v9:{normalizedQuery.ToLowerInvariant()}:{limit}:{officialOnly}:{baseUrl}";
 
         if (cache.TryGetValue(cacheKey, out IReadOnlyList<YouTubeCatalogTrack>? cached) && cached is not null)
             return cached;
@@ -140,131 +142,327 @@ public sealed class YouTubeProvider(IMemoryCache cache)
         int maxTracks = 10,
         CancellationToken ct = default)
     {
-        var cleanArtist = CleanArtist(artist).Trim();
-        var cleanHint = StripVariantSuffixes(CleanTitle(albumHint ?? string.Empty)).Trim();
+        var albums = await SearchAlbumsAsync(
+            string.IsNullOrWhiteSpace(albumHint) ? $"{artist} album" : $"{artist} {albumHint} album",
+            artist,
+            baseUrl,
+            limit: 1,
+            maxTracksPerAlbum: maxTracks,
+            ct);
 
-        if (string.IsNullOrWhiteSpace(cleanArtist))
-            return null;
+        return albums.FirstOrDefault();
+    }
 
-        var cacheKey = $"yt:album:v8:{cleanArtist.ToLowerInvariant()}:{cleanHint.ToLowerInvariant()}:{maxTracks}:{baseUrl}";
-        if (cache.TryGetValue(cacheKey, out YouTubeAlbumSearchResult? cached) && cached is not null)
+    public async Task<IReadOnlyList<YouTubeAlbumSearchResult>> SearchAlbumsAsync(
+        string query,
+        string? requiredArtist,
+        string baseUrl,
+        int limit = 6,
+        int maxTracksPerAlbum = 10,
+        CancellationToken ct = default)
+    {
+        var cleanQuery = query.Trim();
+        if (string.IsNullOrWhiteSpace(cleanQuery))
+            return [];
+
+        var cacheKey = $"yt:albums:v9:{cleanQuery.ToLowerInvariant()}:{(requiredArtist ?? string.Empty).ToLowerInvariant()}:{limit}:{maxTracksPerAlbum}:{baseUrl}";
+        if (cache.TryGetValue(cacheKey, out IReadOnlyList<YouTubeAlbumSearchResult>? cached) && cached is not null)
             return cached;
 
-        var queries = new List<string>();
-        if (!string.IsNullOrWhiteSpace(cleanHint)
-            && !string.Equals(cleanHint, cleanArtist, StringComparison.OrdinalIgnoreCase))
+        var searchPhrase = cleanQuery.Contains("album", StringComparison.OrdinalIgnoreCase)
+            ? cleanQuery
+            : $"{cleanQuery} album";
+
+        var candidates = new List<PlaylistSearchResult>();
+        await foreach (var pl in _youtube.Search.GetPlaylistsAsync(searchPhrase).WithCancellation(ct))
         {
-            queries.Add($"{cleanArtist} {cleanHint} album");
-            queries.Add($"{cleanArtist} {cleanHint}");
+            candidates.Add(pl);
+            if (candidates.Count >= Math.Max(limit * 4, 14))
+                break;
         }
-        queries.Add($"{cleanArtist} studio album");
-        queries.Add($"{cleanArtist} album");
 
-        PlaylistSearchResult? bestPlaylist = null;
-        var bestScore = int.MinValue;
-
-        foreach (var q in queries.Distinct(StringComparer.OrdinalIgnoreCase).Take(3))
-        {
-            var foundPlaylists = new List<PlaylistSearchResult>();
-            await foreach (var pl in _youtube.Search.GetPlaylistsAsync(q).WithCancellation(ct))
+        var rankedPlaylists = candidates
+            .Select(pl => new
             {
-                foundPlaylists.Add(pl);
-                if (foundPlaylists.Count >= 8)
+                Playlist = pl,
+                Score = ScorePlaylist(pl, requiredArtist ?? string.Empty, cleanQuery)
+            })
+            .Where(x => x.Score > int.MinValue)
+            .OrderByDescending(x => x.Score)
+            .Take(limit * 2)
+            .ToList();
+
+        var results = new List<YouTubeAlbumSearchResult>();
+        var seenAlbumTitles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        foreach (var item in rankedPlaylists)
+        {
+            if (results.Count >= limit)
+                break;
+
+            var pl = item.Playlist;
+            var resolvedArtist = !string.IsNullOrWhiteSpace(requiredArtist)
+                ? CleanArtist(requiredArtist)
+                : CleanArtist(pl.Author?.ChannelTitle ?? string.Empty);
+
+            if (string.IsNullOrWhiteSpace(resolvedArtist))
+                resolvedArtist = "Artista";
+
+            var resolvedAlbumTitle = CleanAlbumTitle(pl.Title ?? string.Empty, resolvedArtist);
+            if (string.IsNullOrWhiteSpace(resolvedAlbumTitle))
+                continue;
+
+            var titleKey = $"{NormalizeForComparison(resolvedArtist)}::{NormalizeForComparison(resolvedAlbumTitle)}";
+            if (!seenAlbumTitles.Add(titleKey))
+                continue;
+
+            var playlistVideos = new List<PlaylistVideo>();
+            await foreach (var vid in _youtube.Playlists.GetVideosAsync(pl.Id).WithCancellation(ct))
+            {
+                playlistVideos.Add(vid);
+                if (playlistVideos.Count >= maxTracksPerAlbum * 2)
                     break;
             }
 
-            foreach (var pl in foundPlaylists)
+            var playlistThumbs = pl.Thumbnails?.ToList() ?? [];
+            var playlistThumbUrl = playlistThumbs.FirstOrDefault()?.Url;
+
+            var seenTrackKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var tracks = new List<YouTubeCatalogTrack>();
+
+            foreach (var vid in playlistVideos)
             {
-                var score = ScorePlaylist(pl, cleanArtist, cleanHint);
-                if (score > bestScore)
-                {
-                    bestScore = score;
-                    bestPlaylist = pl;
-                }
+                var seconds = (int)(vid.Duration?.TotalSeconds ?? 0);
+                if (string.IsNullOrWhiteSpace(vid.Id.Value) || string.IsNullOrWhiteSpace(vid.Title))
+                    continue;
+
+                var channelTitle = vid.Author?.ChannelTitle ?? string.Empty;
+                if (IsOfficialOrVariantNoise(vid.Title, channelTitle, seconds, resolvedAlbumTitle))
+                    continue;
+
+                var rawArtist = CleanArtist(channelTitle);
+                var rawTitle = StripVariantSuffixes(CleanTitle(vid.Title));
+                var (parsedArtist, parsedTitle) = SplitArtistAndTitle(rawTitle, rawArtist);
+
+                if (string.IsNullOrWhiteSpace(parsedArtist))
+                    parsedArtist = resolvedArtist;
+
+                var canon = BuildCanonicalTrackKey(parsedArtist, parsedTitle);
+                if (!seenTrackKeys.Add(canon))
+                    continue;
+
+                var vidThumbs = vid.Thumbnails?.ToList() ?? [];
+                var art = vidThumbs.FirstOrDefault(t =>
+                              t.Resolution.Width > 0 && t.Resolution.Width == t.Resolution.Height)?.Url
+                          ?? vidThumbs.FirstOrDefault(t =>
+                              (t.Url ?? string.Empty).Contains("hqdefault.jpg", StringComparison.OrdinalIgnoreCase))?.Url
+                          ?? playlistThumbUrl
+                          ?? $"https://i.ytimg.com/vi/{vid.Id.Value}/hqdefault.jpg";
+
+                tracks.Add(new YouTubeCatalogTrack(
+                    "youtube",
+                    vid.Id.Value,
+                    parsedTitle,
+                    parsedArtist,
+                    resolvedAlbumTitle,
+                    seconds,
+                    art,
+                    $"{baseUrl}/api/catalog/stream/{vid.Id.Value}"
+                ));
+
+                if (tracks.Count >= maxTracksPerAlbum)
+                    break;
             }
 
-            if (bestScore >= 120)
-                break;
-        }
-
-        if (bestPlaylist is null || bestScore <= int.MinValue)
-            return null;
-
-        var playlistVideos = new List<PlaylistVideo>();
-        await foreach (var item in _youtube.Playlists.GetVideosAsync(bestPlaylist.Id).WithCancellation(ct))
-        {
-            playlistVideos.Add(item);
-            if (playlistVideos.Count >= maxTracks * 2)
-                break;
-        }
-
-        var playlistThumbs = bestPlaylist.Thumbnails?.ToList() ?? [];
-        var playlistThumbUrl = playlistThumbs.FirstOrDefault()?.Url;
-
-        var resolvedAlbumTitle = CleanAlbumTitle(bestPlaylist.Title ?? string.Empty, cleanArtist);
-        if (string.IsNullOrWhiteSpace(resolvedAlbumTitle))
-            resolvedAlbumTitle = !string.IsNullOrWhiteSpace(cleanHint) ? cleanHint : $"{cleanArtist} — Álbum";
-
-        var seenKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        var tracks = new List<YouTubeCatalogTrack>();
-
-        foreach (var vid in playlistVideos)
-        {
-            var seconds = (int)(vid.Duration?.TotalSeconds ?? 0);
-            if (string.IsNullOrWhiteSpace(vid.Id.Value) || string.IsNullOrWhiteSpace(vid.Title))
+            if (tracks.Count < 2)
                 continue;
 
-            var channelTitle = vid.Author?.ChannelTitle ?? string.Empty;
-            if (IsOfficialOrVariantNoise(vid.Title, channelTitle, seconds, resolvedAlbumTitle))
-                continue;
-
-            var rawArtist = CleanArtist(channelTitle);
-            var rawTitle = StripVariantSuffixes(CleanTitle(vid.Title));
-            var (parsedArtist, parsedTitle) = SplitArtistAndTitle(rawTitle, rawArtist);
-
-            if (string.IsNullOrWhiteSpace(parsedArtist))
-                parsedArtist = cleanArtist;
-
-            var canon = BuildCanonicalTrackKey(parsedArtist, parsedTitle);
-            if (!seenKeys.Add(canon))
-                continue;
-
-            var vidThumbs = vid.Thumbnails?.ToList() ?? [];
-            var art = vidThumbs.FirstOrDefault(t =>
-                          t.Resolution.Width > 0 && t.Resolution.Width == t.Resolution.Height)?.Url
-                      ?? vidThumbs.FirstOrDefault(t =>
-                          (t.Url ?? string.Empty).Contains("hqdefault.jpg", StringComparison.OrdinalIgnoreCase))?.Url
-                      ?? playlistThumbUrl
-                      ?? $"https://i.ytimg.com/vi/{vid.Id.Value}/hqdefault.jpg";
-
-            tracks.Add(new YouTubeCatalogTrack(
-                "youtube",
-                vid.Id.Value,
-                parsedTitle,
-                parsedArtist,
+            var albumArt = playlistThumbUrl ?? tracks[0].ArtworkUrl;
+            results.Add(new YouTubeAlbumSearchResult(
                 resolvedAlbumTitle,
-                seconds,
-                art,
-                $"{baseUrl}/api/catalog/stream/{vid.Id.Value}"
+                resolvedArtist,
+                albumArt,
+                tracks
             ));
-
-            if (tracks.Count >= maxTracks)
-                break;
         }
 
-        if (tracks.Count == 0)
-            return null;
+        cache.Set(cacheKey, (IReadOnlyList<YouTubeAlbumSearchResult>)results, TimeSpan.FromMinutes(20));
+        return results;
+    }
 
-        var albumArt = playlistThumbUrl ?? tracks[0].ArtworkUrl;
-        var result = new YouTubeAlbumSearchResult(
-            resolvedAlbumTitle,
-            cleanArtist,
-            albumArt,
+    public async Task<CatalogSearchOverviewResponse> SearchOverviewAsync(
+        string query,
+        string baseUrl,
+        CancellationToken ct = default)
+    {
+        var trimmed = query.Trim();
+        if (string.IsNullOrWhiteSpace(trimmed))
+            return new CatalogSearchOverviewResponse(trimmed, [], [], []);
+
+        var tracksTask = SearchAsync(trimmed, baseUrl, limit: 18, officialOnly: true, ct);
+        var albumsTask = SearchAlbumsAsync(trimmed, requiredArtist: null, baseUrl, limit: 6, maxTracksPerAlbum: 10, ct);
+
+        await Task.WhenAll(tracksTask, albumsTask);
+
+        var tracks = await tracksTask;
+        var rawAlbums = await albumsTask;
+
+        var artistMap = new Dictionary<string, ArtistCardDto>(StringComparer.OrdinalIgnoreCase);
+
+        foreach (var t in tracks)
+        {
+            var artistName = t.Artist.Trim();
+            if (string.IsNullOrWhiteSpace(artistName))
+                continue;
+
+            if (!artistMap.ContainsKey(artistName))
+            {
+                artistMap[artistName] = new ArtistCardDto(
+                    $"artist-{NormalizeForComparison(artistName).Replace(' ', '-')}",
+                    artistName,
+                    "Artista",
+                    t.ArtworkUrl
+                );
+            }
+        }
+
+        var orderedArtists = artistMap.Values
+            .OrderByDescending(a => a.Name.Equals(trimmed, StringComparison.OrdinalIgnoreCase))
+            .ThenByDescending(a => a.Name.Contains(trimmed, StringComparison.OrdinalIgnoreCase))
+            .Take(6)
+            .ToList();
+
+        var resolvedArtists = await Task.WhenAll(
+            orderedArtists.Select(async a =>
+            {
+                var ytAvatar = await ResolveArtistAvatarUrlAsync(a.Name, ct);
+                return !string.IsNullOrWhiteSpace(ytAvatar)
+                    ? a with { AvatarUrl = ytAvatar }
+                    : a;
+            }));
+
+        var albums = rawAlbums
+            .Select((a, idx) => new RecommendedAlbumResponse(
+                $"search-album-{idx}-{NormalizeForComparison(a.AlbumTitle).Replace(' ', '-')}",
+                a.AlbumTitle,
+                a.Artist,
+                a.ArtworkUrl,
+                a.Tracks.Count,
+                a.Tracks
+            ))
+            .ToList();
+
+        return new CatalogSearchOverviewResponse(
+            trimmed,
+            resolvedArtists,
+            albums,
             tracks
         );
+    }
 
-        cache.Set(cacheKey, result, TimeSpan.FromMinutes(20));
-        return result;
+    public async Task<ArtistProfileResponse> GetArtistProfileAsync(
+        string artistName,
+        IReadOnlyList<YouTubeCatalogTrack> libraryTracks,
+        string baseUrl,
+        CancellationToken ct = default)
+    {
+        var cleanName = CleanArtist(artistName).Trim();
+        var cacheKey = $"yt:artist-profile:v10:{cleanName.ToLowerInvariant()}:{baseUrl}";
+
+        if (cache.TryGetValue(cacheKey, out ArtistProfileResponse? cached) && cached is not null)
+        {
+            return cached with { LibraryTracks = libraryTracks };
+        }
+
+        var topTracksTask = SearchAsync($"{cleanName} topic", baseUrl, limit: 12, officialOnly: true, ct);
+        var albumsTask = SearchAlbumsAsync($"{cleanName} studio album", cleanName, baseUrl, limit: 6, maxTracksPerAlbum: 10, ct);
+        var relatedTask = SearchAsync($"artistas parecidos com {cleanName}", baseUrl, limit: 14, officialOnly: true, ct);
+        var channelAvatarTask = ResolveArtistAvatarUrlAsync(cleanName, ct);
+
+        await Task.WhenAll(topTracksTask, albumsTask, relatedTask, channelAvatarTask);
+
+        var rawTop = await topTracksTask;
+        var rawAlbums = await albumsTask;
+        var rawRelated = await relatedTask;
+        var channelAvatar = await channelAvatarTask;
+
+        var topTracks = rawTop
+            .Where(t => t.Artist.Contains(cleanName, StringComparison.OrdinalIgnoreCase)
+                        || cleanName.Contains(t.Artist, StringComparison.OrdinalIgnoreCase))
+            .Take(8)
+            .ToList();
+
+        if (topTracks.Count == 0)
+            topTracks = rawTop.Take(8).ToList();
+
+        var albums = rawAlbums
+            .Select((a, idx) => new RecommendedAlbumResponse(
+                $"artist-album-{idx}-{NormalizeForComparison(a.AlbumTitle).Replace(' ', '-')}",
+                a.AlbumTitle,
+                cleanName,
+                a.ArtworkUrl,
+                a.Tracks.Count,
+                a.Tracks
+            ))
+            .ToList();
+
+        var albumTrackKeys = albums
+            .SelectMany(a => a.Tracks)
+            .Select(t => BuildCanonicalTrackKey(t.Artist, t.Title))
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+        var singles = rawTop
+            .Where(t => !albumTrackKeys.Contains(BuildCanonicalTrackKey(t.Artist, t.Title)))
+            .Take(6)
+            .ToList();
+
+        var baseRelated = rawRelated
+            .Where(t => !string.IsNullOrWhiteSpace(t.Artist)
+                        && !t.Artist.Equals(cleanName, StringComparison.OrdinalIgnoreCase)
+                        && !t.Artist.Contains(cleanName, StringComparison.OrdinalIgnoreCase))
+            .DistinctBy(t => t.Artist.Trim(), StringComparer.OrdinalIgnoreCase)
+            .Take(6)
+            .Select(t => new ArtistCardDto(
+                $"related-{NormalizeForComparison(t.Artist).Replace(' ', '-')}",
+                t.Artist.Trim(),
+                "Artista",
+                t.ArtworkUrl
+            ))
+            .ToList();
+
+        var resolvedRelated = await Task.WhenAll(
+            baseRelated.Select(async rel =>
+            {
+                var ytAvatar = await ResolveArtistAvatarUrlAsync(rel.Name, ct);
+                return !string.IsNullOrWhiteSpace(ytAvatar)
+                    ? rel with { AvatarUrl = ytAvatar }
+                    : rel;
+            }));
+
+        var fallbackArt = topTracks.FirstOrDefault()?.ArtworkUrl
+            ?? albums.FirstOrDefault()?.ArtworkUrl
+            ?? string.Empty;
+
+        var heroAvatar = !string.IsNullOrWhiteSpace(channelAvatar) ? channelAvatar : fallbackArt;
+
+        var bannerArt = topTracks
+            .Select(t => t.ArtworkUrl.Replace("hqdefault.jpg", "maxresdefault.jpg", StringComparison.OrdinalIgnoreCase))
+            .FirstOrDefault() ?? heroAvatar;
+
+        var profile = new ArtistProfileResponse(
+            cleanName,
+            "Artista",
+            bannerArt,
+            heroAvatar,
+            topTracks,
+            albums,
+            singles,
+            libraryTracks,
+            resolvedRelated
+        );
+
+        cache.Set(cacheKey, profile, TimeSpan.FromMinutes(20));
+        return profile;
     }
 
     public async Task<string?> GetAudioStreamUrlAsync(string videoId, CancellationToken ct = default)
@@ -322,31 +520,101 @@ public sealed class YouTubeProvider(IMemoryCache cache)
         return false;
     }
 
-    private static int ScorePlaylist(PlaylistSearchResult playlist, string cleanArtist, string cleanHint)
+    private async Task<string?> ResolveArtistAvatarUrlAsync(
+        string artistName,
+        CancellationToken ct = default)
+    {
+        var clean = CleanArtist(artistName).Trim();
+        if (string.IsNullOrWhiteSpace(clean))
+            return null;
+
+        var cacheKey = $"yt:artist-avatar:v1:{clean.ToLowerInvariant()}";
+        if (cache.TryGetValue(cacheKey, out string? cached))
+            return cached;
+
+        ChannelSearchResult? bestChannel = null;
+
+        await foreach (var ch in _youtube.Search.GetChannelsAsync(clean).WithCancellation(ct))
+        {
+            var title = ch.Title ?? string.Empty;
+            if (title.EndsWith(" - Topic", StringComparison.OrdinalIgnoreCase))
+                continue;
+
+            var normalizedTitle = NormalizeForComparison(title);
+            var normalizedArtist = NormalizeForComparison(clean);
+
+            if (normalizedTitle.Equals(normalizedArtist, StringComparison.OrdinalIgnoreCase))
+            {
+                bestChannel = ch;
+                break;
+            }
+
+            if (bestChannel is null && normalizedTitle.Contains(normalizedArtist, StringComparison.OrdinalIgnoreCase))
+            {
+                bestChannel = ch;
+            }
+        }
+
+        string? avatarUrl = null;
+
+        if (bestChannel is not null)
+        {
+            try
+            {
+                var fullChannel = await _youtube.Channels.GetAsync(bestChannel.Id, ct);
+                avatarUrl = fullChannel.Thumbnails
+                    .OrderByDescending(t => t.Resolution.Area)
+                    .FirstOrDefault()?.Url;
+            }
+            catch
+            {
+                avatarUrl = bestChannel.Thumbnails
+                    .OrderByDescending(t => t.Resolution.Area)
+                    .FirstOrDefault()?.Url;
+            }
+        }
+
+        if (!string.IsNullOrWhiteSpace(avatarUrl))
+        {
+            cache.Set(cacheKey, avatarUrl, TimeSpan.FromHours(6));
+        }
+
+        return avatarUrl;
+    }
+
+    private static int ScorePlaylist(PlaylistSearchResult playlist, string requiredArtist, string cleanQuery)
     {
         var titleLower = (playlist.Title ?? string.Empty).ToLowerInvariant();
         var authorLower = (playlist.Author?.ChannelTitle ?? string.Empty).ToLowerInvariant();
-        var artistLower = cleanArtist.ToLowerInvariant();
 
         if (titleLower.Contains("mega mix") || titleLower.Contains("megamix") || titleLower.Contains("compilation"))
             return int.MinValue;
 
         var score = 0;
 
-        if (authorLower.Contains(artistLower) || titleLower.Contains(artistLower))
-            score += 80;
-        else
-            return int.MinValue;
+        if (!string.IsNullOrWhiteSpace(requiredArtist))
+        {
+            var artistLower = requiredArtist.ToLowerInvariant();
+            if (authorLower.Contains(artistLower) || titleLower.Contains(artistLower))
+                score += 80;
+            else
+                return int.MinValue;
+        }
+        else if (!string.IsNullOrWhiteSpace(cleanQuery))
+        {
+            var queryTerms = cleanQuery
+                .ToLowerInvariant()
+                .Replace("album", string.Empty)
+                .Split(' ', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+
+            if (queryTerms.Any(t => titleLower.Contains(t) || authorLower.Contains(t)))
+                score += 65;
+            else
+                return int.MinValue;
+        }
 
         if (authorLower.EndsWith(" - topic") || authorLower.Contains("official"))
             score += 40;
-
-        if (!string.IsNullOrWhiteSpace(cleanHint))
-        {
-            var hintLower = cleanHint.ToLowerInvariant();
-            if (titleLower.Contains(hintLower))
-                score += 75;
-        }
 
         if (titleLower.Contains("album") || titleLower.Contains("álbum"))
             score += 20;
