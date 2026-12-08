@@ -99,7 +99,7 @@ public sealed class RecommendationService(
         }
 
         await db.SaveChangesAsync(ct);
-        cache.Remove($"recs:{userId}:v4");
+        cache.Remove($"recs:{userId}:v8");
     }
 
     public async Task SyncLikeSignalAsync(
@@ -139,7 +139,7 @@ public sealed class RecommendationService(
         }
 
         await db.SaveChangesAsync(ct);
-        cache.Remove($"recs:{userId}:v4");
+        cache.Remove($"recs:{userId}:v8");
     }
 
     public async Task SyncPlaylistAddSignalAsync(
@@ -178,7 +178,7 @@ public sealed class RecommendationService(
         }
 
         await db.SaveChangesAsync(ct);
-        cache.Remove($"recs:{userId}:v4");
+        cache.Remove($"recs:{userId}:v8");
     }
 
     public async Task RecordSearchQueryAsync(Guid userId, string query, CancellationToken ct = default)
@@ -214,7 +214,7 @@ public sealed class RecommendationService(
         string baseUrl,
         CancellationToken ct = default)
     {
-        var cacheKey = $"recs:{userId}:v4";
+        var cacheKey = $"recs:{userId}:v8";
         if (cache.TryGetValue(cacheKey, out RecommendationsResponse? cached) && cached is not null)
             return cached;
 
@@ -344,7 +344,7 @@ public sealed class RecommendationService(
                 x.Signal.Title,
                 x.Signal.Artist,
                 string.IsNullOrWhiteSpace(x.Signal.Album) || x.Signal.Album == "YouTube"
-                    ? x.Signal.Title
+                    ? string.Empty
                     : x.Signal.Album,
                 x.Signal.DurationSeconds,
                 x.Signal.ArtworkUrl ?? string.Empty,
@@ -374,52 +374,52 @@ public sealed class RecommendationService(
             if (string.IsNullOrWhiteSpace(artistKey) || !usedAlbumArtists.Add(artistKey))
                 continue;
 
-            var albumName = string.IsNullOrWhiteSpace(seed.Album) || seed.Album == "YouTube"
-                ? seed.Title
-                : seed.Album;
+            var albumHint = !string.IsNullOrWhiteSpace(seed.Album) && seed.Album != "YouTube"
+                ? seed.Album
+                : null;
 
-            var relatedTracks = albumSeedTracks
+            var albumResult = await youtube.FindAlbumAsync(
+                seed.Artist,
+                albumHint,
+                baseUrl,
+                maxTracks: 10,
+                ct);
+
+            if (albumResult is not null && albumResult.Tracks is { Count: > 0 })
+            {
+                var albumTitle = string.IsNullOrWhiteSpace(albumResult.AlbumTitle)
+                    ? $"{seed.Artist} — Seleção Oficial"
+                    : albumResult.AlbumTitle;
+
+                albums.Add(new RecommendedAlbumResponse(
+                    $"album-{seed.ExternalId}",
+                    albumTitle,
+                    string.IsNullOrWhiteSpace(albumResult.Artist) ? seed.Artist : albumResult.Artist,
+                    string.IsNullOrWhiteSpace(albumResult.ArtworkUrl) ? (seed.ArtworkUrl ?? string.Empty) : albumResult.ArtworkUrl,
+                    albumResult.Tracks.Count,
+                    albumResult.Tracks
+                ));
+                continue;
+            }
+
+            var sameArtistTracks = albumSeedTracks
                 .Where(t => string.Equals(t.Artist.Trim(), artistKey, StringComparison.OrdinalIgnoreCase))
+                .Select(t => t with { Album = $"{seed.Artist} — Seleção Oficial" })
+                .Take(8)
                 .ToList();
 
-            if (relatedTracks.Count < 4)
+            if (sameArtistTracks.Count == 0)
             {
-                var albumSearchTracks = await youtube.SearchAsync(
-                    $"{artistKey} {albumName} topic",
-                    baseUrl,
-                    limit: 10,
-                    officialOnly: true,
-                    ct);
-
-                var seenAlbumTrackKeys = new HashSet<string>(
-                    relatedTracks.Select(t => YouTubeProvider.BuildCanonicalTrackKey(t.Artist, t.Title)),
-                    StringComparer.OrdinalIgnoreCase);
-
-                foreach (var foundTrack in albumSearchTracks)
-                {
-                    var trackCanonical = YouTubeProvider.BuildCanonicalTrackKey(foundTrack.Artist, foundTrack.Title);
-                    if (seenAlbumTrackKeys.Add(trackCanonical))
-                    {
-                        relatedTracks.Add(foundTrack);
-                    }
-                    if (relatedTracks.Count >= 8) break;
-                }
+                sameArtistTracks.Add(seed with { Album = $"{seed.Artist} — Seleção Oficial" });
             }
-
-            if (!relatedTracks.Any(t => string.Equals(t.ExternalId, seed.ExternalId, StringComparison.OrdinalIgnoreCase)))
-            {
-                relatedTracks.Insert(0, seed);
-            }
-
-            var finalTracks = relatedTracks.Take(8).ToList();
 
             albums.Add(new RecommendedAlbumResponse(
                 $"album-{seed.ExternalId}",
-                albumName,
+                $"{seed.Artist} — Seleção Oficial",
                 seed.Artist,
-                seed.ArtworkUrl,
-                finalTracks.Count,
-                finalTracks
+                seed.ArtworkUrl ?? string.Empty,
+                sameArtistTracks.Count,
+                sameArtistTracks
             ));
         }
 

@@ -2,6 +2,7 @@ using System.Text.RegularExpressions;
 using Microsoft.Extensions.Caching.Memory;
 using YoutubeExplode;
 using YoutubeExplode.Common;
+using YoutubeExplode.Playlists;
 using YoutubeExplode.Search;
 using YoutubeExplode.Videos.Streams;
 
@@ -16,6 +17,13 @@ public sealed record YouTubeCatalogTrack(
     int DurationSeconds,
     string ArtworkUrl,
     string StreamUrl
+);
+
+public sealed record YouTubeAlbumSearchResult(
+    string AlbumTitle,
+    string Artist,
+    string ArtworkUrl,
+    IReadOnlyList<YouTubeCatalogTrack> Tracks
 );
 
 public sealed class YouTubeProvider(IMemoryCache cache)
@@ -76,7 +84,7 @@ public sealed class YouTubeProvider(IMemoryCache cache)
         CancellationToken ct = default)
     {
         var normalizedQuery = query.Trim();
-        var cacheKey = $"yt:search:v5:{normalizedQuery.ToLowerInvariant()}:{limit}:{officialOnly}:{baseUrl}";
+        var cacheKey = $"yt:search:v8:{normalizedQuery.ToLowerInvariant()}:{limit}:{officialOnly}:{baseUrl}";
 
         if (cache.TryGetValue(cacheKey, out IReadOnlyList<YouTubeCatalogTrack>? cached) && cached is not null)
             return cached;
@@ -112,7 +120,7 @@ public sealed class YouTubeProvider(IMemoryCache cache)
             })
             .Where(x => x.Score > int.MinValue)
             .OrderByDescending(x => x.Score)
-            .Select(x => MapToTrack(x.Video, x.DurationSeconds, baseUrl))
+            .Select(x => MapSearchVideoToTrack(x.Video, x.DurationSeconds, string.Empty, baseUrl))
             .Where(track =>
             {
                 var canonicalKey = BuildCanonicalTrackKey(track.Artist, track.Title);
@@ -123,6 +131,140 @@ public sealed class YouTubeProvider(IMemoryCache cache)
 
         cache.Set(cacheKey, (IReadOnlyList<YouTubeCatalogTrack>)orderedTracks, TimeSpan.FromMinutes(15));
         return orderedTracks;
+    }
+
+    public async Task<YouTubeAlbumSearchResult?> FindAlbumAsync(
+        string artist,
+        string? albumHint,
+        string baseUrl,
+        int maxTracks = 10,
+        CancellationToken ct = default)
+    {
+        var cleanArtist = CleanArtist(artist).Trim();
+        var cleanHint = StripVariantSuffixes(CleanTitle(albumHint ?? string.Empty)).Trim();
+
+        if (string.IsNullOrWhiteSpace(cleanArtist))
+            return null;
+
+        var cacheKey = $"yt:album:v8:{cleanArtist.ToLowerInvariant()}:{cleanHint.ToLowerInvariant()}:{maxTracks}:{baseUrl}";
+        if (cache.TryGetValue(cacheKey, out YouTubeAlbumSearchResult? cached) && cached is not null)
+            return cached;
+
+        var queries = new List<string>();
+        if (!string.IsNullOrWhiteSpace(cleanHint)
+            && !string.Equals(cleanHint, cleanArtist, StringComparison.OrdinalIgnoreCase))
+        {
+            queries.Add($"{cleanArtist} {cleanHint} album");
+            queries.Add($"{cleanArtist} {cleanHint}");
+        }
+        queries.Add($"{cleanArtist} studio album");
+        queries.Add($"{cleanArtist} album");
+
+        PlaylistSearchResult? bestPlaylist = null;
+        var bestScore = int.MinValue;
+
+        foreach (var q in queries.Distinct(StringComparer.OrdinalIgnoreCase).Take(3))
+        {
+            var foundPlaylists = new List<PlaylistSearchResult>();
+            await foreach (var pl in _youtube.Search.GetPlaylistsAsync(q).WithCancellation(ct))
+            {
+                foundPlaylists.Add(pl);
+                if (foundPlaylists.Count >= 8)
+                    break;
+            }
+
+            foreach (var pl in foundPlaylists)
+            {
+                var score = ScorePlaylist(pl, cleanArtist, cleanHint);
+                if (score > bestScore)
+                {
+                    bestScore = score;
+                    bestPlaylist = pl;
+                }
+            }
+
+            if (bestScore >= 120)
+                break;
+        }
+
+        if (bestPlaylist is null || bestScore <= int.MinValue)
+            return null;
+
+        var playlistVideos = new List<PlaylistVideo>();
+        await foreach (var item in _youtube.Playlists.GetVideosAsync(bestPlaylist.Id).WithCancellation(ct))
+        {
+            playlistVideos.Add(item);
+            if (playlistVideos.Count >= maxTracks * 2)
+                break;
+        }
+
+        var playlistThumbs = bestPlaylist.Thumbnails?.ToList() ?? [];
+        var playlistThumbUrl = playlistThumbs.FirstOrDefault()?.Url;
+
+        var resolvedAlbumTitle = CleanAlbumTitle(bestPlaylist.Title ?? string.Empty, cleanArtist);
+        if (string.IsNullOrWhiteSpace(resolvedAlbumTitle))
+            resolvedAlbumTitle = !string.IsNullOrWhiteSpace(cleanHint) ? cleanHint : $"{cleanArtist} — Álbum";
+
+        var seenKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var tracks = new List<YouTubeCatalogTrack>();
+
+        foreach (var vid in playlistVideos)
+        {
+            var seconds = (int)(vid.Duration?.TotalSeconds ?? 0);
+            if (string.IsNullOrWhiteSpace(vid.Id.Value) || string.IsNullOrWhiteSpace(vid.Title))
+                continue;
+
+            var channelTitle = vid.Author?.ChannelTitle ?? string.Empty;
+            if (IsOfficialOrVariantNoise(vid.Title, channelTitle, seconds, resolvedAlbumTitle))
+                continue;
+
+            var rawArtist = CleanArtist(channelTitle);
+            var rawTitle = StripVariantSuffixes(CleanTitle(vid.Title));
+            var (parsedArtist, parsedTitle) = SplitArtistAndTitle(rawTitle, rawArtist);
+
+            if (string.IsNullOrWhiteSpace(parsedArtist))
+                parsedArtist = cleanArtist;
+
+            var canon = BuildCanonicalTrackKey(parsedArtist, parsedTitle);
+            if (!seenKeys.Add(canon))
+                continue;
+
+            var vidThumbs = vid.Thumbnails?.ToList() ?? [];
+            var art = vidThumbs.FirstOrDefault(t =>
+                          t.Resolution.Width > 0 && t.Resolution.Width == t.Resolution.Height)?.Url
+                      ?? vidThumbs.FirstOrDefault(t =>
+                          (t.Url ?? string.Empty).Contains("hqdefault.jpg", StringComparison.OrdinalIgnoreCase))?.Url
+                      ?? playlistThumbUrl
+                      ?? $"https://i.ytimg.com/vi/{vid.Id.Value}/hqdefault.jpg";
+
+            tracks.Add(new YouTubeCatalogTrack(
+                "youtube",
+                vid.Id.Value,
+                parsedTitle,
+                parsedArtist,
+                resolvedAlbumTitle,
+                seconds,
+                art,
+                $"{baseUrl}/api/catalog/stream/{vid.Id.Value}"
+            ));
+
+            if (tracks.Count >= maxTracks)
+                break;
+        }
+
+        if (tracks.Count == 0)
+            return null;
+
+        var albumArt = playlistThumbUrl ?? tracks[0].ArtworkUrl;
+        var result = new YouTubeAlbumSearchResult(
+            resolvedAlbumTitle,
+            cleanArtist,
+            albumArt,
+            tracks
+        );
+
+        cache.Set(cacheKey, result, TimeSpan.FromMinutes(20));
+        return result;
     }
 
     public async Task<string?> GetAudioStreamUrlAsync(string videoId, CancellationToken ct = default)
@@ -180,13 +322,48 @@ public sealed class YouTubeProvider(IMemoryCache cache)
         return false;
     }
 
+    private static int ScorePlaylist(PlaylistSearchResult playlist, string cleanArtist, string cleanHint)
+    {
+        var titleLower = (playlist.Title ?? string.Empty).ToLowerInvariant();
+        var authorLower = (playlist.Author?.ChannelTitle ?? string.Empty).ToLowerInvariant();
+        var artistLower = cleanArtist.ToLowerInvariant();
+
+        if (titleLower.Contains("mega mix") || titleLower.Contains("megamix") || titleLower.Contains("compilation"))
+            return int.MinValue;
+
+        var score = 0;
+
+        if (authorLower.Contains(artistLower) || titleLower.Contains(artistLower))
+            score += 80;
+        else
+            return int.MinValue;
+
+        if (authorLower.EndsWith(" - topic") || authorLower.Contains("official"))
+            score += 40;
+
+        if (!string.IsNullOrWhiteSpace(cleanHint))
+        {
+            var hintLower = cleanHint.ToLowerInvariant();
+            if (titleLower.Contains(hintLower))
+                score += 75;
+        }
+
+        if (titleLower.Contains("album") || titleLower.Contains("álbum"))
+            score += 20;
+
+        return score;
+    }
+
     private static int ScoreVideo(VideoSearchResult video, string rawQuery, bool officialOnly)
     {
         var seconds = (int)(video.Duration?.TotalSeconds ?? 0);
         if (seconds <= 0)
             return int.MinValue;
 
-        if (officialOnly && IsOfficialOrVariantNoise(video.Title, video.Author.ChannelTitle, seconds, rawQuery))
+        var title = video.Title ?? string.Empty;
+        var channelTitle = video.Author?.ChannelTitle ?? string.Empty;
+
+        if (officialOnly && IsOfficialOrVariantNoise(title, channelTitle, seconds, rawQuery))
             return int.MinValue;
 
         var score = 0;
@@ -198,8 +375,8 @@ public sealed class YouTubeProvider(IMemoryCache cache)
         else
             score -= 80;
 
-        var titleLower = video.Title.ToLowerInvariant();
-        var authorLower = video.Author.ChannelTitle.ToLowerInvariant();
+        var titleLower = title.ToLowerInvariant();
+        var authorLower = channelTitle.ToLowerInvariant();
         var queryLower = rawQuery.ToLowerInvariant();
 
         var isTopic = authorLower.EndsWith(" - topic");
@@ -256,12 +433,15 @@ public sealed class YouTubeProvider(IMemoryCache cache)
         return score;
     }
 
-    private static YouTubeCatalogTrack MapToTrack(VideoSearchResult video, int durationSeconds, string baseUrl)
+    private static YouTubeCatalogTrack MapSearchVideoToTrack(
+        VideoSearchResult video,
+        int durationSeconds,
+        string album,
+        string baseUrl)
     {
-        var rawCleanTitle = StripVariantSuffixes(CleanTitle(video.Title));
-        var rawCleanArtist = CleanArtist(video.Author.ChannelTitle);
-
-        var (parsedArtist, parsedTitle, parsedAlbum) = ExtractMetadata(rawCleanTitle, rawCleanArtist);
+        var rawCleanTitle = StripVariantSuffixes(CleanTitle(video.Title ?? string.Empty));
+        var rawCleanArtist = CleanArtist(video.Author?.ChannelTitle ?? string.Empty);
+        var (parsedArtist, parsedTitle) = SplitArtistAndTitle(rawCleanTitle, rawCleanArtist);
         var thumbnailUrl = PickBestSquareOrCleanThumbnail(video);
 
         return new YouTubeCatalogTrack(
@@ -269,14 +449,14 @@ public sealed class YouTubeProvider(IMemoryCache cache)
             video.Id.Value,
             parsedTitle,
             parsedArtist,
-            parsedAlbum,
+            album,
             durationSeconds,
             thumbnailUrl,
             $"{baseUrl}/api/catalog/stream/{video.Id.Value}"
         );
     }
 
-    private static (string Artist, string Title, string Album) ExtractMetadata(string title, string channelArtist)
+    private static (string Artist, string Title) SplitArtistAndTitle(string title, string channelArtist)
     {
         var artist = channelArtist;
         var cleanTitle = title;
@@ -294,27 +474,48 @@ public sealed class YouTubeProvider(IMemoryCache cache)
             }
         }
 
-        return (artist, cleanTitle, cleanTitle);
+        return (artist, cleanTitle);
+    }
+
+    private static string CleanAlbumTitle(string rawPlaylistTitle, string cleanArtist)
+    {
+        var cleaned = StripVariantSuffixes(CleanTitle(rawPlaylistTitle));
+        cleaned = Regex.Replace(cleaned, @"\b(album|álbum|full\s*album|playlist)\b", string.Empty, RegexOptions.IgnoreCase);
+
+        if (!string.IsNullOrWhiteSpace(cleanArtist))
+        {
+            cleaned = Regex.Replace(
+                cleaned,
+                $@"^\s*{Regex.Escape(cleanArtist)}\s*[-–—:|]?\s*",
+                string.Empty,
+                RegexOptions.IgnoreCase);
+        }
+
+        return Regex.Replace(cleaned, @"\s{2,}", " ").Trim(' ', '-', '–', '—', ':', '|');
     }
 
     private static string PickBestSquareOrCleanThumbnail(VideoSearchResult video)
     {
-        var squareArt = video.Thumbnails.FirstOrDefault(t =>
+        var thumbs = video.Thumbnails?.ToList() ?? [];
+
+        var squareArt = thumbs.FirstOrDefault(t =>
             t.Resolution.Width > 0 && t.Resolution.Width == t.Resolution.Height);
-        if (squareArt is not null)
+        if (squareArt is not null && !string.IsNullOrWhiteSpace(squareArt.Url))
             return squareArt.Url;
 
-        var hq = video.Thumbnails.FirstOrDefault(t =>
-            t.Url.Contains("hqdefault.jpg", StringComparison.OrdinalIgnoreCase));
-        if (hq is not null)
+        var hq = thumbs.FirstOrDefault(t =>
+            (t.Url ?? string.Empty).Contains("hqdefault.jpg", StringComparison.OrdinalIgnoreCase));
+        if (hq is not null && !string.IsNullOrWhiteSpace(hq.Url))
             return hq.Url;
 
-        var best = video.Thumbnails
-            .Where(t => !t.Url.Contains("maxresdefault.jpg", StringComparison.OrdinalIgnoreCase))
+        var best = thumbs
+            .Where(t => !(t.Url ?? string.Empty).Contains("maxresdefault.jpg", StringComparison.OrdinalIgnoreCase))
             .OrderByDescending(t => t.Resolution.Area)
             .FirstOrDefault();
 
-        return best?.Url ?? $"https://i.ytimg.com/vi/{video.Id.Value}/hqdefault.jpg";
+        return !string.IsNullOrWhiteSpace(best?.Url)
+            ? best.Url
+            : $"https://i.ytimg.com/vi/{video.Id.Value}/hqdefault.jpg";
     }
 
     private static string CleanTitle(string title)
@@ -327,7 +528,7 @@ public sealed class YouTubeProvider(IMemoryCache cache)
     {
         var cleaned = Regex.Replace(
             title,
-            @"[\(\[]\s*(official\s*(audio\vert{}video\vert{}music\s*video\vert{}lyric\s*video)?\vert{}áudio\s*oficial\vert{}clipe\s*oficial\vert{}hd\vert{}4k\vert{}hq\vert{}visualizer\vert{}lyric(s)?\vert{}letra\vert{}remaster(ed)?(\s*\d{4})?\vert{}album\s*version)\s*[\)\]]",
+            @"[\(\[]\s*(official\s*(audio|video|music\s*video|lyric\s*video)?|áudio\s*oficial|clipe\s*oficial|hd|4k|hq|visualizer|lyric(s)?|letra|remaster(ed)?(\s*\d{4})?|album\s*version)\s*[\)\]]",
             string.Empty,
             RegexOptions.IgnoreCase);
 
