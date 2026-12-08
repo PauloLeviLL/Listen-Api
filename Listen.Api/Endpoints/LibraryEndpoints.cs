@@ -46,47 +46,15 @@ public static class LibraryEndpoints
             return Results.Ok(tracks);
         });
 
-        group.MapPost("/likes", async (
+        Task<IResult> ToggleLikeHandler(
             YouTubeCatalogTrack dto,
             ClaimsPrincipal principal,
             ListenDbContext db,
             RecommendationService recommender,
-            CancellationToken ct) =>
-        {
-            if (!TryGetUserId(principal, out var userId))
-                return Results.Unauthorized();
+            CancellationToken ct) => ToggleLikeAsync(dto, principal, db, recommender, ct);
 
-            var existing = await db.TrackReferences.FirstOrDefaultAsync(
-                t => t.UserId == userId && t.Provider == dto.Provider && t.ExternalId == dto.ExternalId,
-                ct);
-
-            bool isLiked;
-            if (existing is not null)
-            {
-                db.TrackReferences.Remove(existing);
-                isLiked = false;
-            }
-            else
-            {
-                db.TrackReferences.Add(new TrackReference
-                {
-                    UserId = userId,
-                    Provider = dto.Provider,
-                    ExternalId = dto.ExternalId,
-                    Title = dto.Title,
-                    Artist = dto.Artist,
-                    Album = dto.Album,
-                    DurationSeconds = dto.DurationSeconds,
-                    ArtworkUrl = dto.ArtworkUrl
-                });
-                isLiked = true;
-            }
-
-            await db.SaveChangesAsync(ct);
-            await recommender.SyncLikeSignalAsync(userId, dto, isLiked, ct);
-
-            return Results.Ok(new { externalId = dto.ExternalId, isLiked });
-        });
+        group.MapPost("/likes", ToggleLikeHandler);
+        group.MapPost("/likes/toggle", ToggleLikeHandler);
 
         group.MapGet("/history", async (
             ClaimsPrincipal principal,
@@ -289,6 +257,48 @@ public static class LibraryEndpoints
         });
 
         return app;
+    }
+
+    private static async Task<IResult> ToggleLikeAsync(
+        YouTubeCatalogTrack dto,
+        ClaimsPrincipal principal,
+        ListenDbContext db,
+        RecommendationService recommender,
+        CancellationToken ct)
+    {
+        if (!TryGetUserId(principal, out var userId))
+            return Results.Unauthorized();
+
+        var existing = await db.TrackReferences.FirstOrDefaultAsync(
+            t => t.UserId == userId && t.Provider == dto.Provider && t.ExternalId == dto.ExternalId,
+            ct);
+
+        bool isLiked;
+        if (existing is not null)
+        {
+            db.TrackReferences.Remove(existing);
+            isLiked = false;
+        }
+        else
+        {
+            db.TrackReferences.Add(new TrackReference
+            {
+                UserId = userId,
+                Provider = dto.Provider,
+                ExternalId = dto.ExternalId,
+                Title = dto.Title,
+                Artist = dto.Artist,
+                Album = dto.Album,
+                DurationSeconds = dto.DurationSeconds,
+                ArtworkUrl = dto.ArtworkUrl
+            });
+            isLiked = true;
+        }
+
+        await db.SaveChangesAsync(ct);
+        await recommender.SyncLikeSignalAsync(userId, dto, isLiked, ct);
+
+        return Results.Ok(new { externalId = dto.ExternalId, isLiked });
     }
 
     private static bool TryGetUserId(ClaimsPrincipal principal, out Guid userId)

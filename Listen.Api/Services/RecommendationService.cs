@@ -1,4 +1,3 @@
-using System.Text.RegularExpressions;
 using Listen.Api.Contracts;
 using Listen.Api.Domain;
 using Listen.Api.Infrastructure.Persistence;
@@ -13,93 +12,285 @@ public sealed class RecommendationService(
     YouTubeProvider youtube,
     IMemoryCache cache)
 {
-    private static readonly string[] SlopMarkers =
-    [
-        "mix",
-        "playlist",
-        "compilation",
-        "megamix",
-        "full album",
-        "álbum completo",
-        "horas",
-        "hour",
-        "karaoke",
-        "instrumental",
-        "slowed",
-        "sped up",
-        "8d audio",
-        "nightcore",
-        "react",
-        "reaction",
-        "tutorial",
-        "cover de",
-        "ai cover",
-        "type beat",
-        "free for profit",
-        "free beat",
-        "(free)",
-        "[free"
-    ];
+    private sealed record TrackAffinity(
+        string Key,
+        YouTubeCatalogTrack Track,
+        double Score,
+        DateTime LastInteractedUtc,
+        bool IsLiked,
+        bool MostlySkippedEarly
+    );
 
-    private static readonly HashSet<string> StopWords =
-    [
-        "the", "and", "for", "with", "from", "official", "audio", "video", "lyric", "lyrics",
-        "feat", "ft", "ao", "vivo", "com", "para", "uma", "um", "dos", "das", "que", "por", "em"
-    ];
+    public async Task<RecommendationsResponse> BuildRecommendationsAsync(
+        Guid userId,
+        string baseUrl,
+        CancellationToken ct = default)
+    {
+        var cacheKey = $"recs:v6:{userId}:{baseUrl}";
+        if (cache.TryGetValue(cacheKey, out RecommendationsResponse? cached) && cached is not null)
+            return cached;
+
+        var nowUtc = DateTime.UtcNow;
+
+        var signals = await db.UserTrackSignals
+            .AsNoTracking()
+            .Where(s => s.UserId == userId)
+            .OrderByDescending(s => s.LastInteractedAtUtc)
+            .Take(250)
+            .ToListAsync(ct);
+
+        var recentSearches = await db.UserSearchLogs
+            .AsNoTracking()
+            .Where(l => l.UserId == userId)
+            .OrderByDescending(l => l.Id)
+            .Take(10)
+            .Select(l => l.Query)
+            .ToListAsync(ct);
+
+        var playlistTracks = await db.Playlists
+            .AsNoTracking()
+            .Where(p => p.UserId == userId)
+            .SelectMany(p => p.Tracks)
+            .Take(120)
+            .ToListAsync(ct);
+
+        var trendingRaw = await youtube.SearchAsync(
+            "top hits brasil oficial topic",
+            baseUrl,
+            limit: 30,
+            officialOnly: true,
+            ct);
+
+        var officialTrending = SanitizeTracks(trendingRaw);
+
+        if (signals.Count == 0 && playlistTracks.Count == 0)
+        {
+            var coldSeed = await FetchCandidatePoolAsync(recentSearches, [], baseUrl, ct);
+            var coldCombined = MergeAndDeduplicate([.. officialTrending, .. coldSeed]);
+            var coldAlbums = BuildRecommendedAlbums(coldCombined, new Dictionary<string, double>(), limit: 6);
+
+            var coldPayload = new RecommendationsResponse(
+                [
+                    new RecommendationShelfResponse(
+                        "daily-mix",
+                        "Mix Inicial",
+                        "Faixas oficiais para começar a moldar o seu gosto.",
+                        coldCombined.Take(12).ToList()
+                    ),
+                    new RecommendationShelfResponse(
+                        "discovery-weekly",
+                        "Descobertas",
+                        "Novas faixas oficiais para explorar.",
+                        coldCombined.Skip(6).Take(12).ToList()
+                    )
+                ],
+                coldAlbums
+            );
+
+            cache.Set(cacheKey, coldPayload, TimeSpan.FromMinutes(3));
+            return coldPayload;
+        }
+
+        var artistScores = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
+        var albumScores = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
+        var trackAffinities = new Dictionary<string, TrackAffinity>(StringComparer.OrdinalIgnoreCase);
+
+        foreach (var s in signals)
+        {
+            var daysOld = Math.Max(0, (nowUtc - s.LastInteractedAtUtc).TotalDays);
+            var recencyWeight = 0.35 + (0.95 * Math.Exp(-daysOld / 14.0));
+
+            var listens = Math.Max(s.PlayCount, s.CompletedCount + s.EarlySkipCount);
+            var completionRate = listens > 0
+                ? Math.Clamp((double)s.CompletedCount / listens, 0.0, 1.0)
+                : 0.0;
+            var skipRate = listens > 0
+                ? Math.Clamp((double)s.EarlySkipCount / listens, 0.0, 1.0)
+                : 0.0;
+
+            var signalScore = 0.0;
+            signalScore += Math.Min(s.PlayCount, 20) * 1.2;
+            signalScore += Math.Min(s.CompletedCount, 20) * 2.4;
+            signalScore += (s.TotalListenedSeconds / 60.0) * 1.1;
+            signalScore += completionRate * 3.0;
+            signalScore += Math.Min(s.PlaylistAddCount, 10) * 2.0;
+
+            if (s.IsLiked)
+                signalScore += 6.5;
+
+            signalScore -= Math.Min(s.EarlySkipCount, 15) * 2.2;
+            if (!s.IsLiked && skipRate >= 0.65 && s.CompletedCount == 0)
+                signalScore -= 4.5;
+
+            var weightedScore = signalScore * recencyWeight;
+            var mostlySkipped = !s.IsLiked && skipRate >= 0.65 && s.CompletedCount == 0;
+
+            var track = new YouTubeCatalogTrack(
+                s.Provider,
+                s.ExternalId,
+                s.Title,
+                s.Artist,
+                s.Album,
+                s.DurationSeconds,
+                s.ArtworkUrl ?? string.Empty,
+                $"{baseUrl}/api/catalog/stream/{s.ExternalId}"
+            );
+
+            if (IsNoiseTrack(track))
+                continue;
+
+            var key = YouTubeProvider.BuildCanonicalTrackKey(track.Artist, track.Title);
+            AddScore(artistScores, track.Artist, weightedScore * 0.75);
+
+            if (!string.IsNullOrWhiteSpace(track.Album)
+                && !track.Album.Equals("YouTube", StringComparison.OrdinalIgnoreCase))
+            {
+                AddScore(albumScores, $"{track.Artist}::{track.Album}", weightedScore * 0.85);
+            }
+
+            if (trackAffinities.TryGetValue(key, out var existing))
+            {
+                trackAffinities[key] = existing with
+                {
+                    Score = existing.Score + weightedScore,
+                    LastInteractedUtc = s.LastInteractedAtUtc > existing.LastInteractedUtc
+                        ? s.LastInteractedAtUtc
+                        : existing.LastInteractedUtc,
+                    IsLiked = existing.IsLiked || s.IsLiked,
+                    MostlySkippedEarly = existing.MostlySkippedEarly && !s.IsLiked && mostlySkipped
+                };
+            }
+            else
+            {
+                trackAffinities[key] = new TrackAffinity(
+                    key,
+                    track,
+                    weightedScore,
+                    s.LastInteractedAtUtc,
+                    s.IsLiked,
+                    mostlySkipped
+                );
+            }
+        }
+
+        foreach (var pt in playlistTracks)
+        {
+            var track = new YouTubeCatalogTrack(
+                pt.Provider,
+                pt.ExternalId,
+                pt.Title,
+                pt.Artist,
+                pt.Album,
+                pt.DurationSeconds,
+                pt.ArtworkUrl ?? string.Empty,
+                $"{baseUrl}/api/catalog/stream/{pt.ExternalId}"
+            );
+
+            if (IsNoiseTrack(track))
+                continue;
+
+            AddScore(artistScores, track.Artist, 3.0);
+            var key = YouTubeProvider.BuildCanonicalTrackKey(track.Artist, track.Title);
+            if (!trackAffinities.ContainsKey(key))
+            {
+                trackAffinities[key] = new TrackAffinity(
+                    key,
+                    track,
+                    3.5,
+                    nowUtc,
+                    IsLiked: false,
+                    MostlySkippedEarly: false
+                );
+            }
+        }
+
+        var topArtists = artistScores
+            .OrderByDescending(kv => kv.Value)
+            .Take(5)
+            .Select(kv => kv.Key)
+            .ToList();
+
+        var candidatePool = await FetchCandidatePoolAsync(recentSearches, topArtists, baseUrl, ct);
+        var allCandidates = MergeAndDeduplicate([
+            .. trackAffinities.Values
+                .Where(a => a.Score > 0)
+                .OrderByDescending(a => a.Score)
+                .Select(a => a.Track),
+            .. candidatePool,
+            .. officialTrending
+        ]);
+
+        var rankedDaily = RankWithContentAndDiversity(
+            allCandidates,
+            trackAffinities,
+            artistScores,
+            albumScores,
+            discoveryMode: false,
+            maxPerArtist: 2,
+            limit: 12);
+
+        var rankedDiscovery = RankWithContentAndDiversity(
+            allCandidates,
+            trackAffinities,
+            artistScores,
+            albumScores,
+            discoveryMode: true,
+            maxPerArtist: 2,
+            limit: 12);
+
+        var albums = BuildRecommendedAlbums(allCandidates, albumScores, limit: 6);
+
+        var payload = new RecommendationsResponse(
+            [
+                new RecommendationShelfResponse(
+                    "daily-mix",
+                    "Feito para você",
+                    "Ranking baseado em tempo ouvido, conclusões/skips, curtidas, afinidade recente e diversidade.",
+                    rankedDaily
+                ),
+                new RecommendationShelfResponse(
+                    "discovery-weekly",
+                    "Radar de Descobertas",
+                    "Novas faixas oficiais alinhadas aos seus artistas e buscas recentes.",
+                    rankedDiscovery
+                )
+            ],
+            albums
+        );
+
+        cache.Set(cacheKey, payload, TimeSpan.FromMinutes(3));
+        return payload;
+    }
 
     public async Task RecordEventAsync(
         Guid userId,
-        RecordListeningEventRequest req,
+        RecordListeningEventRequest request,
         CancellationToken ct = default)
     {
-        if (string.IsNullOrWhiteSpace(req.Track.ExternalId) || req.Track.Provider == "local")
+        var track = request.Track;
+        if (string.IsNullOrWhiteSpace(track.ExternalId))
             return;
 
-        var signal = await db.UserTrackSignals.FirstOrDefaultAsync(
-            s => s.UserId == userId && s.Provider == req.Track.Provider && s.ExternalId == req.Track.ExternalId,
-            ct);
+        var totalSec = request.TotalSeconds > 0 ? request.TotalSeconds : track.DurationSeconds;
+        var listenedSec = Math.Max(0, request.ListenedSeconds);
+        var isCompleted = request.Completed
+            || (totalSec > 0 && listenedSec >= totalSec * 0.8);
+        var isSkippedEarly = !isCompleted
+            && (request.SkippedEarly || (listenedSec > 0 && listenedSec < 30));
 
-        var listened = Math.Max(0, req.ListenedSeconds);
-        var total = Math.Max(req.TotalSeconds, req.Track.DurationSeconds);
-        var finished = req.Completed || (total > 0 && listened >= total * 0.8);
-        var skippedEarly = !finished && (req.SkippedEarly || (listened > 0 && listened < 30));
+        var signal = await GetOrCreateSignalAsync(userId, track, ct);
+        if (totalSec > 0)
+            signal.DurationSeconds = totalSec;
 
-        if (signal is null)
-        {
-            signal = new UserTrackSignal
-            {
-                UserId = userId,
-                Provider = req.Track.Provider,
-                ExternalId = req.Track.ExternalId,
-                Title = req.Track.Title,
-                Artist = req.Track.Artist,
-                Album = req.Track.Album,
-                DurationSeconds = total,
-                ArtworkUrl = req.Track.ArtworkUrl,
-                PlayCount = 1,
-                CompletedCount = finished ? 1 : 0,
-                EarlySkipCount = skippedEarly ? 1 : 0,
-                TotalListenedSeconds = listened,
-                LastInteractedAtUtc = DateTime.UtcNow
-            };
-            db.UserTrackSignals.Add(signal);
-        }
-        else
-        {
-            signal.Title = req.Track.Title;
-            signal.Artist = req.Track.Artist;
-            signal.Album = req.Track.Album;
-            if (total > 0) signal.DurationSeconds = total;
-            if (!string.IsNullOrWhiteSpace(req.Track.ArtworkUrl)) signal.ArtworkUrl = req.Track.ArtworkUrl;
-            signal.PlayCount += 1;
-            if (finished) signal.CompletedCount += 1;
-            if (skippedEarly) signal.EarlySkipCount += 1;
-            signal.TotalListenedSeconds += listened;
-            signal.LastInteractedAtUtc = DateTime.UtcNow;
-        }
+        signal.PlayCount += 1;
+        signal.TotalListenedSeconds += listenedSec;
+        if (isCompleted)
+            signal.CompletedCount += 1;
+        if (isSkippedEarly)
+            signal.EarlySkipCount += 1;
 
+        signal.LastInteractedAtUtc = DateTime.UtcNow;
         await db.SaveChangesAsync(ct);
-        cache.Remove($"recs:{userId}:v8");
     }
 
     public async Task SyncLikeSignalAsync(
@@ -108,38 +299,14 @@ public sealed class RecommendationService(
         bool isLiked,
         CancellationToken ct = default)
     {
-        if (string.IsNullOrWhiteSpace(track.ExternalId) || track.Provider == "local")
+        if (string.IsNullOrWhiteSpace(track.ExternalId))
             return;
 
-        var signal = await db.UserTrackSignals.FirstOrDefaultAsync(
-            s => s.UserId == userId && s.Provider == track.Provider && s.ExternalId == track.ExternalId,
-            ct);
-
-        if (signal is null)
-        {
-            signal = new UserTrackSignal
-            {
-                UserId = userId,
-                Provider = track.Provider,
-                ExternalId = track.ExternalId,
-                Title = track.Title,
-                Artist = track.Artist,
-                Album = track.Album,
-                DurationSeconds = track.DurationSeconds,
-                ArtworkUrl = track.ArtworkUrl,
-                IsLiked = isLiked,
-                LastInteractedAtUtc = DateTime.UtcNow
-            };
-            db.UserTrackSignals.Add(signal);
-        }
-        else
-        {
-            signal.IsLiked = isLiked;
-            signal.LastInteractedAtUtc = DateTime.UtcNow;
-        }
+        var signal = await GetOrCreateSignalAsync(userId, track, ct);
+        signal.IsLiked = isLiked;
+        signal.LastInteractedAtUtc = DateTime.UtcNow;
 
         await db.SaveChangesAsync(ct);
-        cache.Remove($"recs:{userId}:v8");
     }
 
     public async Task SyncPlaylistAddSignalAsync(
@@ -147,11 +314,49 @@ public sealed class RecommendationService(
         YouTubeCatalogTrack track,
         CancellationToken ct = default)
     {
-        if (string.IsNullOrWhiteSpace(track.ExternalId) || track.Provider == "local")
+        if (string.IsNullOrWhiteSpace(track.ExternalId))
             return;
 
+        var signal = await GetOrCreateSignalAsync(userId, track, ct);
+        signal.PlaylistAddCount += 1;
+        signal.LastInteractedAtUtc = DateTime.UtcNow;
+
+        await db.SaveChangesAsync(ct);
+    }
+
+    public async Task RecordSearchQueryAsync(
+        Guid userId,
+        string query,
+        CancellationToken ct = default)
+    {
+        var cleaned = query?.Trim() ?? string.Empty;
+        if (string.IsNullOrWhiteSpace(cleaned))
+            return;
+
+        var existing = await db.UserSearchLogs.FirstOrDefaultAsync(
+            l => l.UserId == userId && l.Query == cleaned,
+            ct);
+
+        if (existing is null)
+        {
+            db.UserSearchLogs.Add(new UserSearchLog
+            {
+                UserId = userId,
+                Query = cleaned
+            });
+            await db.SaveChangesAsync(ct);
+        }
+    }
+
+    private async Task<UserTrackSignal> GetOrCreateSignalAsync(
+        Guid userId,
+        YouTubeCatalogTrack track,
+        CancellationToken ct)
+    {
         var signal = await db.UserTrackSignals.FirstOrDefaultAsync(
-            s => s.UserId == userId && s.Provider == track.Provider && s.ExternalId == track.ExternalId,
+            s => s.UserId == userId
+                 && s.Provider == track.Provider
+                 && s.ExternalId == track.ExternalId,
             ct);
 
         if (signal is null)
@@ -166,351 +371,172 @@ public sealed class RecommendationService(
                 Album = track.Album,
                 DurationSeconds = track.DurationSeconds,
                 ArtworkUrl = track.ArtworkUrl,
-                PlaylistAddCount = 1,
                 LastInteractedAtUtc = DateTime.UtcNow
             };
             db.UserTrackSignals.Add(signal);
         }
         else
         {
-            signal.PlaylistAddCount += 1;
-            signal.LastInteractedAtUtc = DateTime.UtcNow;
+            signal.Title = track.Title;
+            signal.Artist = track.Artist;
+            signal.Album = track.Album;
+            if (track.DurationSeconds > 0)
+                signal.DurationSeconds = track.DurationSeconds;
+            if (!string.IsNullOrWhiteSpace(track.ArtworkUrl))
+                signal.ArtworkUrl = track.ArtworkUrl;
         }
 
-        await db.SaveChangesAsync(ct);
-        cache.Remove($"recs:{userId}:v8");
+        return signal;
     }
 
-    public async Task RecordSearchQueryAsync(Guid userId, string query, CancellationToken ct = default)
-    {
-        var normalized = query.Trim().ToLowerInvariant();
-        if (normalized.Length < 2) return;
-
-        var existing = await db.UserSearchLogs.FirstOrDefaultAsync(
-            l => l.UserId == userId && l.Query == normalized,
-            ct);
-
-        if (existing is null)
-        {
-            db.UserSearchLogs.Add(new UserSearchLog
-            {
-                UserId = userId,
-                Query = normalized,
-                SearchCount = 1,
-                SearchedAtUtc = DateTime.UtcNow
-            });
-        }
-        else
-        {
-            existing.SearchCount += 1;
-            existing.SearchedAtUtc = DateTime.UtcNow;
-        }
-
-        await db.SaveChangesAsync(ct);
-    }
-
-    public async Task<RecommendationsResponse> BuildRecommendationsAsync(
-        Guid userId,
+    private async Task<List<YouTubeCatalogTrack>> FetchCandidatePoolAsync(
+        IReadOnlyList<string> recentSearches,
+        IReadOnlyList<string> topArtists,
         string baseUrl,
-        CancellationToken ct = default)
+        CancellationToken ct)
     {
-        var cacheKey = $"recs:{userId}:v8";
-        if (cache.TryGetValue(cacheKey, out RecommendationsResponse? cached) && cached is not null)
-            return cached;
+        var queries = new List<string>();
+        queries.AddRange(topArtists.Take(3).Select(a => $"{a} \"Topic\""));
+        queries.AddRange(recentSearches.Take(2).Where(q => !string.IsNullOrWhiteSpace(q)));
 
-        var signals = await db.UserTrackSignals
-            .AsNoTracking()
-            .Where(s => s.UserId == userId)
-            .ToListAsync(ct);
+        if (queries.Count == 0)
+            return [];
 
-        var searches = await db.UserSearchLogs
-            .AsNoTracking()
-            .Where(l => l.UserId == userId)
-            .OrderByDescending(l => l.SearchedAtUtc)
-            .Take(8)
-            .ToListAsync(ct);
+        var tasks = queries
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .Take(4)
+            .Select(q => youtube.SearchAsync(q, baseUrl, limit: 12, officialOnly: true, ct));
 
-        var playlistNames = await db.Playlists
-            .AsNoTracking()
-            .Where(p => p.UserId == userId)
-            .Select(p => p.Name)
-            .ToListAsync(ct);
+        var results = await Task.WhenAll(tasks);
+        return SanitizeTracks(results.SelectMany(r => r));
+    }
 
-        var scoredSignals = signals
-            .Select(s => new
+    private static List<YouTubeCatalogTrack> RankWithContentAndDiversity(
+        IReadOnlyList<YouTubeCatalogTrack> candidates,
+        IReadOnlyDictionary<string, TrackAffinity> affinities,
+        Dictionary<string, double> artistScores,
+        Dictionary<string, double> albumScores,
+        bool discoveryMode,
+        int maxPerArtist,
+        int limit)
+    {
+        var scored = new List<(YouTubeCatalogTrack Track, double FinalScore)>();
+
+        foreach (var track in candidates)
+        {
+            if (IsNoiseTrack(track))
+                continue;
+
+            var key = YouTubeProvider.BuildCanonicalTrackKey(track.Artist, track.Title);
+            affinities.TryGetValue(key, out var affinity);
+
+            if (affinity is not null && affinity.MostlySkippedEarly && !affinity.IsLiked && affinity.Score < 1.5)
+                continue;
+
+            var contentScore = 0.0;
+            if (artistScores.TryGetValue(track.Artist, out var aScore))
+                contentScore += aScore * 0.6;
+
+            if (!string.IsNullOrWhiteSpace(track.Album)
+                && albumScores.TryGetValue($"{track.Artist}::{track.Album}", out var alScore))
+                contentScore += alScore * 0.5;
+
+            var personalScore = affinity?.Score ?? 0.0;
+
+            var finalScore = discoveryMode
+                ? (contentScore * 1.1) + (personalScore <= 0.5 ? 4.0 : personalScore * 0.25)
+                : personalScore + contentScore;
+
+            scored.Add((track, finalScore));
+        }
+
+        var artistCounts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        var selected = new List<YouTubeCatalogTrack>();
+
+        foreach (var item in scored.OrderByDescending(x => x.FinalScore))
+        {
+            var artistKey = item.Track.Artist.Trim();
+            artistCounts.TryGetValue(artistKey, out var count);
+            if (count >= maxPerArtist)
+                continue;
+
+            artistCounts[artistKey] = count + 1;
+            selected.Add(item.Track);
+
+            if (selected.Count >= limit)
+                break;
+        }
+
+        return selected;
+    }
+
+    private static List<RecommendedAlbumResponse> BuildRecommendedAlbums(
+        IReadOnlyList<YouTubeCatalogTrack> tracks,
+        Dictionary<string, double> albumScores,
+        int limit)
+    {
+        return tracks
+            .Where(t => !string.IsNullOrWhiteSpace(t.Album)
+                        && !t.Album.Equals("YouTube", StringComparison.OrdinalIgnoreCase)
+                        && !t.Album.Equals(t.Title, StringComparison.OrdinalIgnoreCase))
+            .GroupBy(t => $"{t.Artist.Trim()}::{t.Album.Trim()}", StringComparer.OrdinalIgnoreCase)
+            .Where(g => g.Count() >= 2)
+            .Select(g =>
             {
-                Signal = s,
-                Affinity = ComputeSignalAffinity(s)
-            })
-            .ToList();
-
-        var knownKeys = signals
-            .Select(s => $"{s.Provider}:{s.ExternalId}")
-            .ToHashSet(StringComparer.OrdinalIgnoreCase);
-
-        var knownCanonicalKeys = signals
-            .Select(s => YouTubeProvider.BuildCanonicalTrackKey(s.Artist, s.Title))
-            .ToHashSet(StringComparer.OrdinalIgnoreCase);
-
-        var earlySkippedKeys = signals
-            .Where(s => !s.IsLiked && s.EarlySkipCount >= 2 && s.CompletedCount == 0)
-            .Select(s => $"{s.Provider}:{s.ExternalId}")
-            .ToHashSet(StringComparer.OrdinalIgnoreCase);
-
-        var artistScores = scoredSignals
-            .GroupBy(x => x.Signal.Artist.Trim(), StringComparer.OrdinalIgnoreCase)
-            .Where(g => !string.IsNullOrWhiteSpace(g.Key))
-            .ToDictionary(
-                g => g.Key,
-                g => g.Sum(x => x.Affinity),
-                StringComparer.OrdinalIgnoreCase);
-
-        var topArtists = artistScores
-            .Where(kv => kv.Value > 0)
-            .OrderByDescending(kv => kv.Value)
-            .Take(6)
-            .Select(kv => kv.Key)
-            .ToList();
-
-        var nlpKeywords = ExtractNlpKeywords(
-            scoredSignals.Where(x => x.Affinity > 10).Select(x => x.Signal.Title),
-            playlistNames);
-
-        var discoveryQueries = new List<string>();
-        foreach (var artist in topArtists.Take(3))
-        {
-            discoveryQueries.Add($"artistas parecidos com {artist}");
-            discoveryQueries.Add($"{artist} topic");
-        }
-
-        if (nlpKeywords.Count > 0)
-            discoveryQueries.Add($"{string.Join(' ', nlpKeywords.Take(2))} topic");
-
-        foreach (var log in searches.Take(2))
-            discoveryQueries.Add(log.Query);
-
-        if (discoveryQueries.Count == 0)
-        {
-            discoveryQueries.Add("radiohead ok computer topic");
-            discoveryQueries.Add("foo fighters the colour and the shape topic");
-            discoveryQueries.Add("queen sheer heart attack topic");
-            discoveryQueries.Add("pantera cowboys from hell topic");
-        }
-
-        var discoveryPool = new List<YouTubeCatalogTrack>();
-        foreach (var q in discoveryQueries.Distinct(StringComparer.OrdinalIgnoreCase).Take(4))
-        {
-            var found = await youtube.SearchAsync(q, baseUrl, limit: 15, officialOnly: true, ct);
-            discoveryPool.AddRange(found);
-        }
-
-        var seenDiscoveryCanonical = new HashSet<string>(knownCanonicalKeys, StringComparer.OrdinalIgnoreCase);
-        var discoveryPerArtist = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
-
-        var filteredDiscovery = discoveryPool
-            .Where(t => !knownKeys.Contains($"{t.Provider}:{t.ExternalId}"))
-            .Where(t => !earlySkippedKeys.Contains($"{t.Provider}:{t.ExternalId}"))
-            .Where(t => !IsSlop(t.Title, t.DurationSeconds))
-            .DistinctBy(t => $"{t.Provider}:{t.ExternalId}")
-            .Where(t => seenDiscoveryCanonical.Add(YouTubeProvider.BuildCanonicalTrackKey(t.Artist, t.Title)))
-            .Select(t => new
-            {
-                Track = t,
-                Score = ScoreCandidate(t, artistScores, nlpKeywords)
+                var first = g.First();
+                albumScores.TryGetValue(g.Key, out var score);
+                return new
+                {
+                    Score = score + (g.Count() * 0.5),
+                    Album = new RecommendedAlbumResponse(
+                        $"rec-album-{g.Key.GetHashCode()}",
+                        first.Album.Trim(),
+                        first.Artist.Trim(),
+                        first.ArtworkUrl,
+                        g.Count(),
+                        g.ToList()
+                    )
+                };
             })
             .OrderByDescending(x => x.Score)
-            .Where(x =>
-            {
-                var artistKey = x.Track.Artist.Trim();
-                if (string.IsNullOrWhiteSpace(artistKey)) return true;
-                var count = discoveryPerArtist.TryGetValue(artistKey, out var current) ? current : 0;
-                if (count >= 2) return false;
-                discoveryPerArtist[artistKey] = count + 1;
-                return true;
-            })
-            .Select(x => x.Track)
-            .Take(12)
+            .Take(limit)
+            .Select(x => x.Album)
             .ToList();
+    }
 
-        var seenMixCanonical = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        var personalFavorites = scoredSignals
-            .Where(x => x.Affinity > 0 && !earlySkippedKeys.Contains($"{x.Signal.Provider}:{x.Signal.ExternalId}"))
-            .OrderByDescending(x => x.Affinity)
-            .Where(x => seenMixCanonical.Add(YouTubeProvider.BuildCanonicalTrackKey(x.Signal.Artist, x.Signal.Title)))
-            .Take(6)
-            .Select(x => new YouTubeCatalogTrack(
-                x.Signal.Provider,
-                x.Signal.ExternalId,
-                x.Signal.Title,
-                x.Signal.Artist,
-                string.IsNullOrWhiteSpace(x.Signal.Album) || x.Signal.Album == "YouTube"
-                    ? string.Empty
-                    : x.Signal.Album,
-                x.Signal.DurationSeconds,
-                x.Signal.ArtworkUrl ?? string.Empty,
-                $"{baseUrl}/api/catalog/stream/{x.Signal.ExternalId}"
-            ))
-            .ToList();
+    private static List<YouTubeCatalogTrack> SanitizeTracks(IEnumerable<YouTubeCatalogTrack> raw) =>
+        raw.Where(t => !IsNoiseTrack(t)).ToList();
 
-        var dailyMix = personalFavorites
-            .Concat(filteredDiscovery.Where(t => seenMixCanonical.Add(YouTubeProvider.BuildCanonicalTrackKey(t.Artist, t.Title))).Take(8))
-            .DistinctBy(t => $"{t.Provider}:{t.ExternalId}")
-            .Take(12)
-            .ToList();
+    private static List<YouTubeCatalogTrack> MergeAndDeduplicate(IEnumerable<YouTubeCatalogTrack> tracks)
+    {
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var list = new List<YouTubeCatalogTrack>();
 
-        var albumSeedTracks = dailyMix
-            .Concat(filteredDiscovery)
-            .DistinctBy(t => YouTubeProvider.BuildCanonicalTrackKey(t.Artist, t.Title))
-            .ToList();
-
-        var albums = new List<RecommendedAlbumResponse>();
-        var usedAlbumArtists = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-
-        foreach (var seed in albumSeedTracks)
+        foreach (var t in tracks)
         {
-            if (albums.Count >= 6) break;
-
-            var artistKey = seed.Artist.Trim();
-            if (string.IsNullOrWhiteSpace(artistKey) || !usedAlbumArtists.Add(artistKey))
+            if (string.IsNullOrWhiteSpace(t.ExternalId) || string.IsNullOrWhiteSpace(t.Title))
                 continue;
 
-            var albumHint = !string.IsNullOrWhiteSpace(seed.Album) && seed.Album != "YouTube"
-                ? seed.Album
-                : null;
-
-            var albumResult = await youtube.FindAlbumAsync(
-                seed.Artist,
-                albumHint,
-                baseUrl,
-                maxTracks: 10,
-                ct);
-
-            if (albumResult is not null && albumResult.Tracks is { Count: > 0 })
-            {
-                var albumTitle = string.IsNullOrWhiteSpace(albumResult.AlbumTitle)
-                    ? $"{seed.Artist} — Seleção Oficial"
-                    : albumResult.AlbumTitle;
-
-                albums.Add(new RecommendedAlbumResponse(
-                    $"album-{seed.ExternalId}",
-                    albumTitle,
-                    string.IsNullOrWhiteSpace(albumResult.Artist) ? seed.Artist : albumResult.Artist,
-                    string.IsNullOrWhiteSpace(albumResult.ArtworkUrl) ? (seed.ArtworkUrl ?? string.Empty) : albumResult.ArtworkUrl,
-                    albumResult.Tracks.Count,
-                    albumResult.Tracks
-                ));
-                continue;
-            }
-
-            var sameArtistTracks = albumSeedTracks
-                .Where(t => string.Equals(t.Artist.Trim(), artistKey, StringComparison.OrdinalIgnoreCase))
-                .Select(t => t with { Album = $"{seed.Artist} — Seleção Oficial" })
-                .Take(8)
-                .ToList();
-
-            if (sameArtistTracks.Count == 0)
-            {
-                sameArtistTracks.Add(seed with { Album = $"{seed.Artist} — Seleção Oficial" });
-            }
-
-            albums.Add(new RecommendedAlbumResponse(
-                $"album-{seed.ExternalId}",
-                $"{seed.Artist} — Seleção Oficial",
-                seed.Artist,
-                seed.ArtworkUrl ?? string.Empty,
-                sameArtistTracks.Count,
-                sameArtistTracks
-            ));
+            var key = YouTubeProvider.BuildCanonicalTrackKey(t.Artist, t.Title);
+            if (seen.Add(key))
+                list.Add(t);
         }
 
-        var shelves = new List<RecommendationShelfResponse>
-        {
-            new(
-                "daily-mix",
-                "Mix Diário",
-                "Faixas oficiais selecionadas com base no que você ouve e curte",
-                dailyMix
-            ),
-            new(
-                "discovery-weekly",
-                "Descoberta da Semana",
-                "Artistas relacionados e lançamentos sem versões repetidas",
-                filteredDiscovery
-            )
-        };
-
-        var response = new RecommendationsResponse(shelves, albums);
-        cache.Set(cacheKey, response, TimeSpan.FromMinutes(10));
-        return response;
+        return list;
     }
 
-    private static double ComputeSignalAffinity(UserTrackSignal s)
+    private static bool IsNoiseTrack(YouTubeCatalogTrack track) =>
+        YouTubeProvider.IsOfficialOrVariantNoise(
+            track.Title,
+            track.Artist,
+            track.DurationSeconds,
+            rawQuery: string.Empty);
+
+    private static void AddScore(IDictionary<string, double> map, string key, double delta)
     {
-        var baseScore = 0.0;
-        if (s.IsLiked) baseScore += 35;
-        baseScore += s.PlaylistAddCount * 30;
-        baseScore += s.CompletedCount * 15;
-        baseScore += Math.Min(s.PlayCount, 10) * 6;
-        baseScore -= s.EarlySkipCount * 25;
+        if (string.IsNullOrWhiteSpace(key))
+            return;
 
-        var daysSince = Math.Max(0, (DateTime.UtcNow - s.LastInteractedAtUtc).TotalDays);
-        var decay = Math.Exp(-daysSince / 21.0);
-        return baseScore * (0.45 + 0.55 * decay);
-    }
-
-    private static int ScoreCandidate(
-        YouTubeCatalogTrack track,
-        IReadOnlyDictionary<string, double> artistScores,
-        IReadOnlyCollection<string> keywords)
-    {
-        var score = 0;
-        if (!string.IsNullOrWhiteSpace(track.Artist) && artistScores.TryGetValue(track.Artist.Trim(), out var artistAff))
-            score += (int)Math.Clamp(artistAff * 0.5, -25, 35);
-
-        var titleLower = track.Title.ToLowerInvariant();
-        foreach (var kw in keywords)
-        {
-            if (titleLower.Contains(kw))
-                score += 12;
-        }
-
-        if (track.DurationSeconds is >= 90 and <= 480)
-            score += 15;
-
-        return score;
-    }
-
-    private static bool IsSlop(string title, int durationSeconds)
-    {
-        if (durationSeconds <= 0 || durationSeconds > 780)
-            return true;
-
-        var lower = title.ToLowerInvariant();
-        return SlopMarkers.Any(marker => lower.Contains(marker));
-    }
-
-    private static List<string> ExtractNlpKeywords(
-        IEnumerable<string> titles,
-        IEnumerable<string> playlistNames)
-    {
-        var counts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
-
-        foreach (var text in titles.Concat(playlistNames))
-        {
-            var words = Regex.Matches(text.ToLowerInvariant(), @"[a-zà-ú]{3,}")
-                .Select(m => m.Value)
-                .Where(w => !StopWords.Contains(w));
-
-            foreach (var w in words)
-            {
-                counts[w] = counts.TryGetValue(w, out var c) ? c + 1 : 1;
-            }
-        }
-
-        return counts
-            .OrderByDescending(kv => kv.Value)
-            .Take(6)
-            .Select(kv => kv.Key)
-            .ToList();
+        map[key] = map.TryGetValue(key, out var current) ? current + delta : delta;
     }
 }

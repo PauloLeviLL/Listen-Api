@@ -1,9 +1,11 @@
 using System.Text;
+using System.Threading.RateLimiting;
 using Listen.Api.Endpoints;
 using Listen.Api.Infrastructure.Persistence;
 using Listen.Api.Infrastructure.Providers;
 using Listen.Api.Services;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
+using Microsoft.AspNetCore.RateLimiting;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.IdentityModel.Tokens;
 
@@ -11,7 +13,10 @@ var builder = WebApplication.CreateBuilder(args);
 
 var jwtSecret = builder.Configuration["Auth:JwtSecret"];
 if (string.IsNullOrWhiteSpace(jwtSecret) || jwtSecret.Length < 32)
-    jwtSecret = "listen-dev-super-secret-jwt-key-minimum-32-chars!!";
+{
+    throw new InvalidOperationException(
+        "Configure Auth:JwtSecret (ou Auth__JwtSecret) com pelo menos 32 caracteres antes de iniciar a API.");
+}
 
 var jwtIssuer = builder.Configuration["Auth:Issuer"] ?? "Listen.Api";
 var jwtAudience = builder.Configuration["Auth:Audience"] ?? "Listen.Clients";
@@ -23,6 +28,25 @@ builder.Services.AddMemoryCache();
 builder.Services.AddSingleton<YouTubeProvider>();
 builder.Services.AddScoped<RecommendationService>();
 builder.Services.AddScoped<AuthService>();
+
+builder.Services.AddRateLimiter(options =>
+{
+    options.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
+    options.AddPolicy("api", context =>
+    {
+        var partitionKey = context.User?.Identity?.IsAuthenticated == true
+            ? context.User.Identity!.Name ?? context.Connection.RemoteIpAddress?.ToString() ?? "auth"
+            : context.Connection.RemoteIpAddress?.ToString() ?? "anon";
+
+        return RateLimitPartition.GetFixedWindowLimiter(partitionKey, _ => new FixedWindowRateLimiterOptions
+        {
+            PermitLimit = 120,
+            Window = TimeSpan.FromMinutes(1),
+            QueueProcessingOrder = QueueProcessingOrder.OldestFirst,
+            QueueLimit = 10
+        });
+    });
+});
 
 builder.Services
     .AddAuthentication(JwtBearerDefaults.AuthenticationScheme)
@@ -42,11 +66,14 @@ builder.Services
 
 builder.Services.AddAuthorization();
 
+var allowedOrigins = builder.Configuration.GetSection("Cors:AllowedOrigins").Get<string[]>()
+    ?? ["http://localhost:5173", "http://localhost:1420", "http://localhost:3000"];
+
 builder.Services.AddCors(options =>
 {
     options.AddDefaultPolicy(policy =>
         policy
-            .AllowAnyOrigin()
+            .WithOrigins(allowedOrigins)
             .AllowAnyHeader()
             .AllowAnyMethod());
 });
@@ -56,18 +83,21 @@ var app = builder.Build();
 using (var scope = app.Services.CreateScope())
 {
     var db = scope.ServiceProvider.GetRequiredService<ListenDbContext>();
-    await db.Database.EnsureCreatedAsync();
+    await db.Database.MigrateAsync();
 }
 
 app.UseCors();
+app.UseRateLimiter();
 app.UseAuthentication();
 app.UseAuthorization();
 
-app.MapGet("/health", () => Results.Ok(new { status = "ok" }));
-app.MapAuthEndpoints();
-app.MapCatalogEndpoints();
-app.MapLibraryEndpoints();
-app.MapPlaylistEndpoints();
-app.MapRecommendationEndpoints();
+var apiGroup = app.MapGroup(string.Empty).RequireRateLimiting("api");
+
+apiGroup.MapGet("/health", () => Results.Ok(new { status = "ok" }));
+apiGroup.MapAuthEndpoints();
+apiGroup.MapCatalogEndpoints();
+apiGroup.MapLibraryEndpoints();
+apiGroup.MapPlaylistEndpoints();
+apiGroup.MapRecommendationEndpoints();
 
 app.Run();
