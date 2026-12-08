@@ -1,7 +1,10 @@
 using System.Security.Claims;
+using System.Text.Json;
+using Listen.Api.Contracts;
 using Listen.Api.Domain;
 using Listen.Api.Infrastructure.Persistence;
 using Listen.Api.Infrastructure.Providers;
+using Listen.Api.Services;
 using Microsoft.EntityFrameworkCore;
 
 namespace Listen.Api.Endpoints;
@@ -47,6 +50,7 @@ public static class LibraryEndpoints
             YouTubeCatalogTrack dto,
             ClaimsPrincipal principal,
             ListenDbContext db,
+            RecommendationService recommender,
             CancellationToken ct) =>
         {
             if (!TryGetUserId(principal, out var userId))
@@ -56,27 +60,32 @@ public static class LibraryEndpoints
                 t => t.UserId == userId && t.Provider == dto.Provider && t.ExternalId == dto.ExternalId,
                 ct);
 
+            bool isLiked;
             if (existing is not null)
             {
                 db.TrackReferences.Remove(existing);
-                await db.SaveChangesAsync(ct);
-                return Results.Ok(new { externalId = dto.ExternalId, isLiked = false });
+                isLiked = false;
+            }
+            else
+            {
+                db.TrackReferences.Add(new TrackReference
+                {
+                    UserId = userId,
+                    Provider = dto.Provider,
+                    ExternalId = dto.ExternalId,
+                    Title = dto.Title,
+                    Artist = dto.Artist,
+                    Album = dto.Album,
+                    DurationSeconds = dto.DurationSeconds,
+                    ArtworkUrl = dto.ArtworkUrl
+                });
+                isLiked = true;
             }
 
-            db.TrackReferences.Add(new TrackReference
-            {
-                UserId = userId,
-                Provider = dto.Provider,
-                ExternalId = dto.ExternalId,
-                Title = dto.Title,
-                Artist = dto.Artist,
-                Album = dto.Album,
-                DurationSeconds = dto.DurationSeconds,
-                ArtworkUrl = dto.ArtworkUrl
-            });
-
             await db.SaveChangesAsync(ct);
-            return Results.Ok(new { externalId = dto.ExternalId, isLiked = true });
+            await recommender.SyncLikeSignalAsync(userId, dto, isLiked, ct);
+
+            return Results.Ok(new { externalId = dto.ExternalId, isLiked });
         });
 
         group.MapGet("/history", async (
@@ -188,6 +197,97 @@ public static class LibraryEndpoints
             return Results.NoContent();
         });
 
+        group.MapPost("/searches", async (
+            SearchQueryLogRequest dto,
+            ClaimsPrincipal principal,
+            RecommendationService recommender,
+            CancellationToken ct) =>
+        {
+            if (!TryGetUserId(principal, out var userId))
+                return Results.Unauthorized();
+
+            await recommender.RecordSearchQueryAsync(userId, dto.Query, ct);
+            return Results.NoContent();
+        });
+
+        group.MapGet("/session", async (
+            ClaimsPrincipal principal,
+            ListenDbContext db,
+            HttpContext http,
+            CancellationToken ct) =>
+        {
+            if (!TryGetUserId(principal, out var userId))
+                return Results.Unauthorized();
+
+            var session = await db.UserPlaybackSessions
+                .AsNoTracking()
+                .FirstOrDefaultAsync(s => s.UserId == userId, ct);
+
+            if (session is null)
+                return Results.Ok(new PlaybackSessionDto(null, 0, false, "off", []));
+
+            var baseUrl = $"{http.Request.Scheme}://{http.Request.Host}";
+            YouTubeCatalogTrack? current = null;
+            if (!string.IsNullOrWhiteSpace(session.CurrentTrackJson))
+            {
+                var parsed = JsonSerializer.Deserialize<YouTubeCatalogTrack>(session.CurrentTrackJson);
+                if (parsed is not null)
+                    current = parsed with { StreamUrl = $"{baseUrl}/api/catalog/stream/{parsed.ExternalId}" };
+            }
+
+            var queue = new List<YouTubeCatalogTrack>();
+            if (!string.IsNullOrWhiteSpace(session.QueueJson))
+            {
+                var parsedQueue = JsonSerializer.Deserialize<List<YouTubeCatalogTrack>>(session.QueueJson) ?? [];
+                queue = parsedQueue
+                    .Take(50)
+                    .Select(t => t with { StreamUrl = $"{baseUrl}/api/catalog/stream/{t.ExternalId}" })
+                    .ToList();
+            }
+
+            return Results.Ok(new PlaybackSessionDto(
+                current,
+                session.PositionSeconds,
+                session.Shuffle,
+                session.RepeatMode,
+                queue
+            ));
+        });
+
+        group.MapPut("/session", async (
+            PlaybackSessionDto dto,
+            ClaimsPrincipal principal,
+            ListenDbContext db,
+            CancellationToken ct) =>
+        {
+            if (!TryGetUserId(principal, out var userId))
+                return Results.Unauthorized();
+
+            var safeQueue = (dto.Queue ?? [])
+                .Where(t => t.Provider != "local")
+                .Take(50)
+                .ToList();
+
+            var safeCurrent = dto.CurrentTrack is { Provider: not "local" } ? dto.CurrentTrack : null;
+
+            var session = await db.UserPlaybackSessions.FirstOrDefaultAsync(s => s.UserId == userId, ct);
+            if (session is null)
+            {
+                session = new UserPlaybackSession { UserId = userId };
+                db.UserPlaybackSessions.Add(session);
+            }
+
+            session.CurrentTrackJson = safeCurrent is null ? null : JsonSerializer.Serialize(safeCurrent);
+            session.PositionSeconds = Math.Max(0, dto.PositionSeconds);
+            session.Shuffle = dto.Shuffle;
+            session.RepeatMode = string.IsNullOrWhiteSpace(dto.RepeatMode) ? "off" : dto.RepeatMode;
+            session.QueueJson = JsonSerializer.Serialize(safeQueue);
+            session.UpdatedAtUtc = DateTime.UtcNow;
+
+            await db.SaveChangesAsync(ct);
+            return Results.NoContent();
+        });
+
         return app;
     }
 
@@ -197,3 +297,5 @@ public static class LibraryEndpoints
         return Guid.TryParse(rawId, out userId);
     }
 }
+
+public sealed record SearchQueryLogRequest(string Query);

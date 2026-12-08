@@ -10,6 +10,9 @@ public class ListenDbContext(DbContextOptions<ListenDbContext> options) : DbCont
     public DbSet<Playlist> Playlists => Set<Playlist>();
     public DbSet<PlaylistTrack> PlaylistTracks => Set<PlaylistTrack>();
     public DbSet<PlaybackHistoryItem> PlaybackHistory => Set<PlaybackHistoryItem>();
+    public DbSet<UserTrackSignal> UserTrackSignals => Set<UserTrackSignal>();
+    public DbSet<UserSearchLog> UserSearchLogs => Set<UserSearchLog>();
+    public DbSet<UserPlaybackSession> UserPlaybackSessions => Set<UserPlaybackSession>();
 
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
@@ -89,6 +92,50 @@ public class ListenDbContext(DbContextOptions<ListenDbContext> options) : DbCont
             entity.HasOne(h => h.User)
                 .WithMany(u => u.PlaybackHistory)
                 .HasForeignKey(h => h.UserId)
+                .OnDelete(DeleteBehavior.Cascade);
+        });
+
+        modelBuilder.Entity<UserTrackSignal>(entity =>
+        {
+            entity.HasKey(s => s.Id);
+            entity.Property(s => s.Provider).HasMaxLength(40).IsRequired();
+            entity.Property(s => s.ExternalId).HasMaxLength(128).IsRequired();
+            entity.Property(s => s.Title).HasMaxLength(300).IsRequired();
+            entity.Property(s => s.Artist).HasMaxLength(200).IsRequired();
+            entity.Property(s => s.Album).HasMaxLength(200).IsRequired();
+            entity.Property(s => s.ArtworkUrl).HasMaxLength(512);
+
+            entity.HasIndex(s => new { s.UserId, s.Provider, s.ExternalId }).IsUnique();
+            entity.HasIndex(s => new { s.UserId, s.LastInteractedAtUtc });
+
+            entity.HasOne(s => s.User)
+                .WithMany()
+                .HasForeignKey(s => s.UserId)
+                .OnDelete(DeleteBehavior.Cascade);
+        });
+
+        modelBuilder.Entity<UserSearchLog>(entity =>
+        {
+            entity.HasKey(l => l.Id);
+            entity.Property(l => l.Query).HasMaxLength(200).IsRequired();
+
+            entity.HasIndex(l => new { l.UserId, l.Query }).IsUnique();
+
+            entity.HasOne(l => l.User)
+                .WithMany()
+                .HasForeignKey(l => l.UserId)
+                .OnDelete(DeleteBehavior.Cascade);
+        });
+
+        modelBuilder.Entity<UserPlaybackSession>(entity =>
+        {
+            entity.HasKey(ps => ps.UserId);
+            entity.Property(ps => ps.RepeatMode).HasMaxLength(16).IsRequired();
+            entity.Property(ps => ps.QueueJson).IsRequired();
+
+            entity.HasOne(ps => ps.User)
+                .WithMany()
+                .HasForeignKey(ps => ps.UserId)
                 .OnDelete(DeleteBehavior.Cascade);
         });
     }

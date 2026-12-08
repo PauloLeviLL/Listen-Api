@@ -21,6 +21,7 @@ builder.Services.AddDbContext<ListenDbContext>(options =>
 
 builder.Services.AddMemoryCache();
 builder.Services.AddSingleton<YouTubeProvider>();
+builder.Services.AddScoped<RecommendationService>();
 builder.Services.AddScoped<AuthService>();
 
 builder.Services
@@ -67,5 +68,6 @@ app.MapAuthEndpoints();
 app.MapCatalogEndpoints();
 app.MapLibraryEndpoints();
 app.MapPlaylistEndpoints();
+app.MapRecommendationEndpoints();
 
 app.Run();

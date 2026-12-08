@@ -2,11 +2,15 @@ using Listen.Api.Infrastructure.Providers;
 
 namespace Listen.Api.Contracts;
 
-public record CreatePlaylistRequest(string Name, string? Description);
+public sealed record CreatePlaylistRequest(string Name, string? Description);
 
-public record UpdatePlaylistRequest(string Name, string? Description);
+public sealed record UpdatePlaylistRequest(string Name, string? Description);
 
-public record PlaylistSummaryResponse(
+public sealed record ReorderPlaylistTracksRequest(IReadOnlyList<TrackKeyDto> Tracks);
+
+public sealed record TrackKeyDto(string Provider, string ExternalId);
+
+public sealed record PlaylistSummaryResponse(
     Guid Id,
     string Name,
     string? Description,
@@ -15,7 +19,7 @@ public record PlaylistSummaryResponse(
     DateTime UpdatedAtUtc
 );
 
-public record PlaylistDetailResponse(
+public sealed record PlaylistDetailResponse(
     Guid Id,
     string Name,
     string? Description,

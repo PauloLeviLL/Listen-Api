@@ -3,6 +3,7 @@ using Listen.Api.Contracts;
 using Listen.Api.Domain;
 using Listen.Api.Infrastructure.Persistence;
 using Listen.Api.Infrastructure.Providers;
+using Listen.Api.Services;
 using Microsoft.EntityFrameworkCore;
 
 namespace Listen.Api.Endpoints;
@@ -188,6 +189,7 @@ public static class PlaylistEndpoints
             YouTubeCatalogTrack dto,
             ClaimsPrincipal principal,
             ListenDbContext db,
+            RecommendationService recommender,
             CancellationToken ct) =>
         {
             if (!TryGetUserId(principal, out var userId))
@@ -225,8 +227,46 @@ public static class PlaylistEndpoints
 
             playlist.UpdatedAtUtc = DateTime.UtcNow;
             await db.SaveChangesAsync(ct);
+            await recommender.SyncPlaylistAddSignalAsync(userId, dto, ct);
 
             return Results.Ok(new { playlistId = playlist.Id, externalId = dto.ExternalId });
+        });
+
+        group.MapPut("/{id:guid}/tracks/reorder", async (
+            Guid id,
+            ReorderPlaylistTracksRequest request,
+            ClaimsPrincipal principal,
+            ListenDbContext db,
+            CancellationToken ct) =>
+        {
+            if (!TryGetUserId(principal, out var userId))
+                return Results.Unauthorized();
+
+            var playlist = await db.Playlists
+                .Include(p => p.Tracks)
+                .FirstOrDefaultAsync(p => p.Id == id && p.UserId == userId, ct);
+
+            if (playlist is null)
+                return Results.NotFound();
+
+            var positionMap = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            for (var i = 0; i < request.Tracks.Count; i++)
+            {
+                var key = $"{request.Tracks[i].Provider}:{request.Tracks[i].ExternalId}";
+                positionMap.TryAdd(key, i);
+            }
+
+            var ordered = playlist.Tracks
+                .OrderBy(t => positionMap.TryGetValue($"{t.Provider}:{t.ExternalId}", out var pos) ? pos : int.MaxValue)
+                .ThenBy(t => t.Position)
+                .ToList();
+
+            for (var i = 0; i < ordered.Count; i++)
+                ordered[i].Position = i;
+
+            playlist.UpdatedAtUtc = DateTime.UtcNow;
+            await db.SaveChangesAsync(ct);
+            return Results.NoContent();
         });
 
         group.MapDelete("/{id:guid}/tracks/{provider}/{externalId}", async (
