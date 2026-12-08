@@ -1,3 +1,4 @@
+using System.Net;
 using System.Text.RegularExpressions;
 using Listen.Api.Contracts;
 using Microsoft.Extensions.Caching.Memory;
@@ -30,6 +31,16 @@ public sealed record YouTubeAlbumSearchResult(
 
 public sealed class YouTubeProvider(IMemoryCache cache)
 {
+    private sealed record ArtistVisualMedia(string? AvatarUrl, string? BannerUrl);
+
+    private static readonly HttpClient SharedHttp = new(new HttpClientHandler
+    {
+        AutomaticDecompression = DecompressionMethods.All
+    })
+    {
+        Timeout = TimeSpan.FromSeconds(6)
+    };
+
     private static readonly string[] HardNoiseKeywords =
     [
         "mix",
@@ -335,9 +346,9 @@ public sealed class YouTubeProvider(IMemoryCache cache)
         var resolvedArtists = await Task.WhenAll(
             orderedArtists.Select(async a =>
             {
-                var ytAvatar = await ResolveArtistAvatarUrlAsync(a.Name, ct);
-                return !string.IsNullOrWhiteSpace(ytAvatar)
-                    ? a with { AvatarUrl = ytAvatar }
+                var media = await ResolveArtistMediaAsync(a.Name, ct);
+                return !string.IsNullOrWhiteSpace(media.AvatarUrl)
+                    ? a with { AvatarUrl = media.AvatarUrl }
                     : a;
             }));
 
@@ -367,7 +378,7 @@ public sealed class YouTubeProvider(IMemoryCache cache)
         CancellationToken ct = default)
     {
         var cleanName = CleanArtist(artistName).Trim();
-        var cacheKey = $"yt:artist-profile:v10:{cleanName.ToLowerInvariant()}:{baseUrl}";
+        var cacheKey = $"yt:artist-profile:v11:{cleanName.ToLowerInvariant()}:{baseUrl}";
 
         if (cache.TryGetValue(cacheKey, out ArtistProfileResponse? cached) && cached is not null)
         {
@@ -377,14 +388,14 @@ public sealed class YouTubeProvider(IMemoryCache cache)
         var topTracksTask = SearchAsync($"{cleanName} topic", baseUrl, limit: 12, officialOnly: true, ct);
         var albumsTask = SearchAlbumsAsync($"{cleanName} studio album", cleanName, baseUrl, limit: 6, maxTracksPerAlbum: 10, ct);
         var relatedTask = SearchAsync($"artistas parecidos com {cleanName}", baseUrl, limit: 14, officialOnly: true, ct);
-        var channelAvatarTask = ResolveArtistAvatarUrlAsync(cleanName, ct);
+        var mediaTask = ResolveArtistMediaAsync(cleanName, ct);
 
-        await Task.WhenAll(topTracksTask, albumsTask, relatedTask, channelAvatarTask);
+        await Task.WhenAll(topTracksTask, albumsTask, relatedTask, mediaTask);
 
         var rawTop = await topTracksTask;
         var rawAlbums = await albumsTask;
         var rawRelated = await relatedTask;
-        var channelAvatar = await channelAvatarTask;
+        var media = await mediaTask;
 
         var topTracks = rawTop
             .Where(t => t.Artist.Contains(cleanName, StringComparison.OrdinalIgnoreCase)
@@ -433,9 +444,9 @@ public sealed class YouTubeProvider(IMemoryCache cache)
         var resolvedRelated = await Task.WhenAll(
             baseRelated.Select(async rel =>
             {
-                var ytAvatar = await ResolveArtistAvatarUrlAsync(rel.Name, ct);
-                return !string.IsNullOrWhiteSpace(ytAvatar)
-                    ? rel with { AvatarUrl = ytAvatar }
+                var relMedia = await ResolveArtistMediaAsync(rel.Name, ct);
+                return !string.IsNullOrWhiteSpace(relMedia.AvatarUrl)
+                    ? rel with { AvatarUrl = relMedia.AvatarUrl }
                     : rel;
             }));
 
@@ -443,11 +454,8 @@ public sealed class YouTubeProvider(IMemoryCache cache)
             ?? albums.FirstOrDefault()?.ArtworkUrl
             ?? string.Empty;
 
-        var heroAvatar = !string.IsNullOrWhiteSpace(channelAvatar) ? channelAvatar : fallbackArt;
-
-        var bannerArt = topTracks
-            .Select(t => t.ArtworkUrl.Replace("hqdefault.jpg", "maxresdefault.jpg", StringComparison.OrdinalIgnoreCase))
-            .FirstOrDefault() ?? heroAvatar;
+        var heroAvatar = !string.IsNullOrWhiteSpace(media.AvatarUrl) ? media.AvatarUrl : fallbackArt;
+        var bannerArt = !string.IsNullOrWhiteSpace(media.BannerUrl) ? media.BannerUrl : heroAvatar;
 
         var profile = new ArtistProfileResponse(
             cleanName,
@@ -520,16 +528,16 @@ public sealed class YouTubeProvider(IMemoryCache cache)
         return false;
     }
 
-    private async Task<string?> ResolveArtistAvatarUrlAsync(
+    private async Task<ArtistVisualMedia> ResolveArtistMediaAsync(
         string artistName,
         CancellationToken ct = default)
     {
         var clean = CleanArtist(artistName).Trim();
         if (string.IsNullOrWhiteSpace(clean))
-            return null;
+            return new ArtistVisualMedia(null, null);
 
-        var cacheKey = $"yt:artist-avatar:v1:{clean.ToLowerInvariant()}";
-        if (cache.TryGetValue(cacheKey, out string? cached))
+        var cacheKey = $"yt:artist-media:v2:{clean.ToLowerInvariant()}";
+        if (cache.TryGetValue(cacheKey, out ArtistVisualMedia? cached) && cached is not null)
             return cached;
 
         ChannelSearchResult? bestChannel = null;
@@ -556,6 +564,7 @@ public sealed class YouTubeProvider(IMemoryCache cache)
         }
 
         string? avatarUrl = null;
+        string? bannerUrl = null;
 
         if (bestChannel is not null)
         {
@@ -572,14 +581,71 @@ public sealed class YouTubeProvider(IMemoryCache cache)
                     .OrderByDescending(t => t.Resolution.Area)
                     .FirstOrDefault()?.Url;
             }
+
+            try
+            {
+                using var req = new HttpRequestMessage(HttpMethod.Get, $"https://www.youtube.com/channel/{bestChannel.Id.Value}");
+                req.Headers.UserAgent.ParseAdd("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36");
+                req.Headers.AcceptLanguage.ParseAdd("pt-BR,pt;q=0.9,en;q=0.8");
+
+                using var res = await SharedHttp.SendAsync(req, ct);
+                if (res.IsSuccessStatusCode)
+                {
+                    var html = await res.Content.ReadAsStringAsync(ct);
+                    var bannerMatches = Regex.Matches(
+                        html,
+                        @"https://yt3\.(?:googleusercontent|ggpht)\.com/[a-zA-Z0-9_\-]+=(?:w\d+-fcrop64=[^""\\]+|w\d+[^""\\]*)",
+                        RegexOptions.IgnoreCase);
+
+                    var wideBanner = bannerMatches
+                        .Select(m => m.Value.Replace(@"\u0026", "&"))
+                        .FirstOrDefault(u =>
+                            u.Contains("w2560", StringComparison.OrdinalIgnoreCase) ||
+                            u.Contains("w2120", StringComparison.OrdinalIgnoreCase) ||
+                            u.Contains("w1707", StringComparison.OrdinalIgnoreCase) ||
+                            u.Contains("w1060", StringComparison.OrdinalIgnoreCase));
+
+                    if (!string.IsNullOrWhiteSpace(wideBanner))
+                    {
+                        bannerUrl = wideBanner;
+                    }
+                }
+            }
+            catch
+            {
+                // Ignora falha de rede e usa fallback abaixo
+            }
         }
 
-        if (!string.IsNullOrWhiteSpace(avatarUrl))
+        if (string.IsNullOrWhiteSpace(avatarUrl) || string.IsNullOrWhiteSpace(bannerUrl))
         {
-            cache.Set(cacheKey, avatarUrl, TimeSpan.FromHours(6));
+            try
+            {
+                var deezerJson = await SharedHttp.GetStringAsync(
+                    $"https://api.deezer.com/search/artist?q={Uri.EscapeDataString(clean)}&limit=1",
+                    ct);
+
+                var picMatch = Regex.Match(deezerJson, @"""picture_xl""\s*:\s*""([^""]+)""");
+                if (picMatch.Success)
+                {
+                    var deezerPic = picMatch.Groups[1].Value.Replace(@"\/", "/");
+                    avatarUrl ??= deezerPic;
+                    bannerUrl ??= deezerPic;
+                }
+            }
+            catch
+            {
+                // Ignora se offline
+            }
         }
 
-        return avatarUrl;
+        var media = new ArtistVisualMedia(avatarUrl, bannerUrl);
+        if (!string.IsNullOrWhiteSpace(avatarUrl) || !string.IsNullOrWhiteSpace(bannerUrl))
+        {
+            cache.Set(cacheKey, media, TimeSpan.FromHours(6));
+        }
+
+        return media;
     }
 
     private static int ScorePlaylist(PlaylistSearchResult playlist, string requiredArtist, string cleanQuery)
