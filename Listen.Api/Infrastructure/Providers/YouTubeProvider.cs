@@ -83,6 +83,49 @@ public sealed partial class YouTubeProvider(IMemoryCache cache) : IDisposable
         "paródia"
     ];
 
+    private static readonly string[] NonArtistChannelKeywords =
+    [
+        "vamos tocar",
+        "como tocar",
+        "tocar sax",
+        "partitura",
+        "cifra",
+        "cifras",
+        "tablatura",
+        "aula de",
+        "aulas de",
+        "curso de",
+        "lesson",
+        "lessons",
+        "how to play",
+        "sheet music",
+        "backing",
+        "karaoke",
+        "instrumental",
+        "cover",
+        "covers",
+        "tribute",
+        "dj set",
+        "mixtape",
+        "compilação",
+        "compilation",
+        "playlist",
+        "radio",
+        "tv",
+        "canal",
+        "oficial da",
+        "fã clube",
+        "fan club",
+        "lyrics",
+        "letras",
+        "traduções",
+        "traducoes",
+        "reaction",
+        "react",
+        "podcast",
+        "cortes"
+    ];
+
     private readonly YoutubeClient _youtube = new();
 
     public void Dispose()
@@ -312,7 +355,7 @@ public sealed partial class YouTubeProvider(IMemoryCache cache) : IDisposable
         foreach (var t in tracks)
         {
             var artistName = CleanArtist(t.Artist).Trim();
-            if (string.IsNullOrWhiteSpace(artistName))
+            if (!IsPlausibleArtistName(artistName))
                 continue;
 
             var normArtist = NormalizeForComparison(artistName);
@@ -334,19 +377,21 @@ public sealed partial class YouTubeProvider(IMemoryCache cache) : IDisposable
             }
         }
 
-        // Se nenhuma faixa teve match direto no nome do artista, pega o artista principal da primeira faixa
         if (artistCandidates.Count == 0 && tracks.Count > 0)
         {
-            var firstArtist = CleanArtist(tracks[0].Artist).Trim();
-            if (!string.IsNullOrWhiteSpace(firstArtist))
+            var firstPlausible = tracks
+                .Select(t => new { Name = CleanArtist(t.Artist).Trim(), t.ArtworkUrl })
+                .FirstOrDefault(x => IsPlausibleArtistName(x.Name));
+
+            if (firstPlausible is not null)
             {
-                var normFirst = NormalizeForComparison(firstArtist);
-                artistCandidates[firstArtist] = (
+                var normFirst = NormalizeForComparison(firstPlausible.Name);
+                artistCandidates[firstPlausible.Name] = (
                     new ArtistCardDto(
                         $"artist-{normFirst.Replace(' ', '-')}",
-                        firstArtist,
+                        firstPlausible.Name,
                         "Artista",
-                        tracks[0].ArtworkUrl
+                        firstPlausible.ArtworkUrl
                     ),
                     10
                 );
@@ -395,7 +440,7 @@ public sealed partial class YouTubeProvider(IMemoryCache cache) : IDisposable
         CancellationToken ct = default)
     {
         var cleanName = CleanArtist(artistName).Trim();
-        var cacheKey = $"yt:artist-profile:v16-balanced:{cleanName.ToLowerInvariant()}:{baseUrl}";
+        var cacheKey = $"yt:artist-profile:v18-deezer-related:{cleanName.ToLowerInvariant()}:{baseUrl}";
 
         if (cache.TryGetValue(cacheKey, out ArtistProfileResponse? cached) && cached is not null)
         {
@@ -404,14 +449,12 @@ public sealed partial class YouTubeProvider(IMemoryCache cache) : IDisposable
 
         var topTracksTask = SearchAsync(cleanName, baseUrl, limit: 18, officialOnly: true, ct);
         var albumsTask = SearchAlbumsAsync($"{cleanName} album", cleanName, baseUrl, limit: 8, maxTracksPerAlbum: 10, ct);
-        var relatedTask = SearchAsync($"{cleanName} music", baseUrl, limit: 12, officialOnly: true, ct);
         var mediaTask = ResolveArtistMediaAsync(cleanName, ct);
 
-        await Task.WhenAll(topTracksTask, albumsTask, relatedTask, mediaTask);
+        await Task.WhenAll(topTracksTask, albumsTask, mediaTask);
 
         var rawTop = await topTracksTask;
         var rawAlbums = await albumsTask;
-        var rawRelated = await relatedTask;
         var media = await mediaTask;
 
         var ownArtistTracks = rawTop
@@ -444,27 +487,7 @@ public sealed partial class YouTubeProvider(IMemoryCache cache) : IDisposable
             .Take(6)
             .ToList();
 
-        var baseRelated = rawRelated
-            .Where(t => !string.IsNullOrWhiteSpace(t.Artist)
-                        && !IsSameArtist(t.Artist, cleanName))
-            .DistinctBy(t => NormalizeForComparison(t.Artist))
-            .Take(5)
-            .Select(t => new ArtistCardDto(
-                $"related-{NormalizeForComparison(t.Artist).Replace(' ', '-')}",
-                t.Artist.Trim(),
-                "Artista",
-                t.ArtworkUrl
-            ))
-            .ToList();
-
-        var resolvedRelated = await Task.WhenAll(
-            baseRelated.Select(async rel =>
-            {
-                var relMedia = await ResolveArtistMediaAsync(rel.Name, ct);
-                return !string.IsNullOrWhiteSpace(relMedia.AvatarUrl)
-                    ? rel with { AvatarUrl = relMedia.AvatarUrl }
-                    : rel;
-            }));
+        var resolvedRelated = await ResolveRelatedArtistsAsync(cleanName, rawTop, ct);
 
         var fallbackArt = topTracks.FirstOrDefault()?.ArtworkUrl
             ?? albums.FirstOrDefault()?.ArtworkUrl
@@ -520,6 +543,118 @@ public sealed partial class YouTubeProvider(IMemoryCache cache) : IDisposable
 
     public static bool IsOfficialOrVariantNoise(string title, string channelTitle, int durationSeconds, string rawQuery) =>
         IsHardNoise(title, channelTitle, durationSeconds, rawQuery);
+
+    private async Task<IReadOnlyList<ArtistCardDto>> ResolveRelatedArtistsAsync(
+        string artistName,
+        IEnumerable<YouTubeCatalogTrack> seedTracks,
+        CancellationToken ct = default)
+    {
+        var results = new List<ArtistCardDto>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            NormalizeForComparison(artistName)
+        };
+
+        try
+        {
+            using var lookupCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            lookupCts.CancelAfter(TimeSpan.FromSeconds(5));
+            var token = lookupCts.Token;
+
+            var searchJson = await SharedHttp.GetStringAsync(
+                $"https://api.deezer.com/search/artist?q={Uri.EscapeDataString(artistName)}&limit=3",
+                token);
+
+            var idMatch = DeezerArtistIdRegex().Match(searchJson);
+            if (idMatch.Success)
+            {
+                var artistId = idMatch.Groups[1].Value;
+                var relatedJson = await SharedHttp.GetStringAsync(
+                    $"https://api.deezer.com/artist/{artistId}/related?limit=8",
+                    token);
+
+                foreach (Match item in DeezerRelatedArtistRegex().Matches(relatedJson))
+                {
+                    var name = WebUtility.HtmlDecode(item.Groups[1].Value).Trim();
+                    var pic = item.Groups[2].Value.Replace(@"\/", "/");
+                    var norm = NormalizeForComparison(name);
+
+                    if (IsPlausibleArtistName(name) && seen.Add(norm))
+                    {
+                        results.Add(new ArtistCardDto(
+                            $"related-{norm.Replace(' ', '-')}",
+                            name,
+                            "Artista",
+                            pic
+                        ));
+
+                        if (results.Count >= 6)
+                            return results;
+                    }
+                }
+            }
+        }
+        catch
+        {
+        }
+
+        foreach (var track in seedTracks)
+        {
+            var featMatch = FeatExtractRegex().Match(track.Title);
+            if (!featMatch.Success)
+                continue;
+
+            var collabRaw = featMatch.Groups[1].Value
+                .Split([',', '&', '/'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+
+            foreach (var collab in collabRaw)
+            {
+                var cleanCollab = CleanArtist(collab).Trim();
+                var norm = NormalizeForComparison(cleanCollab);
+
+                if (IsPlausibleArtistName(cleanCollab) && seen.Add(norm))
+                {
+                    var media = await ResolveArtistMediaAsync(cleanCollab, ct);
+                    results.Add(new ArtistCardDto(
+                        $"related-{norm.Replace(' ', '-')}",
+                        cleanCollab,
+                        "Artista",
+                        media.AvatarUrl ?? track.ArtworkUrl
+                    ));
+
+                    if (results.Count >= 6)
+                        return results;
+                }
+            }
+        }
+
+        return results;
+    }
+
+    private static bool IsPlausibleArtistName(string? name)
+    {
+        if (string.IsNullOrWhiteSpace(name))
+            return false;
+
+        var trimmed = name.Trim();
+        if (trimmed.Length is < 2 or > 48)
+            return false;
+
+        if (trimmed.Contains('[') || trimmed.Contains(']')
+            || trimmed.Contains('?') || trimmed.Contains('!')
+            || trimmed.Contains('|') || trimmed.Contains('/'))
+            return false;
+
+        var wordCount = trimmed.Split(' ', StringSplitOptions.RemoveEmptyEntries).Length;
+        if (wordCount > 5)
+            return false;
+
+        var lower = trimmed.ToLowerInvariant();
+        if (lower.StartsWith("prod.") || (lower.StartsWith("dj ") && wordCount > 3))
+            return false;
+
+        return !NonArtistChannelKeywords.Any(k => ContainsWordOrPhrase(lower, k));
+    }
 
     private static bool IsHardNoise(string title, string channelTitle, int durationSeconds, string rawQuery)
     {
@@ -826,7 +961,6 @@ public sealed partial class YouTubeProvider(IMemoryCache cache) : IDisposable
         if (isVevo) score += 40;
         if (isOfficialLabel) score += 30;
 
-        // Penaliza versões paralelas (live, acoustic, remix, cover) para priorizar a versão original/principal
         if (ContainsParallelVersion(titleLower, queryLower))
             score -= 110;
 
@@ -1005,8 +1139,17 @@ public sealed partial class YouTubeProvider(IMemoryCache cache) : IDisposable
     [GeneratedRegex(@"https://yt3\.(?:googleusercontent|ggpht)\.com/[a-zA-Z0-9_\-]+=(?:w\d+-fcrop64=[^""\\]+|w\d+[^""\\]*)", RegexOptions.IgnoreCase)]
     private static partial Regex BannerUrlRegex();
 
+    [GeneratedRegex(@"""id""\s*:\s*(\d+)")]
+    private static partial Regex DeezerArtistIdRegex();
+
+    [GeneratedRegex(@"\{[^{}]*?""name""\s*:\s*""([^""]+)""[^{}]*?""picture_xl""\s*:\s*""([^""]+)""")]
+    private static partial Regex DeezerRelatedArtistRegex();
+
     [GeneratedRegex(@"""picture_xl""\s*:\s*""([^""]+)""")]
     private static partial Regex DeezerPictureRegex();
+
+    [GeneratedRegex(@"(?:feat\.?|ft\.?|part\.?)\s+([^\)\]\-]+)", RegexOptions.IgnoreCase)]
+    private static partial Regex FeatExtractRegex();
 
     [GeneratedRegex(@"\s[-–—]\s")]
     private static partial Regex DashSeparatorRegex();
