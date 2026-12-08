@@ -209,7 +209,7 @@ public sealed class RecommendationService(
         string baseUrl,
         CancellationToken ct = default)
     {
-        var cacheKey = $"recs:{userId}";
+        var cacheKey = $"recs:{userId}:v2";
         if (cache.TryGetValue(cacheKey, out RecommendationsResponse? cached) && cached is not null)
             return cached;
 
@@ -243,6 +243,10 @@ public sealed class RecommendationService(
             .Select(s => $"{s.Provider}:{s.ExternalId}")
             .ToHashSet(StringComparer.OrdinalIgnoreCase);
 
+        var knownCanonicalKeys = signals
+            .Select(s => YouTubeProvider.BuildCanonicalTrackKey(s.Artist, s.Title))
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+
         var earlySkippedKeys = signals
             .Where(s => !s.IsLiked && s.EarlySkipCount >= 2 && s.CompletedCount == 0)
             .Select(s => $"{s.Provider}:{s.ExternalId}")
@@ -259,7 +263,7 @@ public sealed class RecommendationService(
         var topArtists = artistScores
             .Where(kv => kv.Value > 0)
             .OrderByDescending(kv => kv.Value)
-            .Take(4)
+            .Take(6)
             .Select(kv => kv.Key)
             .ToList();
 
@@ -268,102 +272,74 @@ public sealed class RecommendationService(
             playlistNames);
 
         var discoveryQueries = new List<string>();
-        foreach (var artist in topArtists.Take(2))
-            discoveryQueries.Add($"{artist} music official audio");
+        foreach (var artist in topArtists.Take(3))
+        {
+            discoveryQueries.Add($"artistas parecidos com {artist}");
+            discoveryQueries.Add($"{artist} topic");
+        }
 
         if (nlpKeywords.Count > 0)
-            discoveryQueries.Add($"{string.Join(' ', nlpKeywords.Take(2))} musica");
+            discoveryQueries.Add($"{string.Join(' ', nlpKeywords.Take(2))} topic");
 
         foreach (var log in searches.Take(2))
             discoveryQueries.Add(log.Query);
 
         if (discoveryQueries.Count == 0)
         {
-            discoveryQueries.Add("mpb indie rock pop hits");
-            discoveryQueries.Add("eletronica lofi synthwave hits");
-        }
-
-        // Filtragem colaborativa simples entre usuários com interseção de faixas positivas
-        var userPositiveIds = signals
-            .Where(s => s.IsLiked || s.CompletedCount > 0 || s.PlaylistAddCount > 0)
-            .Select(s => s.ExternalId)
-            .ToHashSet(StringComparer.OrdinalIgnoreCase);
-
-        var collaborativeTracks = new List<YouTubeCatalogTrack>();
-        if (userPositiveIds.Count > 0)
-        {
-            var otherSignals = await db.UserTrackSignals
-                .AsNoTracking()
-                .Where(s => s.UserId != userId && (s.IsLiked || s.CompletedCount > 0))
-                .ToListAsync(ct);
-
-            var neighbors = otherSignals
-                .GroupBy(s => s.UserId)
-                .Select(g =>
-                {
-                    var otherIds = g.Select(x => x.ExternalId).ToHashSet(StringComparer.OrdinalIgnoreCase);
-                    var overlap = otherIds.Count(id => userPositiveIds.Contains(id));
-                    var union = otherIds.Union(userPositiveIds).Count();
-                    var jaccard = union == 0 ? 0.0 : (double)overlap / union;
-                    return new { UserId = g.Key, Jaccard = jaccard, Items = g.ToList() };
-                })
-                .Where(n => n.Jaccard > 0)
-                .OrderByDescending(n => n.Jaccard)
-                .Take(5)
-                .ToList();
-
-            collaborativeTracks = neighbors
-                .SelectMany(n => n.Items)
-                .Where(item => !knownKeys.Contains($"{item.Provider}:{item.ExternalId}"))
-                .Where(item => !IsSlop(item.Title, item.DurationSeconds))
-                .DistinctBy(item => $"{item.Provider}:{item.ExternalId}")
-                .Take(10)
-                .Select(item => new YouTubeCatalogTrack(
-                    item.Provider,
-                    item.ExternalId,
-                    item.Title,
-                    item.Artist,
-                    item.Album,
-                    item.DurationSeconds,
-                    item.ArtworkUrl ?? string.Empty,
-                    $"{baseUrl}/api/catalog/stream/{item.ExternalId}"
-                ))
-                .ToList();
+            discoveryQueries.Add("radiohead topic");
+            discoveryQueries.Add("foo fighters topic");
+            discoveryQueries.Add("mpb indie rock topic");
         }
 
         var discoveryPool = new List<YouTubeCatalogTrack>();
-        foreach (var q in discoveryQueries.Distinct(StringComparer.OrdinalIgnoreCase).Take(3))
+        foreach (var q in discoveryQueries.Distinct(StringComparer.OrdinalIgnoreCase).Take(4))
         {
-            var found = await youtube.SearchAsync(q, baseUrl, limit: 12, ct);
+            var found = await youtube.SearchAsync(q, baseUrl, limit: 15, officialOnly: true, ct);
             discoveryPool.AddRange(found);
         }
+
+        var seenDiscoveryCanonical = new HashSet<string>(knownCanonicalKeys, StringComparer.OrdinalIgnoreCase);
+        var discoveryPerArtist = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
 
         var filteredDiscovery = discoveryPool
             .Where(t => !knownKeys.Contains($"{t.Provider}:{t.ExternalId}"))
             .Where(t => !earlySkippedKeys.Contains($"{t.Provider}:{t.ExternalId}"))
             .Where(t => !IsSlop(t.Title, t.DurationSeconds))
             .DistinctBy(t => $"{t.Provider}:{t.ExternalId}")
+            .Where(t => seenDiscoveryCanonical.Add(YouTubeProvider.BuildCanonicalTrackKey(t.Artist, t.Title)))
             .Select(t => new
             {
                 Track = t,
                 Score = ScoreCandidate(t, artistScores, nlpKeywords)
             })
             .OrderByDescending(x => x.Score)
+            .Where(x =>
+            {
+                var artistKey = x.Track.Artist.Trim();
+                if (string.IsNullOrWhiteSpace(artistKey)) return true;
+                var count = discoveryPerArtist.TryGetValue(artistKey, out var current) ? current : 0;
+                if (count >= 2) return false;
+                discoveryPerArtist[artistKey] = count + 1;
+                return true;
+            })
             .Select(x => x.Track)
             .Take(12)
             .ToList();
 
-        // Mix Diário: combina favoritas/mais ouvidas com afinidade de artista + descobertas
+        var seenMixCanonical = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var personalFavorites = scoredSignals
             .Where(x => x.Affinity > 0 && !earlySkippedKeys.Contains($"{x.Signal.Provider}:{x.Signal.ExternalId}"))
             .OrderByDescending(x => x.Affinity)
+            .Where(x => seenMixCanonical.Add(YouTubeProvider.BuildCanonicalTrackKey(x.Signal.Artist, x.Signal.Title)))
             .Take(6)
             .Select(x => new YouTubeCatalogTrack(
                 x.Signal.Provider,
                 x.Signal.ExternalId,
                 x.Signal.Title,
                 x.Signal.Artist,
-                x.Signal.Album,
+                string.IsNullOrWhiteSpace(x.Signal.Album) || x.Signal.Album == "YouTube"
+                    ? x.Signal.Title
+                    : x.Signal.Album,
                 x.Signal.DurationSeconds,
                 x.Signal.ArtworkUrl ?? string.Empty,
                 $"{baseUrl}/api/catalog/stream/{x.Signal.ExternalId}"
@@ -371,38 +347,66 @@ public sealed class RecommendationService(
             .ToList();
 
         var dailyMix = personalFavorites
-            .Concat(filteredDiscovery.Take(8))
+            .Concat(filteredDiscovery.Where(t => seenMixCanonical.Add(YouTubeProvider.BuildCanonicalTrackKey(t.Artist, t.Title))).Take(8))
             .DistinctBy(t => $"{t.Provider}:{t.ExternalId}")
             .Take(12)
             .ToList();
 
+        // Monta cards quadrados de "Álbuns para você" agrupando faixas oficiais por artista/lançamento
+        var albumSeedTracks = dailyMix
+            .Concat(filteredDiscovery)
+            .DistinctBy(t => YouTubeProvider.BuildCanonicalTrackKey(t.Artist, t.Title))
+            .ToList();
+
+        var albums = new List<RecommendedAlbumResponse>();
+        var usedAlbumKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        foreach (var seed in albumSeedTracks)
+        {
+            if (albums.Count >= 6) break;
+
+            var albumName = string.IsNullOrWhiteSpace(seed.Album) || seed.Album == "YouTube"
+                ? seed.Title
+                : seed.Album;
+
+            var albumKey = $"{seed.Artist.Trim()}::{albumName.Trim()}";
+            if (!usedAlbumKeys.Add(albumKey)) continue;
+
+            var relatedTracks = albumSeedTracks
+                .Where(t => string.Equals(t.Artist.Trim(), seed.Artist.Trim(), StringComparison.OrdinalIgnoreCase))
+                .Take(8)
+                .ToList();
+
+            if (relatedTracks.Count == 0)
+                relatedTracks.Add(seed);
+
+            albums.Add(new RecommendedAlbumResponse(
+                $"album-{seed.ExternalId}",
+                albumName,
+                seed.Artist,
+                seed.ArtworkUrl,
+                relatedTracks.Count,
+                relatedTracks
+            ));
+        }
+
         var shelves = new List<RecommendationShelfResponse>
         {
             new(
-                "daily-mix",
-                "Mix Diário",
-                "Baseado nas suas curtidas, conclusões de faixa, artistas frequentes e sinais recentes",
+                "mixes-musicas",
+                "Mixes de músicas",
+                "Faixas oficiais selecionadas com base no que você ouve e curte",
                 dailyMix
             ),
             new(
                 "discovery-weekly",
                 "Descoberta da Semana",
-                "Novas faixas fora do seu histórico imediato com filtro anti-slop",
+                "Artistas relacionados e lançamentos sem versões repetidas",
                 filteredDiscovery
             )
         };
 
-        if (collaborativeTracks.Count > 0)
-        {
-            shelves.Add(new RecommendationShelfResponse(
-                "similar-listeners",
-                "Ouvintes com o Mesmo Gosto",
-                "Faixas que outros ouvintes com hábitos parecidos aos seus curtiram ou concluíram",
-                collaborativeTracks
-            ));
-        }
-
-        var response = new RecommendationsResponse(shelves);
+        var response = new RecommendationsResponse(shelves, albums);
         cache.Set(cacheKey, response, TimeSpan.FromMinutes(10));
         return response;
     }
@@ -428,7 +432,7 @@ public sealed class RecommendationService(
     {
         var score = 0;
         if (!string.IsNullOrWhiteSpace(track.Artist) && artistScores.TryGetValue(track.Artist.Trim(), out var artistAff))
-            score += (int)Math.Clamp(artistAff, -40, 80);
+            score += (int)Math.Clamp(artistAff * 0.5, -25, 35);
 
         var titleLower = track.Title.ToLowerInvariant();
         foreach (var kw in keywords)

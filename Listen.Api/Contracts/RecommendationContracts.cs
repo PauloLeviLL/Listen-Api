@@ -17,8 +17,18 @@ public sealed record RecommendationShelfResponse(
     IReadOnlyList<YouTubeCatalogTrack> Tracks
 );
 
+public sealed record RecommendedAlbumResponse(
+    string Id,
+    string Title,
+    string Artist,
+    string ArtworkUrl,
+    int TrackCount,
+    IReadOnlyList<YouTubeCatalogTrack> Tracks
+);
+
 public sealed record RecommendationsResponse(
-    IReadOnlyList<RecommendationShelfResponse> Shelves
+    IReadOnlyList<RecommendationShelfResponse> Shelves,
+    IReadOnlyList<RecommendedAlbumResponse> Albums
 );
 
 public sealed record PlaybackSessionDto(
