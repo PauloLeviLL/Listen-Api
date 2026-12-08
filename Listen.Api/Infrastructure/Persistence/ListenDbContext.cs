@@ -9,6 +9,7 @@ public class ListenDbContext(DbContextOptions<ListenDbContext> options) : DbCont
     public DbSet<TrackReference> TrackReferences => Set<TrackReference>();
     public DbSet<Playlist> Playlists => Set<Playlist>();
     public DbSet<PlaylistTrack> PlaylistTracks => Set<PlaylistTrack>();
+    public DbSet<PlaybackHistoryItem> PlaybackHistory => Set<PlaybackHistoryItem>();
 
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
@@ -69,6 +70,25 @@ public class ListenDbContext(DbContextOptions<ListenDbContext> options) : DbCont
             entity.HasOne(pt => pt.Playlist)
                 .WithMany(p => p.Tracks)
                 .HasForeignKey(pt => pt.PlaylistId)
+                .OnDelete(DeleteBehavior.Cascade);
+        });
+
+        modelBuilder.Entity<PlaybackHistoryItem>(entity =>
+        {
+            entity.HasKey(h => h.Id);
+            entity.Property(h => h.Provider).HasMaxLength(40).IsRequired();
+            entity.Property(h => h.ExternalId).HasMaxLength(128).IsRequired();
+            entity.Property(h => h.Title).HasMaxLength(300).IsRequired();
+            entity.Property(h => h.Artist).HasMaxLength(200).IsRequired();
+            entity.Property(h => h.Album).HasMaxLength(200).IsRequired();
+            entity.Property(h => h.ArtworkUrl).HasMaxLength(512);
+
+            entity.HasIndex(h => new { h.UserId, h.Provider, h.ExternalId }).IsUnique();
+            entity.HasIndex(h => new { h.UserId, h.PlayedAtUtc });
+
+            entity.HasOne(h => h.User)
+                .WithMany(u => u.PlaybackHistory)
+                .HasForeignKey(h => h.UserId)
                 .OnDelete(DeleteBehavior.Cascade);
         });
     }
