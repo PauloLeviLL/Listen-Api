@@ -14,6 +14,11 @@ public class ListenDbContext(DbContextOptions<ListenDbContext> options) : DbCont
     public DbSet<UserSearchLog> UserSearchLogs => Set<UserSearchLog>();
     public DbSet<UserPlaybackSession> UserPlaybackSessions => Set<UserPlaybackSession>();
 
+    public DbSet<CatalogArtist> CatalogArtists => Set<CatalogArtist>();
+    public DbSet<CatalogAlbum> CatalogAlbums => Set<CatalogAlbum>();
+    public DbSet<CatalogTrackItem> CatalogTrackItems => Set<CatalogTrackItem>();
+    public DbSet<CatalogTrackSource> CatalogTrackSources => Set<CatalogTrackSource>();
+
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
         modelBuilder.Entity<User>(entity =>
@@ -136,6 +141,70 @@ public class ListenDbContext(DbContextOptions<ListenDbContext> options) : DbCont
             entity.HasOne(ps => ps.User)
                 .WithMany()
                 .HasForeignKey(ps => ps.UserId)
+                .OnDelete(DeleteBehavior.Cascade);
+        });
+
+        modelBuilder.Entity<CatalogArtist>(entity =>
+        {
+            entity.HasKey(a => a.Id);
+            entity.Property(a => a.Name).HasMaxLength(200).IsRequired();
+            entity.Property(a => a.NormalizedName).HasMaxLength(200).IsRequired();
+            entity.Property(a => a.OfficialChannelId).HasMaxLength(128);
+            entity.Property(a => a.AvatarUrl).HasMaxLength(512);
+            entity.Property(a => a.BannerUrl).HasMaxLength(512);
+
+            entity.HasIndex(a => a.NormalizedName).IsUnique();
+        });
+
+        modelBuilder.Entity<CatalogAlbum>(entity =>
+        {
+            entity.HasKey(al => al.Id);
+            entity.Property(al => al.Title).HasMaxLength(250).IsRequired();
+            entity.Property(al => al.NormalizedTitle).HasMaxLength(250).IsRequired();
+            entity.Property(al => al.CoverUrl).HasMaxLength(512);
+
+            entity.HasIndex(al => new { al.ArtistId, al.NormalizedTitle }).IsUnique();
+
+            entity.HasOne(al => al.Artist)
+                .WithMany(a => a.Albums)
+                .HasForeignKey(al => al.ArtistId)
+                .OnDelete(DeleteBehavior.Cascade);
+        });
+
+        modelBuilder.Entity<CatalogTrackItem>(entity =>
+        {
+            entity.HasKey(t => t.Id);
+            entity.Property(t => t.Title).HasMaxLength(300).IsRequired();
+            entity.Property(t => t.CanonicalKey).HasMaxLength(350).IsRequired();
+            entity.Property(t => t.CoverUrl).HasMaxLength(512);
+
+            entity.HasIndex(t => t.CanonicalKey).IsUnique();
+
+            entity.HasOne(t => t.Artist)
+                .WithMany(a => a.Tracks)
+                .HasForeignKey(t => t.ArtistId)
+                .OnDelete(DeleteBehavior.Cascade);
+
+            entity.HasOne(t => t.Album)
+                .WithMany(al => al.Tracks)
+                .HasForeignKey(t => t.AlbumId)
+                .OnDelete(DeleteBehavior.SetNull);
+        });
+
+        modelBuilder.Entity<CatalogTrackSource>(entity =>
+        {
+            entity.HasKey(src => src.Id);
+            entity.Property(src => src.Provider).HasMaxLength(40).IsRequired();
+            entity.Property(src => src.ProviderTrackId).HasMaxLength(128).IsRequired();
+            entity.Property(src => src.ChannelId).HasMaxLength(128).IsRequired();
+            entity.Property(src => src.ChannelTitle).HasMaxLength(200).IsRequired();
+
+            entity.HasIndex(src => new { src.Provider, src.ProviderTrackId }).IsUnique();
+            entity.HasIndex(src => new { src.TrackId, src.TrustLevel, src.AuthenticityScore });
+
+            entity.HasOne(src => src.Track)
+                .WithMany(t => t.Sources)
+                .HasForeignKey(src => src.TrackId)
                 .OnDelete(DeleteBehavior.Cascade);
         });
     }

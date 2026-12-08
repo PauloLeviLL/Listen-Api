@@ -26,6 +26,8 @@ builder.Services.AddDbContext<ListenDbContext>(options =>
 
 builder.Services.AddMemoryCache();
 builder.Services.AddSingleton<YouTubeProvider>();
+builder.Services.AddScoped<TrackRankingService>();
+builder.Services.AddScoped<CatalogRepositoryService>();
 builder.Services.AddScoped<RecommendationService>();
 builder.Services.AddScoped<AuthService>();
 

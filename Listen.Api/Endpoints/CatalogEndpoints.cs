@@ -1,6 +1,7 @@
 using System.Security.Claims;
 using Listen.Api.Infrastructure.Persistence;
 using Listen.Api.Infrastructure.Providers;
+using Listen.Api.Services;
 using Microsoft.EntityFrameworkCore;
 
 namespace Listen.Api.Endpoints;
@@ -14,10 +15,27 @@ public static class CatalogEndpoints
         group.MapGet("/trending", async (
             HttpContext http,
             YouTubeProvider youtube,
+            TrackRankingService ranker,
+            CatalogRepositoryService catalogRepo,
             CancellationToken ct) =>
         {
             var baseUrl = $"{http.Request.Scheme}://{http.Request.Host}";
-            var tracks = await youtube.SearchAsync("top hits brasil oficial topic", baseUrl, limit: 20, officialOnly: true, ct);
+            var rawTracks = await youtube.SearchAsync("top hits brasil oficial topic", baseUrl, limit: 24, officialOnly: true, ct);
+            var ranked = ranker.RankAndFilter(rawTracks, query: string.Empty, includeHighConfidence: true);
+
+            try
+            {
+                await catalogRepo.PersistRankedCandidatesAsync(ranked, ct);
+            }
+            catch (Exception ex)
+            {
+                Console.Error.WriteLine($"[CatalogTrendingPersistError] {ex.Message}");
+            }
+
+            var tracks = ranked.Count > 0
+                ? ranked.Take(20).Select(r => r.Track).ToList()
+                : rawTracks.Take(20).ToList();
+
             return Results.Ok(tracks);
         });
 
@@ -25,25 +43,80 @@ public static class CatalogEndpoints
             string q,
             HttpContext http,
             YouTubeProvider youtube,
+            TrackRankingService ranker,
+            CatalogRepositoryService catalogRepo,
             CancellationToken ct) =>
         {
             if (string.IsNullOrWhiteSpace(q))
                 return Results.Ok(Array.Empty<YouTubeCatalogTrack>());
 
             var baseUrl = $"{http.Request.Scheme}://{http.Request.Host}";
-            var tracks = await youtube.SearchAsync(q, baseUrl, limit: 24, officialOnly: true, ct);
-            return Results.Ok(tracks);
+
+            try
+            {
+                var cachedTracks = await catalogRepo.GetCachedTracksAsync(q, baseUrl, limit: 24, ct);
+                if (cachedTracks.Count >= 6)
+                    return Results.Ok(cachedTracks);
+
+                var rawTracks = await youtube.SearchAsync(q, baseUrl, limit: 24, officialOnly: true, ct);
+                var ranked = ranker.RankAndFilter(rawTracks, q, includeHighConfidence: true);
+
+                try
+                {
+                    await catalogRepo.PersistRankedCandidatesAsync(ranked, ct);
+                }
+                catch (Exception ex)
+                {
+                    Console.Error.WriteLine($"[CatalogSearchPersistError] {ex.Message}");
+                }
+
+                return Results.Ok(ranked.Select(r => r.Track).ToList());
+            }
+            catch (Exception ex)
+            {
+                Console.Error.WriteLine($"[CatalogSearchError] {ex.Message}");
+                return Results.Problem(detail: ex.Message, statusCode: StatusCodes.Status500InternalServerError);
+            }
         });
 
         group.MapGet("/search/overview", async (
             string q,
             HttpContext http,
             YouTubeProvider youtube,
+            TrackRankingService ranker,
+            CatalogRepositoryService catalogRepo,
             CancellationToken ct) =>
         {
             var baseUrl = $"{http.Request.Scheme}://{http.Request.Host}";
-            var overview = await youtube.SearchOverviewAsync(q ?? string.Empty, baseUrl, ct);
-            return Results.Ok(overview);
+
+            try
+            {
+                var overview = await youtube.SearchOverviewAsync(q ?? string.Empty, baseUrl, ct);
+
+                if (!string.IsNullOrWhiteSpace(q) && overview.Tracks.Count > 0)
+                {
+                    var ranked = ranker.RankAndFilter(overview.Tracks, q, includeHighConfidence: true);
+
+                    try
+                    {
+                        await catalogRepo.PersistRankedCandidatesAsync(ranked, ct);
+                    }
+                    catch (Exception ex)
+                    {
+                        Console.Error.WriteLine($"[CatalogOverviewPersistError] {ex.Message}");
+                    }
+
+                    var filteredTracks = ranked.Select(r => r.Track).ToList();
+                    return Results.Ok(overview with { Tracks = filteredTracks });
+                }
+
+                return Results.Ok(overview);
+            }
+            catch (Exception ex)
+            {
+                Console.Error.WriteLine($"[CatalogOverviewError] {ex.Message}");
+                return Results.Problem(detail: ex.Message, statusCode: StatusCodes.Status500InternalServerError);
+            }
         });
 
         group.MapGet("/artist/{name}", async (

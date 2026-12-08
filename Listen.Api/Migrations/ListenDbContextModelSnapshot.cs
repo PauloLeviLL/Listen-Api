@@ -16,7 +16,7 @@ partial class ListenDbContextModelSnapshot : ModelSnapshot
     // If you encounter a merge conflict in the line below, it means you need to
     // discard one of the migration branches and recreate its migrations on top of
     // the other branch. See https://aka.ms/efcore-docs-migrations-conflicts for more info.
-    public override string LastMigrationId => "20261208213135_InitialCreate";
+    public override string LastMigrationId => "20261208225535_AddCatalogSchema";
 
     protected override void BuildModel(ModelBuilder modelBuilder)
     {
@@ -26,6 +26,177 @@ partial class ListenDbContextModelSnapshot : ModelSnapshot
             .HasAnnotation("Relational:MaxIdentifierLength", 63);
 
         NpgsqlModelBuilderExtensions.UseIdentityByDefaultColumns(modelBuilder);
+
+        modelBuilder.Entity("Listen.Api.Domain.CatalogAlbum", b =>
+            {
+                b.Property<Guid>("Id")
+                    .ValueGeneratedOnAdd()
+                    .HasColumnType("uuid");
+
+                b.Property<Guid>("ArtistId")
+                    .HasColumnType("uuid");
+
+                b.Property<string>("CoverUrl")
+                    .HasMaxLength(512)
+                    .HasColumnType("character varying(512)");
+
+                b.Property<string>("NormalizedTitle")
+                    .IsRequired()
+                    .HasMaxLength(250)
+                    .HasColumnType("character varying(250)");
+
+                b.Property<string>("Title")
+                    .IsRequired()
+                    .HasMaxLength(250)
+                    .HasColumnType("character varying(250)");
+
+                b.Property<DateTime>("UpdatedAtUtc")
+                    .HasColumnType("timestamp with time zone");
+
+                b.HasKey("Id");
+
+                b.HasIndex("ArtistId", "NormalizedTitle")
+                    .IsUnique();
+
+                b.ToTable("CatalogAlbums");
+            });
+
+        modelBuilder.Entity("Listen.Api.Domain.CatalogArtist", b =>
+            {
+                b.Property<Guid>("Id")
+                    .ValueGeneratedOnAdd()
+                    .HasColumnType("uuid");
+
+                b.Property<string>("AvatarUrl")
+                    .HasMaxLength(512)
+                    .HasColumnType("character varying(512)");
+
+                b.Property<string>("BannerUrl")
+                    .HasMaxLength(512)
+                    .HasColumnType("character varying(512)");
+
+                b.Property<string>("Name")
+                    .IsRequired()
+                    .HasMaxLength(200)
+                    .HasColumnType("character varying(200)");
+
+                b.Property<string>("NormalizedName")
+                    .IsRequired()
+                    .HasMaxLength(200)
+                    .HasColumnType("character varying(200)");
+
+                b.Property<string>("OfficialChannelId")
+                    .HasMaxLength(128)
+                    .HasColumnType("character varying(128)");
+
+                b.Property<DateTime>("UpdatedAtUtc")
+                    .HasColumnType("timestamp with time zone");
+
+                b.Property<bool>("Verified")
+                    .HasColumnType("boolean");
+
+                b.HasKey("Id");
+
+                b.HasIndex("NormalizedName")
+                    .IsUnique();
+
+                b.ToTable("CatalogArtists");
+            });
+
+        modelBuilder.Entity("Listen.Api.Domain.CatalogTrackItem", b =>
+            {
+                b.Property<Guid>("Id")
+                    .ValueGeneratedOnAdd()
+                    .HasColumnType("uuid");
+
+                b.Property<Guid?>("AlbumId")
+                    .HasColumnType("uuid");
+
+                b.Property<Guid>("ArtistId")
+                    .HasColumnType("uuid");
+
+                b.Property<string>("CanonicalKey")
+                    .IsRequired()
+                    .HasMaxLength(350)
+                    .HasColumnType("character varying(350)");
+
+                b.Property<string>("CoverUrl")
+                    .HasMaxLength(512)
+                    .HasColumnType("character varying(512)");
+
+                b.Property<int>("DurationSeconds")
+                    .HasColumnType("integer");
+
+                b.Property<string>("Title")
+                    .IsRequired()
+                    .HasMaxLength(300)
+                    .HasColumnType("character varying(300)");
+
+                b.Property<DateTime>("UpdatedAtUtc")
+                    .HasColumnType("timestamp with time zone");
+
+                b.HasKey("Id");
+
+                b.HasIndex("AlbumId");
+
+                b.HasIndex("ArtistId");
+
+                b.HasIndex("CanonicalKey")
+                    .IsUnique();
+
+                b.ToTable("CatalogTrackItems");
+            });
+
+        modelBuilder.Entity("Listen.Api.Domain.CatalogTrackSource", b =>
+            {
+                b.Property<Guid>("Id")
+                    .ValueGeneratedOnAdd()
+                    .HasColumnType("uuid");
+
+                b.Property<int>("AuthenticityScore")
+                    .HasColumnType("integer");
+
+                b.Property<string>("ChannelId")
+                    .IsRequired()
+                    .HasMaxLength(128)
+                    .HasColumnType("character varying(128)");
+
+                b.Property<string>("ChannelTitle")
+                    .IsRequired()
+                    .HasMaxLength(200)
+                    .HasColumnType("character varying(200)");
+
+                b.Property<DateTime>("LastVerifiedAtUtc")
+                    .HasColumnType("timestamp with time zone");
+
+                b.Property<double>("PopularityScore")
+                    .HasColumnType("double precision");
+
+                b.Property<string>("Provider")
+                    .IsRequired()
+                    .HasMaxLength(40)
+                    .HasColumnType("character varying(40)");
+
+                b.Property<string>("ProviderTrackId")
+                    .IsRequired()
+                    .HasMaxLength(128)
+                    .HasColumnType("character varying(128)");
+
+                b.Property<Guid>("TrackId")
+                    .HasColumnType("uuid");
+
+                b.Property<int>("TrustLevel")
+                    .HasColumnType("integer");
+
+                b.HasKey("Id");
+
+                b.HasIndex("Provider", "ProviderTrackId")
+                    .IsUnique();
+
+                b.HasIndex("TrackId", "TrustLevel", "AuthenticityScore");
+
+                b.ToTable("CatalogTrackSources");
+            });
 
         modelBuilder.Entity("Listen.Api.Domain.PlaybackHistoryItem", b =>
             {
@@ -401,6 +572,46 @@ partial class ListenDbContextModelSnapshot : ModelSnapshot
                 b.ToTable("UserTrackSignals");
             });
 
+        modelBuilder.Entity("Listen.Api.Domain.CatalogAlbum", b =>
+            {
+                b.HasOne("Listen.Api.Domain.CatalogArtist", "Artist")
+                    .WithMany("Albums")
+                    .HasForeignKey("ArtistId")
+                    .OnDelete(DeleteBehavior.Cascade)
+                    .IsRequired();
+
+                b.Navigation("Artist");
+            });
+
+        modelBuilder.Entity("Listen.Api.Domain.CatalogTrackItem", b =>
+            {
+                b.HasOne("Listen.Api.Domain.CatalogAlbum", "Album")
+                    .WithMany("Tracks")
+                    .HasForeignKey("AlbumId")
+                    .OnDelete(DeleteBehavior.SetNull);
+
+                b.HasOne("Listen.Api.Domain.CatalogArtist", "Artist")
+                    .WithMany("Tracks")
+                    .HasForeignKey("ArtistId")
+                    .OnDelete(DeleteBehavior.Cascade)
+                    .IsRequired();
+
+                b.Navigation("Album");
+
+                b.Navigation("Artist");
+            });
+
+        modelBuilder.Entity("Listen.Api.Domain.CatalogTrackSource", b =>
+            {
+                b.HasOne("Listen.Api.Domain.CatalogTrackItem", "Track")
+                    .WithMany("Sources")
+                    .HasForeignKey("TrackId")
+                    .OnDelete(DeleteBehavior.Cascade)
+                    .IsRequired();
+
+                b.Navigation("Track");
+            });
+
         modelBuilder.Entity("Listen.Api.Domain.PlaybackHistoryItem", b =>
             {
                 b.HasOne("Listen.Api.Domain.User", "User")
@@ -476,6 +687,23 @@ partial class ListenDbContextModelSnapshot : ModelSnapshot
                     .IsRequired();
 
                 b.Navigation("User");
+            });
+
+        modelBuilder.Entity("Listen.Api.Domain.CatalogAlbum", b =>
+            {
+                b.Navigation("Tracks");
+            });
+
+        modelBuilder.Entity("Listen.Api.Domain.CatalogArtist", b =>
+            {
+                b.Navigation("Albums");
+
+                b.Navigation("Tracks");
+            });
+
+        modelBuilder.Entity("Listen.Api.Domain.CatalogTrackItem", b =>
+            {
+                b.Navigation("Sources");
             });
 
         modelBuilder.Entity("Listen.Api.Domain.Playlist", b =>
