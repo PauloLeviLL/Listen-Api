@@ -140,7 +140,7 @@ public sealed partial class YouTubeProvider(IMemoryCache cache) : IDisposable
         CancellationToken ct = default)
     {
         var normalizedQuery = query.Trim();
-        var cacheKey = $"yt:search:v15-clean-hd-covers:{normalizedQuery.ToLowerInvariant()}:{limit}:{officialOnly}:{baseUrl}";
+        var cacheKey = $"yt:search:v25-orb-safe:{normalizedQuery.ToLowerInvariant()}:{limit}:{officialOnly}:{baseUrl}";
 
         if (cache.TryGetValue(cacheKey, out IReadOnlyList<YouTubeCatalogTrack>? cached) && cached is not null)
             return cached;
@@ -210,7 +210,7 @@ public sealed partial class YouTubeProvider(IMemoryCache cache) : IDisposable
         if (string.IsNullOrWhiteSpace(cleanQuery))
             return [];
 
-        var cacheKey = $"yt:albums:v15-clean-hd-covers:{cleanQuery.ToLowerInvariant()}:{(requiredArtist ?? string.Empty).ToLowerInvariant()}:{limit}:{maxTracksPerAlbum}:{baseUrl}";
+        var cacheKey = $"yt:albums:v25-orb-safe:{cleanQuery.ToLowerInvariant()}:{(requiredArtist ?? string.Empty).ToLowerInvariant()}:{limit}:{maxTracksPerAlbum}:{baseUrl}";
         if (cache.TryGetValue(cacheKey, out IReadOnlyList<YouTubeAlbumSearchResult>? cached) && cached is not null)
             return cached;
 
@@ -449,7 +449,7 @@ public sealed partial class YouTubeProvider(IMemoryCache cache) : IDisposable
         CancellationToken ct = default)
     {
         var cleanName = CleanArtist(artistName).Trim();
-        var cacheKey = $"yt:artist-profile:v19-clean-hd-covers:{cleanName.ToLowerInvariant()}:{baseUrl}";
+        var cacheKey = $"yt:artist-profile:v25-orb-safe:{cleanName.ToLowerInvariant()}:{baseUrl}";
 
         if (cache.TryGetValue(cacheKey, out ArtistProfileResponse? cached) && cached is not null)
         {
@@ -498,11 +498,11 @@ public sealed partial class YouTubeProvider(IMemoryCache cache) : IDisposable
 
         var resolvedRelated = await ResolveRelatedArtistsAsync(cleanName, rawTop, ct);
 
-        var fallbackArt = topTracks.FirstOrDefault()?.ArtworkUrl
+        var avatarFallback = topTracks.FirstOrDefault()?.ArtworkUrl
             ?? albums.FirstOrDefault()?.ArtworkUrl
             ?? string.Empty;
 
-        var heroAvatar = !string.IsNullOrWhiteSpace(media.AvatarUrl) ? media.AvatarUrl : fallbackArt;
+        var heroAvatar = !string.IsNullOrWhiteSpace(media.AvatarUrl) ? media.AvatarUrl : avatarFallback;
         var bannerArt = media.BannerUrl ?? string.Empty;
 
         var profile = new ArtistProfileResponse(
@@ -791,6 +791,64 @@ public sealed partial class YouTubeProvider(IMemoryCache cache) : IDisposable
             || b.Contains(a, StringComparison.OrdinalIgnoreCase);
     }
 
+    private static string SanitizeGoogleImageUrl(string? url, int? fallbackSquareSize = null)
+    {
+        if (string.IsNullOrWhiteSpace(url))
+            return string.Empty;
+
+        var trimmed = url.Trim().Replace(@"\u0026", "&");
+        if (!Uri.IsWellFormedUriString(trimmed, UriKind.Absolute))
+            return string.Empty;
+
+        if (trimmed.Contains("googleusercontent.com", StringComparison.OrdinalIgnoreCase)
+            || trimmed.Contains("ggpht.com", StringComparison.OrdinalIgnoreCase))
+        {
+            if (trimmed.Contains("-c-k-", StringComparison.OrdinalIgnoreCase)
+                || trimmed.Contains("fcrop64=", StringComparison.OrdinalIgnoreCase))
+            {
+                return trimmed;
+            }
+
+            if (fallbackSquareSize is not null && SimpleSizeSuffixRegex().IsMatch(trimmed))
+            {
+                return SimpleSizeSuffixRegex().Replace(trimmed, $"=s{fallbackSquareSize}");
+            }
+        }
+
+        return trimmed;
+    }
+
+    private async Task<string?> ResolveFallbackWideBannerAsync(string artistName, CancellationToken ct)
+    {
+        try
+        {
+            var json = await SharedHttp.GetStringAsync(
+                $"https://www.theaudiodb.com/api/v1/json/2/search.php?s={Uri.EscapeDataString(artistName)}",
+                ct);
+
+            foreach (var regex in new[]
+            {
+                AudioDbWideThumbRegex(),
+                AudioDbBannerRegex(),
+                AudioDbFanartRegex()
+            })
+            {
+                var match = regex.Match(json);
+                if (match.Success)
+                {
+                    var candidate = match.Groups[1].Value.Replace(@"\/", "/").Trim();
+                    if (!string.IsNullOrWhiteSpace(candidate) && Uri.IsWellFormedUriString(candidate, UriKind.Absolute))
+                        return candidate;
+                }
+            }
+        }
+        catch
+        {
+        }
+
+        return null;
+    }
+
     private async Task<ArtistVisualMedia> ResolveArtistMediaAsync(
         string artistName,
         CancellationToken ct = default)
@@ -799,7 +857,7 @@ public sealed partial class YouTubeProvider(IMemoryCache cache) : IDisposable
         if (string.IsNullOrWhiteSpace(clean))
             return new ArtistVisualMedia(null, null);
 
-        var cacheKey = $"yt:artist-media:v6:{clean.ToLowerInvariant()}";
+        var cacheKey = $"yt:artist-media:v25-orb-safe:{clean.ToLowerInvariant()}";
         if (cache.TryGetValue(cacheKey, out ArtistVisualMedia? cached) && cached is not null)
             return cached;
 
@@ -877,22 +935,32 @@ public sealed partial class YouTubeProvider(IMemoryCache cache) : IDisposable
 
                         var wideBanner = bannerMatches
                             .Select(m => m.Value.Replace(@"\u0026", "&"))
-                            .FirstOrDefault(u =>
+                            .Where(u =>
                                 !u.Contains("fcrop64=", StringComparison.OrdinalIgnoreCase) &&
                                 (u.Contains("w2560", StringComparison.OrdinalIgnoreCase) ||
                                  u.Contains("w2120", StringComparison.OrdinalIgnoreCase) ||
                                  u.Contains("w1707", StringComparison.OrdinalIgnoreCase) ||
-                                 u.Contains("w1060", StringComparison.OrdinalIgnoreCase)));
+                                 u.Contains("w1060", StringComparison.OrdinalIgnoreCase)))
+                            .OrderByDescending(u =>
+                                u.Contains("w2560", StringComparison.OrdinalIgnoreCase) ? 4 :
+                                u.Contains("w2120", StringComparison.OrdinalIgnoreCase) ? 3 :
+                                u.Contains("w1707", StringComparison.OrdinalIgnoreCase) ? 2 : 1)
+                            .FirstOrDefault();
 
                         if (!string.IsNullOrWhiteSpace(wideBanner))
                         {
-                            bannerUrl = wideBanner;
+                            bannerUrl = SanitizeGoogleImageUrl(wideBanner);
                         }
                     }
                 }
                 catch
                 {
                 }
+            }
+
+            if (string.IsNullOrWhiteSpace(bannerUrl))
+            {
+                bannerUrl = await ResolveFallbackWideBannerAsync(clean, token);
             }
 
             if (string.IsNullOrWhiteSpace(avatarUrl))
@@ -914,8 +982,14 @@ public sealed partial class YouTubeProvider(IMemoryCache cache) : IDisposable
                 }
             }
 
-            var media = new ArtistVisualMedia(avatarUrl, bannerUrl);
-            var hasAny = !string.IsNullOrWhiteSpace(avatarUrl) || !string.IsNullOrWhiteSpace(bannerUrl);
+            avatarUrl = SanitizeGoogleImageUrl(avatarUrl, fallbackSquareSize: 800);
+            bannerUrl = SanitizeGoogleImageUrl(bannerUrl);
+
+            var media = new ArtistVisualMedia(
+                string.IsNullOrWhiteSpace(avatarUrl) ? null : avatarUrl,
+                string.IsNullOrWhiteSpace(bannerUrl) ? null : bannerUrl
+            );
+            var hasAny = media.AvatarUrl is not null || media.BannerUrl is not null;
             cache.Set(cacheKey, media, hasAny ? TimeSpan.FromHours(6) : TimeSpan.FromMinutes(30));
             return media;
         }
@@ -1209,6 +1283,18 @@ public sealed partial class YouTubeProvider(IMemoryCache cache) : IDisposable
 
     [GeneratedRegex(@"https://yt3\.(?:googleusercontent|ggpht)\.com/[a-zA-Z0-9_\-]+=(?:w\d+-fcrop64=[^""\\]+|w\d+[^""\\]*)", RegexOptions.IgnoreCase)]
     private static partial Regex BannerUrlRegex();
+
+    [GeneratedRegex(@"=s\d+$", RegexOptions.IgnoreCase)]
+    private static partial Regex SimpleSizeSuffixRegex();
+
+    [GeneratedRegex(@"""strArtistWideThumb""\s*:\s*""([^""]+)""")]
+    private static partial Regex AudioDbWideThumbRegex();
+
+    [GeneratedRegex(@"""strArtistBanner""\s*:\s*""([^""]+)""")]
+    private static partial Regex AudioDbBannerRegex();
+
+    [GeneratedRegex(@"""strArtistFanart""\s*:\s*""([^""]+)""")]
+    private static partial Regex AudioDbFanartRegex();
 
     [GeneratedRegex(@"""id""\s*:\s*(\d+)")]
     private static partial Regex DeezerArtistIdRegex();
