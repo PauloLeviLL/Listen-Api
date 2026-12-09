@@ -312,6 +312,17 @@ public static class CatalogEndpoints
             return Results.Ok(profile);
         });
 
+        group.MapGet("/lyrics", async (
+            string? title,
+            string? artist,
+            int? durationSeconds,
+            YouTubeProvider youtube,
+            CancellationToken ct) =>
+        {
+            var response = await youtube.GetLyricsAsync(title, artist, durationSeconds, ct);
+            return Results.Ok(response);
+        });
+
         group.MapGet("/stream/{videoId}", async (
             string videoId,
             YouTubeProvider youtube,
@@ -326,3 +337,7 @@ public static class CatalogEndpoints
         return app;
     }
 }
+
+public sealed record LyricLineDto(double? TimeSeconds, string Text);
+
+public sealed record TrackLyricsResponse(bool Found, bool Synced, IReadOnlyList<LyricLineDto> Lines);

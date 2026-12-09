@@ -1,7 +1,9 @@
 using System.Net;
+using System.Net.Http.Json;
 using System.Text;
 using System.Text.RegularExpressions;
 using Listen.Api.Contracts;
+using Listen.Api.Endpoints;
 using Microsoft.Extensions.Caching.Memory;
 using YoutubeExplode;
 using YoutubeExplode.Channels;
@@ -36,12 +38,16 @@ public sealed partial class YouTubeProvider(
 {
     private sealed record ArtistVisualMedia(string? AvatarUrl, string? BannerUrl);
 
+    private sealed record LrclibResult(string? SyncedLyrics, string? PlainLyrics);
+
+    private sealed record LyricsOvhResult(string? Lyrics);
+
     private static readonly HttpClient FallbackHttp = new(new HttpClientHandler
     {
         AutomaticDecompression = DecompressionMethods.All
     })
     {
-        Timeout = TimeSpan.FromSeconds(4)
+        Timeout = TimeSpan.FromSeconds(5)
     };
 
     private static readonly SemaphoreSlim MediaLookupSemaphore = new(4, 4);
@@ -136,11 +142,225 @@ public sealed partial class YouTubeProvider(
     {
     }
 
-    private HttpClient CreateClient(string name) =>
-        httpClientFactory?.CreateClient(name) ?? FallbackHttp;
+    private HttpClient CreateClient(string name)
+    {
+        if (httpClientFactory is null)
+            return FallbackHttp;
+
+        try
+        {
+            var client = httpClientFactory.CreateClient(name);
+            if (client.Timeout == TimeSpan.Zero)
+                client.Timeout = TimeSpan.FromSeconds(5);
+            return client;
+        }
+        catch
+        {
+            return FallbackHttp;
+        }
+    }
 
     private static string NormalizeCacheKey(string? value) =>
         MultiSpaceRegex().Replace((value ?? string.Empty).Trim().ToLowerInvariant(), " ");
+
+    public async Task<TrackLyricsResponse> GetLyricsAsync(
+        string? title,
+        string? artist,
+        int? durationSeconds,
+        CancellationToken ct = default)
+    {
+        var rawTitle = (title ?? string.Empty).Trim();
+        var rawArtist = CleanArtist((artist ?? string.Empty).Trim());
+
+        if (string.IsNullOrWhiteSpace(rawTitle))
+            return new TrackLyricsResponse(false, false, []);
+
+        var (splitArtist, splitTitle) = SplitArtistAndTitle(
+            StripVariantSuffixes(CleanTitle(rawTitle)),
+            rawArtist);
+
+        var cleanTitle = CleanTitleForLyrics(
+            string.IsNullOrWhiteSpace(splitTitle) ? rawTitle : splitTitle);
+        var cleanArtist = CleanArtistForLyrics(
+            string.IsNullOrWhiteSpace(splitArtist) ? rawArtist : splitArtist);
+
+        if (string.IsNullOrWhiteSpace(cleanTitle))
+            cleanTitle = rawTitle;
+
+        var cacheKey = $"yt:lyrics:v2:{NormalizeCacheKey(cleanArtist)}::{NormalizeCacheKey(cleanTitle)}::{durationSeconds ?? 0}";
+        if (cache.TryGetValue(cacheKey, out TrackLyricsResponse? cached) && cached is not null)
+            return cached;
+
+        try
+        {
+            using var lookupCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            lookupCts.CancelAfter(TimeSpan.FromSeconds(6));
+            var token = lookupCts.Token;
+
+            var client = CreateClient("MediaLookup");
+
+            // 1. Tenta busca exata no LRCLIB
+            var queryParams = new List<string> { $"track_name={Uri.EscapeDataString(cleanTitle)}" };
+            if (!string.IsNullOrWhiteSpace(cleanArtist))
+                queryParams.Add($"artist_name={Uri.EscapeDataString(cleanArtist)}");
+            if (durationSeconds is > 0)
+                queryParams.Add($"duration={durationSeconds.Value}");
+
+            LrclibResult? song = null;
+
+            try
+            {
+                using var directRes = await client.GetAsync(
+                    $"https://lrclib.net/api/get?{string.Join("&", queryParams)}",
+                    token);
+
+                if (directRes.IsSuccessStatusCode)
+                {
+                    song = await directRes.Content.ReadFromJsonAsync<LrclibResult>(token);
+                }
+            }
+            catch
+            {
+                // Segue para busca ampla no LRCLIB
+            }
+
+            // 2. Se não achou exato, busca candidatos no LRCLIB
+            if (song is null || (string.IsNullOrWhiteSpace(song.SyncedLyrics) && string.IsNullOrWhiteSpace(song.PlainLyrics)))
+            {
+                try
+                {
+                    var searchTerm = string.IsNullOrWhiteSpace(cleanArtist)
+                        ? cleanTitle
+                        : $"{cleanArtist} {cleanTitle}";
+
+                    var candidates = await client.GetFromJsonAsync<List<LrclibResult>>(
+                        $"https://lrclib.net/api/search?q={Uri.EscapeDataString(searchTerm)}",
+                        token);
+
+                    song = candidates?.FirstOrDefault(c => !string.IsNullOrWhiteSpace(c.SyncedLyrics))
+                        ?? candidates?.FirstOrDefault(c => !string.IsNullOrWhiteSpace(c.PlainLyrics));
+                }
+                catch
+                {
+                    // Segue para fallback lyrics.ovh
+                }
+            }
+
+            if (song is not null && !string.IsNullOrWhiteSpace(song.SyncedLyrics))
+            {
+                var syncedLines = ParseSyncedLyrics(song.SyncedLyrics);
+                if (syncedLines.Count > 0)
+                {
+                    var res = new TrackLyricsResponse(true, true, syncedLines);
+                    cache.Set(cacheKey, res, TimeSpan.FromHours(12));
+                    return res;
+                }
+            }
+
+            if (song is not null && !string.IsNullOrWhiteSpace(song.PlainLyrics))
+            {
+                var plainLines = ParsePlainLyrics(song.PlainLyrics);
+                if (plainLines.Count > 0)
+                {
+                    var res = new TrackLyricsResponse(true, false, plainLines);
+                    cache.Set(cacheKey, res, TimeSpan.FromHours(12));
+                    return res;
+                }
+            }
+
+            // 3. Fallback em lyrics.ovh quando temos artista e música
+            if (!string.IsNullOrWhiteSpace(cleanArtist) && !string.IsNullOrWhiteSpace(cleanTitle))
+            {
+                try
+                {
+                    var ovhData = await client.GetFromJsonAsync<LyricsOvhResult>(
+                        $"https://api.lyrics.ovh/v1/{Uri.EscapeDataString(cleanArtist)}/{Uri.EscapeDataString(cleanTitle)}",
+                        token);
+
+                    if (!string.IsNullOrWhiteSpace(ovhData?.Lyrics))
+                    {
+                        var ovhLines = ParsePlainLyrics(ovhData.Lyrics);
+                        if (ovhLines.Count > 0)
+                        {
+                            var res = new TrackLyricsResponse(true, false, ovhLines);
+                            cache.Set(cacheKey, res, TimeSpan.FromHours(12));
+                            return res;
+                        }
+                    }
+                }
+                catch
+                {
+                    // Ignora falha do fallback
+                }
+            }
+
+            var empty = new TrackLyricsResponse(false, false, []);
+            cache.Set(cacheKey, empty, TimeSpan.FromMinutes(5));
+            return empty;
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            return new TrackLyricsResponse(false, false, []);
+        }
+        catch
+        {
+            return new TrackLyricsResponse(false, false, []);
+        }
+    }
+
+    private static string CleanTitleForLyrics(string title)
+    {
+        var cleaned = FeatSuffixRegex().Replace(title, string.Empty);
+        cleaned = FeatExtractRegex().Replace(cleaned, string.Empty);
+        cleaned = VariantSuffixRegex().Replace(cleaned, string.Empty);
+        cleaned = EmptyBracketsRegex().Replace(cleaned, string.Empty);
+        return MultiSpaceRegex().Replace(cleaned, " ").Trim(' ', '-', '–', '—', '|');
+    }
+
+    private static string CleanArtistForLyrics(string artist)
+    {
+        var cleaned = CleanArtist(artist);
+        var commaIdx = cleaned.IndexOf(',');
+        if (commaIdx > 0)
+            cleaned = cleaned[..commaIdx];
+        cleaned = FeatExtractRegex().Replace(cleaned, string.Empty);
+        return MultiSpaceRegex().Replace(cleaned, " ").Trim(' ', '-', '–', '—', '|');
+    }
+
+    private static List<LyricLineDto> ParseSyncedLyrics(string lrc)
+    {
+        var lines = new List<LyricLineDto>();
+        foreach (var rawLine in lrc.Split(["\r\n", "\n"], StringSplitOptions.None))
+        {
+            var match = LrcTimestampRegex().Match(rawLine);
+            if (!match.Success) continue;
+
+            var text = match.Groups[4].Value.Trim();
+            if (string.IsNullOrWhiteSpace(text)) continue;
+
+            var minutes = int.Parse(match.Groups[1].Value);
+            var seconds = int.Parse(match.Groups[2].Value);
+            var fracRaw = match.Groups[3].Value;
+
+            double fraction = 0;
+            if (!string.IsNullOrEmpty(fracRaw))
+            {
+                var normalizedFrac = fracRaw.PadRight(3, '0')[..3];
+                fraction = int.Parse(normalizedFrac) / 1000.0;
+            }
+
+            var totalSeconds = Math.Round(minutes * 60 + seconds + fraction, 2);
+            lines.Add(new LyricLineDto(totalSeconds, text));
+        }
+        return lines;
+    }
+
+    private static List<LyricLineDto> ParsePlainLyrics(string plain) =>
+        plain
+            .Split(["\r\n", "\n"], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            .Where(line => !string.IsNullOrWhiteSpace(line))
+            .Select(line => new LyricLineDto(null, line))
+            .ToList();
 
     public async Task<IReadOnlyList<YouTubeCatalogTrack>> SearchAsync(
         string query,
@@ -367,7 +587,6 @@ public sealed partial class YouTubeProvider(
         }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested)
         {
-            // Usa as faixas já coletadas antes do timeout da playlist
         }
 
         if (tracks.Count < 2)
@@ -1307,7 +1526,8 @@ public sealed partial class YouTubeProvider(
             && !string.IsNullOrWhiteSpace(dashSplit[0])
             && !string.IsNullOrWhiteSpace(dashSplit[1]))
         {
-            if (channelArtist.Contains(dashSplit[0].Trim(), StringComparison.OrdinalIgnoreCase)
+            if (string.IsNullOrWhiteSpace(channelArtist)
+                || channelArtist.Contains(dashSplit[0].Trim(), StringComparison.OrdinalIgnoreCase)
                 || dashSplit[0].Trim().Contains(channelArtist, StringComparison.OrdinalIgnoreCase))
             {
                 artist = dashSplit[0].Trim();
@@ -1371,6 +1591,9 @@ public sealed partial class YouTubeProvider(
 
         return NonAlnumRegex().Replace(withoutDiacritics.ToString(), " ").Trim();
     }
+
+    [GeneratedRegex(@"\[(\d{1,2}):(\d{2})(?:[.:](\d{1,3}))?\]\s*(.*)")]
+    private static partial Regex LrcTimestampRegex();
 
     [GeneratedRegex(@"https://yt3\.(?:googleusercontent|ggpht)\.com/[a-zA-Z0-9_\-]+=(?:w\d+-fcrop64=[^""\\]+|w\d+[^""\\]*)", RegexOptions.IgnoreCase)]
     private static partial Regex BannerUrlRegex();
