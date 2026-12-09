@@ -1,4 +1,5 @@
 using System.Security.Claims;
+using System.Text.Json;
 using Listen.Api.Infrastructure.Persistence;
 using Listen.Api.Infrastructure.Providers;
 using Listen.Api.Services;
@@ -8,6 +9,8 @@ namespace Listen.Api.Endpoints;
 
 public static class CatalogEndpoints
 {
+    private static readonly JsonSerializerOptions SseJsonOptions = new(JsonSerializerDefaults.Web);
+
     public static IEndpointRouteBuilder MapCatalogEndpoints(this IEndpointRouteBuilder app)
     {
         var group = app.MapGroup("/api/catalog");
@@ -72,11 +75,152 @@ public static class CatalogEndpoints
 
                 return Results.Ok(ranked.Select(r => r.Track).ToList());
             }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                return Results.Empty;
+            }
             catch (Exception ex)
             {
                 Console.Error.WriteLine($"[CatalogSearchError] {ex.Message}");
                 return Results.Problem(detail: ex.Message, statusCode: StatusCodes.Status500InternalServerError);
             }
+        });
+
+        group.MapGet("/search/stream", async (
+            string q,
+            HttpContext http,
+            YouTubeProvider youtube,
+            TrackRankingService ranker,
+            CatalogRepositoryService catalogRepo,
+            CancellationToken ct) =>
+        {
+            var trimmed = (q ?? string.Empty).Trim();
+            http.Response.StatusCode = StatusCodes.Status200OK;
+            http.Response.Headers.ContentType = "text/event-stream; charset=utf-8";
+            http.Response.Headers.CacheControl = "no-cache,no-transform";
+            http.Response.Headers.Connection = "keep-alive";
+
+            async Task WriteEventAsync(string eventName, object payload, CancellationToken token)
+            {
+                if (token.IsCancellationRequested) return;
+                var json = JsonSerializer.Serialize(payload, SseJsonOptions);
+                await http.Response.WriteAsync($"event: {eventName}\ndata: {json}\n\n", token);
+                await http.Response.Body.FlushAsync(token);
+            }
+
+            if (trimmed.Length < 2)
+            {
+                await WriteEventAsync("tracks", Array.Empty<YouTubeCatalogTrack>(), ct);
+                await WriteEventAsync("albums", Array.Empty<object>(), ct);
+                await WriteEventAsync("artists", Array.Empty<object>(), ct);
+                await WriteEventAsync("done", new { query = trimmed }, ct);
+                return;
+            }
+
+            var baseUrl = $"{http.Request.Scheme}://{http.Request.Host}";
+            var writeLock = new SemaphoreSlim(1, 1);
+
+            async Task SafeEmitAsync(string eventName, object payload)
+            {
+                if (ct.IsCancellationRequested) return;
+                await writeLock.WaitAsync(ct);
+                try
+                {
+                    await WriteEventAsync(eventName, payload, ct);
+                }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                {
+                }
+                finally
+                {
+                    writeLock.Release();
+                }
+            }
+
+            var tracksTask = Task.Run(async () =>
+            {
+                try
+                {
+                    var cachedTracks = await catalogRepo.GetCachedTracksAsync(trimmed, baseUrl, limit: 24, ct);
+                    if (cachedTracks.Count >= 6)
+                    {
+                        await SafeEmitAsync("tracks", cachedTracks);
+                        return cachedTracks;
+                    }
+
+                    var rawTracks = await youtube.SearchAsync(trimmed, baseUrl, limit: 18, officialOnly: true, ct);
+                    var ranked = ranker.RankAndFilter(rawTracks, trimmed, includeHighConfidence: true);
+                    var filteredTracks = ranked.Select(r => r.Track).ToList();
+
+                    await SafeEmitAsync("tracks", filteredTracks);
+
+                    try
+                    {
+                        await catalogRepo.PersistRankedCandidatesAsync(ranked, ct);
+                    }
+                    catch (Exception ex)
+                    {
+                        Console.Error.WriteLine($"[CatalogStreamPersistError] {ex.Message}");
+                    }
+
+                    return (IReadOnlyList<YouTubeCatalogTrack>)filteredTracks;
+                }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                {
+                    return (IReadOnlyList<YouTubeCatalogTrack>)[];
+                }
+                catch
+                {
+                    await SafeEmitAsync("tracks", Array.Empty<YouTubeCatalogTrack>());
+                    return (IReadOnlyList<YouTubeCatalogTrack>)[];
+                }
+            }, ct);
+
+            var albumsTask = Task.Run(async () =>
+            {
+                try
+                {
+                    var rawAlbums = await youtube.SearchAlbumsAsync(
+                        $"{trimmed} album",
+                        requiredArtist: null,
+                        baseUrl,
+                        limit: 6,
+                        maxTracksPerAlbum: 10,
+                        ct);
+
+                    var mappedAlbums = YouTubeProvider.MapSearchAlbums(rawAlbums);
+                    await SafeEmitAsync("albums", mappedAlbums);
+                }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                {
+                }
+                catch
+                {
+                    await SafeEmitAsync("albums", Array.Empty<object>());
+                }
+            }, ct);
+
+            var artistsTask = Task.Run(async () =>
+            {
+                try
+                {
+                    var tracksForArtists = await tracksTask;
+                    if (ct.IsCancellationRequested) return;
+
+                    var artists = await youtube.BuildArtistCardsFromTracksAsync(trimmed, tracksForArtists, ct);
+                    await SafeEmitAsync("artists", artists);
+                }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                {
+                }
+                catch
+                {
+                    await SafeEmitAsync("artists", Array.Empty<object>());
+                }
+            }, ct);
+
+            await Task.WhenAll(tracksTask, albumsTask, artistsTask);
+            await SafeEmitAsync("done", new { query = trimmed });
         });
 
         group.MapGet("/search/overview", async (
@@ -111,6 +255,10 @@ public static class CatalogEndpoints
                 }
 
                 return Results.Ok(overview);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                return Results.Empty;
             }
             catch (Exception ex)
             {
