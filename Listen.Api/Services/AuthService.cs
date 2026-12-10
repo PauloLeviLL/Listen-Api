@@ -1,19 +1,17 @@
-using System.ComponentModel.DataAnnotations;
+﻿using System.ComponentModel.DataAnnotations;
 using System.IdentityModel.Tokens.Jwt;
 using System.Security.Claims;
-using System.Text;
 using Google.Apis.Auth;
 using Listen.Api.Contracts;
 using Listen.Api.Domain;
 using Listen.Api.Infrastructure.Persistence;
+using Listen.Api.Infrastructure.Security;
 using Microsoft.EntityFrameworkCore;
-using Microsoft.IdentityModel.Tokens;
 
 namespace Listen.Api.Services;
 
-public class AuthService(ListenDbContext db, IConfiguration configuration)
+public class AuthService(ListenDbContext db, IConfiguration configuration, ValidatedJwtConfig jwtConfig)
 {
-    private const string DefaultJwtSecret = "listen-dev-super-secret-jwt-key-minimum-32-chars!!";
     private static readonly EmailAddressAttribute EmailValidator = new();
 
     public async Task<(AuthResponse? Response, string? Error)> RegisterAsync(
@@ -188,12 +186,6 @@ public class AuthService(ListenDbContext db, IConfiguration configuration)
 
     private AuthResponse CreateAuthResponse(User user)
     {
-        var secret = configuration["Auth:JwtSecret"];
-        if (string.IsNullOrWhiteSpace(secret) || secret.Length < 32)
-            secret = DefaultJwtSecret;
-
-        var issuer = configuration["Auth:Issuer"] ?? "Listen.Api";
-        var audience = configuration["Auth:Audience"] ?? "Listen.Clients";
         var expiresAt = DateTime.UtcNow.AddDays(30);
 
         var claims = new[]
@@ -204,15 +196,12 @@ public class AuthService(ListenDbContext db, IConfiguration configuration)
             new Claim(ClaimTypes.Name, user.Name)
         };
 
-        var key = new SymmetricSecurityKey(Encoding.UTF8.GetBytes(secret));
-        var credentials = new SigningCredentials(key, SecurityAlgorithms.HmacSha256);
-
         var token = new JwtSecurityToken(
-            issuer: issuer,
-            audience: audience,
+            issuer: jwtConfig.Issuer,
+            audience: jwtConfig.Audience,
             claims: claims,
             expires: expiresAt,
-            signingCredentials: credentials
+            signingCredentials: jwtConfig.SigningCredentials
         );
 
         var encodedToken = new JwtSecurityTokenHandler().WriteToken(token);

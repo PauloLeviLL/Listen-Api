@@ -1,9 +1,9 @@
-using System.Net;
-using System.Text;
+﻿using System.Net;
 using System.Threading.RateLimiting;
 using Listen.Api.Endpoints;
 using Listen.Api.Infrastructure.Persistence;
 using Listen.Api.Infrastructure.Providers;
+using Listen.Api.Infrastructure.Security;
 using Listen.Api.Services;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.AspNetCore.RateLimiting;
@@ -12,15 +12,8 @@ using Microsoft.IdentityModel.Tokens;
 
 var builder = WebApplication.CreateBuilder(args);
 
-var jwtSecret = builder.Configuration["Auth:JwtSecret"];
-if (string.IsNullOrWhiteSpace(jwtSecret) || jwtSecret.Length < 32)
-{
-    throw new InvalidOperationException(
-        "Configure Auth:JwtSecret (ou Auth__JwtSecret) com pelo menos 32 caracteres antes de iniciar a API.");
-}
-
-var jwtIssuer = builder.Configuration["Auth:Issuer"] ?? "Listen.Api";
-var jwtAudience = builder.Configuration["Auth:Audience"] ?? "Listen.Clients";
+var jwtConfig = JwtConfiguration.LoadAndValidate(builder.Configuration);
+builder.Services.AddSingleton(jwtConfig);
 
 builder.Services.AddDbContext<ListenDbContext>(options =>
     options.UseNpgsql(builder.Configuration.GetConnectionString("DefaultConnection")));
@@ -82,9 +75,9 @@ builder.Services
             ValidateAudience = true,
             ValidateLifetime = true,
             ValidateIssuerSigningKey = true,
-            ValidIssuer = jwtIssuer,
-            ValidAudience = jwtAudience,
-            IssuerSigningKey = new SymmetricSecurityKey(Encoding.UTF8.GetBytes(jwtSecret))
+            ValidIssuer = jwtConfig.Issuer,
+            ValidAudience = jwtConfig.Audience,
+            IssuerSigningKey = jwtConfig.SigningKey
         };
     });
 
