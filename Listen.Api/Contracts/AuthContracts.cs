@@ -1,20 +1,38 @@
+using System.Text.Json.Serialization;
+
 namespace Listen.Api.Contracts;
 
-public record RegisterRequest(string Name, string Email, string Password);
+public sealed record RegisterRequest(
+    string? Name,
+    string? DisplayName,
+    string? Email,
+    string? Password,
+    string? ConfirmPassword
+)
+{
+    [JsonIgnore]
+    public string ResolvedName =>
+        !string.IsNullOrWhiteSpace(Name) ? Name : (DisplayName ?? string.Empty);
+}
 
-public record LoginRequest(string Email, string Password);
-
-public record GoogleLoginRequest(string IdToken);
-
-public record UserProfileResponse(
-    Guid Id,
-    string Name,
-    string Email,
-    string? AvatarUrl,
-    bool HasGoogleLinked
+public sealed record LoginRequest(
+    string? Email,
+    string? Password
 );
 
-public record AuthResponse(
+public sealed record GoogleLoginRequest(string IdToken);
+
+public sealed record UserProfileResponse(
+    Guid Id,
+    string Name,
+    string DisplayName,
+    string Email,
+    string? AvatarUrl,
+    bool HasGoogleLinked,
+    bool HasPassword
+);
+
+public sealed record AuthResponse(
     string AccessToken,
     DateTime ExpiresAtUtc,
     UserProfileResponse User

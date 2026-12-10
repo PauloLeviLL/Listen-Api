@@ -33,7 +33,7 @@ public static class AuthEndpoints
         {
             var (response, error) = await authService.LoginAsync(request, ct);
             return error is not null
-                ? Results.Unauthorized()
+                ? Results.Json(new { message = error }, statusCode: StatusCodes.Status401Unauthorized)
                 : Results.Ok(response);
         });
 

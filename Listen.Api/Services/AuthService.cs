@@ -1,3 +1,4 @@
+using System.ComponentModel.DataAnnotations;
 using System.IdentityModel.Tokens.Jwt;
 using System.Security.Claims;
 using System.Text;
@@ -13,22 +14,34 @@ namespace Listen.Api.Services;
 public class AuthService(ListenDbContext db, IConfiguration configuration)
 {
     private const string DefaultJwtSecret = "listen-dev-super-secret-jwt-key-minimum-32-chars!!";
+    private static readonly EmailAddressAttribute EmailValidator = new();
 
     public async Task<(AuthResponse? Response, string? Error)> RegisterAsync(
-        RegisterRequest request,
+        RegisterRequest? request,
         CancellationToken ct)
     {
-        var name = request.Name.Trim();
-        var email = request.Email.Trim().ToLowerInvariant();
+        if (request is null)
+            return (null, "Dados de cadastro não informados.");
+
+        var name = request.ResolvedName.Trim();
+        var email = (request.Email ?? string.Empty).Trim().ToLowerInvariant();
+        var password = request.Password ?? string.Empty;
 
         if (string.IsNullOrWhiteSpace(name) || name.Length < 2)
             return (null, "Informe um nome com pelo menos 2 caracteres.");
 
-        if (string.IsNullOrWhiteSpace(email) || !email.Contains('@'))
-            return (null, "Informe um e-mail válido.");
+        if (name.Length > 120)
+            return (null, "O nome pode ter no máximo 120 caracteres.");
 
-        if (string.IsNullOrWhiteSpace(request.Password) || request.Password.Length < 6)
-            return (null, "A senha deve ter pelo menos 6 caracteres.");
+        if (!IsValidEmail(email))
+            return (null, "Informe um endereço de e-mail válido.");
+
+        var passwordError = ValidatePassword(password);
+        if (passwordError is not null)
+            return (null, passwordError);
+
+        if (request.ConfirmPassword is not null && !string.Equals(password, request.ConfirmPassword, StringComparison.Ordinal))
+            return (null, "A confirmação de senha não confere.");
 
         var exists = await db.Users.AnyAsync(u => u.Email == email, ct);
         if (exists)
@@ -38,26 +51,48 @@ public class AuthService(ListenDbContext db, IConfiguration configuration)
         {
             Name = name,
             Email = email,
-            PasswordHash = BCrypt.Net.BCrypt.HashPassword(request.Password)
+            PasswordHash = BCrypt.Net.BCrypt.HashPassword(password)
         };
 
         db.Users.Add(user);
-        await db.SaveChangesAsync(ct);
+
+        try
+        {
+            await db.SaveChangesAsync(ct);
+        }
+        catch (DbUpdateException)
+        {
+            return (null, "Já existe uma conta cadastrada com este e-mail.");
+        }
 
         return (CreateAuthResponse(user), null);
     }
 
     public async Task<(AuthResponse? Response, string? Error)> LoginAsync(
-        LoginRequest request,
+        LoginRequest? request,
         CancellationToken ct)
     {
-        var email = request.Email.Trim().ToLowerInvariant();
+        if (request is null)
+            return (null, "Informe seu e-mail e senha.");
+
+        var email = (request.Email ?? string.Empty).Trim().ToLowerInvariant();
+        var password = request.Password ?? string.Empty;
+
+        if (!IsValidEmail(email) || string.IsNullOrWhiteSpace(password))
+            return (null, "Informe um e-mail e uma senha válidos.");
 
         var user = await db.Users.FirstOrDefaultAsync(u => u.Email == email, ct);
-        if (user is null || string.IsNullOrWhiteSpace(user.PasswordHash))
+        if (user is null)
             return (null, "E-mail ou senha inválidos.");
 
-        var validPassword = BCrypt.Net.BCrypt.Verify(request.Password, user.PasswordHash);
+        if (string.IsNullOrWhiteSpace(user.PasswordHash))
+        {
+            return !string.IsNullOrWhiteSpace(user.GoogleSubjectId)
+                ? (null, "Esta conta foi criada com o Google. Entre usando o botão Continuar com Google.")
+                : (null, "E-mail ou senha inválidos.");
+        }
+
+        var validPassword = BCrypt.Net.BCrypt.Verify(password, user.PasswordHash);
         if (!validPassword)
             return (null, "E-mail ou senha inválidos.");
 
@@ -121,6 +156,36 @@ public class AuthService(ListenDbContext db, IConfiguration configuration)
         return user is null ? null : MapProfile(user);
     }
 
+    private static bool IsValidEmail(string email)
+    {
+        if (string.IsNullOrWhiteSpace(email) || email.Length > 200)
+            return false;
+
+        var atIndex = email.IndexOf('@');
+        if (atIndex <= 0 || atIndex != email.LastIndexOf('@'))
+            return false;
+
+        var domain = email[(atIndex + 1)..];
+        if (!domain.Contains('.') || domain.StartsWith('.') || domain.EndsWith('.'))
+            return false;
+
+        return EmailValidator.IsValid(email);
+    }
+
+    private static string? ValidatePassword(string password)
+    {
+        if (string.IsNullOrWhiteSpace(password) || password.Length < 6)
+            return "A senha deve ter pelo menos 6 caracteres.";
+
+        if (password.Length > 128)
+            return "A senha deve ter no máximo 128 caracteres.";
+
+        if (!password.Any(char.IsLetter) || !password.Any(char.IsDigit))
+            return "A senha deve conter pelo menos uma letra e um número.";
+
+        return null;
+    }
+
     private AuthResponse CreateAuthResponse(User user)
     {
         var secret = configuration["Auth:JwtSecret"];
@@ -158,8 +223,10 @@ public class AuthService(ListenDbContext db, IConfiguration configuration)
         new(
             user.Id,
             user.Name,
+            user.Name,
             user.Email,
             user.AvatarUrl,
-            !string.IsNullOrWhiteSpace(user.GoogleSubjectId)
+            !string.IsNullOrWhiteSpace(user.GoogleSubjectId),
+            !string.IsNullOrWhiteSpace(user.PasswordHash)
         );
 }
