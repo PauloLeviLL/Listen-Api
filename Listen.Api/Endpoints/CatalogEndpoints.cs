@@ -1,4 +1,4 @@
-using System.Net.Http.Headers;
+using System.Net;
 using System.Security.Claims;
 using System.Text.Json;
 using Listen.Api.Infrastructure.Persistence;
@@ -367,42 +367,58 @@ public static class CatalogEndpoints
             if (string.IsNullOrWhiteSpace(streamUrl))
                 return Results.NotFound(new { message = "Stream não encontrado." });
 
-            if (isDownload)
+            try
             {
-                try
-                {
-                    var client = httpClientFactory.CreateClient("YoutubeExplode");
-                    using var request = new HttpRequestMessage(HttpMethod.Get, streamUrl);
-                    request.Headers.Referrer = new Uri("https://www.youtube.com/");
+                var client = httpClientFactory.CreateClient("YoutubeExplode");
+                using var request = new HttpRequestMessage(HttpMethod.Get, streamUrl);
+                request.Headers.Referrer = new Uri("https://www.youtube.com/");
 
-                    var upstream = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct);
-                    if (upstream.IsSuccessStatusCode)
+                if (http.Request.Headers.TryGetValue("Range", out var rangeHeader) && !string.IsNullOrWhiteSpace(rangeHeader))
+                {
+                    request.Headers.TryAddWithoutValidation("Range", rangeHeader.ToString());
+                }
+
+                var upstream = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct);
+                if (upstream.IsSuccessStatusCode || upstream.StatusCode == HttpStatusCode.PartialContent)
+                {
+                    var contentType = upstream.Content.Headers.ContentType?.ToString() ?? "audio/mp4";
+                    var ext = contentType.Contains("mp4", StringComparison.OrdinalIgnoreCase)
+                        ? "m4a"
+                        : contentType.Contains("mpeg", StringComparison.OrdinalIgnoreCase)
+                            ? "mp3"
+                            : contentType.Contains("ogg", StringComparison.OrdinalIgnoreCase)
+                                ? "ogg"
+                                : "webm";
+
+                    http.Response.StatusCode = (int)upstream.StatusCode;
+
+                    if (isDownload)
                     {
-                        var contentType = upstream.Content.Headers.ContentType?.ToString() ?? "audio/webm";
-                        var ext = contentType.Contains("mp4", StringComparison.OrdinalIgnoreCase)
-                            ? "m4a"
-                            : contentType.Contains("mpeg", StringComparison.OrdinalIgnoreCase)
-                                ? "mp3"
-                                : contentType.Contains("ogg", StringComparison.OrdinalIgnoreCase)
-                                    ? "ogg"
-                                    : "webm";
-
                         http.Response.Headers.ContentDisposition = $"attachment; filename=\"{cleanId}.{ext}\"";
-                        http.Response.Headers.AccessControlExposeHeaders = "Content-Disposition, Content-Length, Content-Type";
-
-                        if (upstream.Content.Headers.ContentLength is long len && len > 0)
-                        {
-                            http.Response.ContentLength = len;
-                        }
-
-                        var bodyStream = await upstream.Content.ReadAsStreamAsync(ct);
-                        return Results.Stream(bodyStream, contentType: contentType, enableRangeProcessing: false);
                     }
+
+                    http.Response.Headers.AccessControlExposeHeaders = "Content-Disposition, Content-Length, Content-Type, Content-Range, Accept-Ranges";
+                    http.Response.Headers.AcceptRanges = "bytes";
+
+                    if (upstream.Content.Headers.ContentRange is not null)
+                    {
+                        http.Response.Headers.ContentRange = upstream.Content.Headers.ContentRange.ToString();
+                    }
+
+                    if (upstream.Content.Headers.ContentLength is long len && len > 0)
+                    {
+                        http.Response.ContentLength = len;
+                    }
+
+                    var bodyStream = await upstream.Content.ReadAsStreamAsync(ct);
+                    return Results.Stream(bodyStream, contentType: contentType, enableRangeProcessing: false);
                 }
-                catch (Exception ex)
-                {
-                    Console.Error.WriteLine($"[CatalogStreamProxyError] {ex.Message}");
-                }
+
+                Console.Error.WriteLine($"[CatalogStreamUpstreamStatus:{cleanId}] {(int)upstream.StatusCode} {upstream.ReasonPhrase}");
+            }
+            catch (Exception ex)
+            {
+                Console.Error.WriteLine($"[CatalogStreamProxyError:{cleanId}] {ex.Message}");
             }
 
             return Results.Redirect(streamUrl);

@@ -726,7 +726,6 @@ public sealed partial class YouTubeProvider : IDisposable
                     }
                 }
 
-                // Ordena priorizando lançamentos originais (títulos sem Deluxe/Remaster/Live) e mais recentes/relevantes
                 var deduplicated = new List<DeezerAlbumInfo>();
                 var seenKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
@@ -787,7 +786,6 @@ public sealed partial class YouTubeProvider : IDisposable
             if (TryGetCacheItem<IReadOnlyList<YouTubeCatalogTrack>>(cacheKey, out var doubleChecked) && doubleChecked is not null)
                 return doubleChecked;
 
-            // 1. Tenta achar a playlist oficial do próprio álbum no YouTube (OLAK5uy_ / Topic)
             var ytOfficialAlbums = await SearchYouTubeOfficialPlaylistsForAlbumAsync(
                 artistName,
                 album.Title,
@@ -806,7 +804,6 @@ public sealed partial class YouTubeProvider : IDisposable
                 return enriched;
             }
 
-            // 2. Fallback: pega a tracklist oficial do álbum no Deezer e resolve os vídeos oficiais no YouTube
             var deezerTrackTitles = new List<(string Title, int Duration)>();
             try
             {
@@ -839,7 +836,6 @@ public sealed partial class YouTubeProvider : IDisposable
             var resolvedTracks = new List<YouTubeCatalogTrack>();
             var seenTrackKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
-            // Resolve as faixas em lotes pequenos para não estourar tempo/conexões
             foreach (var chunk in deezerTrackTitles.Take(maxTracks).Chunk(4))
             {
                 if (ct.IsCancellationRequested) break;
@@ -1458,7 +1454,6 @@ public sealed partial class YouTubeProvider : IDisposable
                 }
             }
 
-            // Fallback estrito caso o artista não exista no Deezer
             if (albums.Count == 0)
             {
                 var fallbackYtAlbums = await SearchAlbumsAsync(
@@ -1656,7 +1651,7 @@ public sealed partial class YouTubeProvider : IDisposable
         if (string.IsNullOrWhiteSpace(videoId))
             return null;
 
-        var cacheKey = $"yt:stream:{videoId}";
+        var cacheKey = $"yt:stream:v2:{videoId}";
         if (TryGetCacheItem<string>(cacheKey, out var cached) && !string.IsNullOrWhiteSpace(cached))
             return cached;
 
@@ -1665,17 +1660,26 @@ public sealed partial class YouTubeProvider : IDisposable
             if (TryGetCacheItem<string>(cacheKey, out var doubleChecked) && !string.IsNullOrWhiteSpace(doubleChecked))
                 return doubleChecked;
 
-            var manifest = await _youtube.Videos.Streams.GetManifestAsync(videoId, ct);
-            var audioStream = manifest
-                .GetAudioOnlyStreams()
-                .OrderByDescending(s => s.Bitrate)
-                .FirstOrDefault();
+            try
+            {
+                var manifest = await _youtube.Videos.Streams.GetManifestAsync(videoId, ct);
+                var audioStream = manifest
+                    .GetAudioOnlyStreams()
+                    .OrderByDescending(s => s.Container.Name.Equals("mp4", StringComparison.OrdinalIgnoreCase) ? 1 : 0)
+                    .ThenByDescending(s => s.Bitrate)
+                    .FirstOrDefault();
 
-            var resolvedUrl = audioStream?.Url;
-            if (!string.IsNullOrWhiteSpace(resolvedUrl))
-                SetCacheItem(cacheKey, resolvedUrl, TimeSpan.FromMinutes(30));
+                var resolvedUrl = audioStream?.Url;
+                if (!string.IsNullOrWhiteSpace(resolvedUrl))
+                    SetCacheItem(cacheKey, resolvedUrl, TimeSpan.FromMinutes(20));
 
-            return resolvedUrl;
+                return resolvedUrl;
+            }
+            catch (Exception ex)
+            {
+                Console.Error.WriteLine($"[YouTubeStreamError:{videoId}] {ex.Message}");
+                return null;
+            }
         });
     }
 
