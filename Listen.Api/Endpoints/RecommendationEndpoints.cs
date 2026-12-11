@@ -42,7 +42,8 @@ public static class RecommendationEndpoints
 
     private static bool TryGetUserId(ClaimsPrincipal principal, out Guid userId)
     {
-        var rawId = principal.FindFirstValue(ClaimTypes.NameIdentifier);
+        var rawId = principal.FindFirstValue(ClaimTypes.NameIdentifier)
+                    ?? principal.FindFirstValue("sub");
         return Guid.TryParse(rawId, out userId);
     }
 }

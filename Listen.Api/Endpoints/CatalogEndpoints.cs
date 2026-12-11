@@ -23,8 +23,14 @@ public static class CatalogEndpoints
             CancellationToken ct) =>
         {
             var baseUrl = $"{http.Request.Scheme}://{http.Request.Host}";
-            var rawTracks = await youtube.SearchAsync("top hits brasil oficial topic", baseUrl, limit: 24, officialOnly: true, ct);
-            var ranked = ranker.RankAndFilter(rawTracks, query: string.Empty, includeHighConfidence: true);
+            var rawCandidates = await youtube.SearchDetailedAsync(
+                "top hits brasil oficial topic",
+                baseUrl,
+                limit: 24,
+                officialOnly: true,
+                ct);
+
+            var ranked = ranker.RankAndFilter(rawCandidates, query: string.Empty, includeHighConfidence: true);
 
             try
             {
@@ -37,7 +43,7 @@ public static class CatalogEndpoints
 
             var tracks = ranked.Count > 0
                 ? ranked.Take(20).Select(r => r.Track).ToList()
-                : rawTracks.Take(20).ToList();
+                : rawCandidates.Select(c => c.Track).Take(20).ToList();
 
             return Results.Ok(tracks);
         });
@@ -61,8 +67,8 @@ public static class CatalogEndpoints
                 if (cachedTracks.Count >= 6)
                     return Results.Ok(cachedTracks);
 
-                var rawTracks = await youtube.SearchAsync(q, baseUrl, limit: 24, officialOnly: true, ct);
-                var ranked = ranker.RankAndFilter(rawTracks, q, includeHighConfidence: true);
+                var rawCandidates = await youtube.SearchDetailedAsync(q, baseUrl, limit: 24, officialOnly: true, ct);
+                var ranked = ranker.RankAndFilter(rawCandidates, q, includeHighConfidence: true);
 
                 try
                 {
@@ -148,8 +154,8 @@ public static class CatalogEndpoints
                         return cachedTracks;
                     }
 
-                    var rawTracks = await youtube.SearchAsync(trimmed, baseUrl, limit: 18, officialOnly: true, ct);
-                    var ranked = ranker.RankAndFilter(rawTracks, trimmed, includeHighConfidence: true);
+                    var rawCandidates = await youtube.SearchDetailedAsync(trimmed, baseUrl, limit: 18, officialOnly: true, ct);
+                    var ranked = ranker.RankAndFilter(rawCandidates, trimmed, includeHighConfidence: true);
                     var filteredTracks = ranked.Select(r => r.Track).ToList();
 
                     await SafeEmitAsync("tracks", filteredTracks);
@@ -184,8 +190,8 @@ public static class CatalogEndpoints
                         $"{trimmed} album",
                         requiredArtist: null,
                         baseUrl,
-                        limit: 6,
-                        maxTracksPerAlbum: 10,
+                        limit: 12,
+                        maxTracksPerAlbum: 50,
                         ct);
 
                     var mappedAlbums = YouTubeProvider.MapSearchAlbums(rawAlbums);
@@ -239,7 +245,8 @@ public static class CatalogEndpoints
 
                 if (!string.IsNullOrWhiteSpace(q) && overview.Tracks.Count > 0)
                 {
-                    var ranked = ranker.RankAndFilter(overview.Tracks, q, includeHighConfidence: true);
+                    var detailedCandidates = await youtube.SearchDetailedAsync(q, baseUrl, limit: 24, officialOnly: true, ct);
+                    var ranked = ranker.RankAndFilter(detailedCandidates, q, includeHighConfidence: true);
 
                     try
                     {
@@ -250,7 +257,10 @@ public static class CatalogEndpoints
                         Console.Error.WriteLine($"[CatalogOverviewPersistError] {ex.Message}");
                     }
 
-                    var filteredTracks = ranked.Select(r => r.Track).ToList();
+                    var filteredTracks = ranked.Count > 0
+                        ? ranked.Select(r => r.Track).ToList()
+                        : overview.Tracks;
+
                     return Results.Ok(overview with { Tracks = filteredTracks });
                 }
 

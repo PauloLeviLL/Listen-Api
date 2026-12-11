@@ -48,6 +48,29 @@ public sealed partial class TrackRankingService
         IReadOnlySet<string>? verifiedChannelIds = null,
         bool includeHighConfidence = true)
     {
+        var wrapped = candidates.Select(track => new YouTubeSearchCandidate(
+            Track: track,
+            ChannelId: string.Empty,
+            ChannelTitle: track.Artist,
+            Description: string.Empty,
+            ViewCount: 0
+        ));
+
+        return RankAndFilter(
+            wrapped,
+            query,
+            verifiedArtistNames,
+            verifiedChannelIds,
+            includeHighConfidence);
+    }
+
+    public IReadOnlyList<RankedCandidate> RankAndFilter(
+        IEnumerable<YouTubeSearchCandidate> candidates,
+        string query,
+        IReadOnlySet<string>? verifiedArtistNames = null,
+        IReadOnlySet<string>? verifiedChannelIds = null,
+        bool includeHighConfidence = true)
+    {
         var normalizedQuery = Normalize(query);
         var queryTokens = normalizedQuery
             .Split(' ', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
@@ -56,19 +79,24 @@ public sealed partial class TrackRankingService
 
         var ranked = new List<RankedCandidate>();
 
-        foreach (var item in candidates)
+        foreach (var candidate in candidates)
         {
+            var item = candidate.Track;
             if (string.IsNullOrWhiteSpace(item.ExternalId) || string.IsNullOrWhiteSpace(item.Title))
                 continue;
+
+            var effectiveChannelTitle = string.IsNullOrWhiteSpace(candidate.ChannelTitle)
+                ? item.Artist
+                : candidate.ChannelTitle;
 
             var evaluation = Evaluate(
                 title: item.Title,
                 artist: item.Artist,
-                channelId: string.Empty,
-                channelTitle: item.Artist,
-                description: string.Empty,
+                channelId: candidate.ChannelId,
+                channelTitle: effectiveChannelTitle,
+                description: candidate.Description,
                 durationSeconds: item.DurationSeconds,
-                viewCount: 0,
+                viewCount: candidate.ViewCount,
                 query: query,
                 normalizedQuery: normalizedQuery,
                 queryTokens: queryTokens,
@@ -89,8 +117,8 @@ public sealed partial class TrackRankingService
                 AuthenticityScore: evaluation.AuthenticityScore,
                 PopularityScore: evaluation.PopularityScore,
                 CanonicalKey: canonicalKey,
-                ChannelId: string.Empty,
-                ChannelTitle: item.Artist
+                ChannelId: candidate.ChannelId,
+                ChannelTitle: effectiveChannelTitle
             ));
         }
 
@@ -133,7 +161,6 @@ public sealed partial class TrackRankingService
         var descLower = description.ToLowerInvariant();
         var queryLower = query.ToLowerInvariant();
 
-        // Nível 3 — Rejeitado: covers, remixes, slowed/sped up, instrumentais/karaoke
         foreach (var blocked in RejectedKeywords)
         {
             if (!queryLower.Contains(blocked, StringComparison.OrdinalIgnoreCase)
@@ -143,7 +170,6 @@ public sealed partial class TrackRankingService
             }
         }
 
-        // Rejeita versões paralelas quando o usuário não pediu versão paralela explicitamente
         foreach (var variant in ParallelVersionKeywords)
         {
             if (!queryLower.Contains(variant, StringComparison.OrdinalIgnoreCase)
@@ -225,7 +251,6 @@ public sealed partial class TrackRankingService
         if (!matchesQuery)
             return (OfficialTrustLevel.Rejected, 0, 0);
 
-        // Popularidade separada da autenticidade (nunca substitui autenticidade)
         double popularityScore = viewCount > 0 ? Math.Log10(viewCount + 1) * 10.0 : 10.0;
         if (durationSeconds is >= 90 and <= 420)
             popularityScore += 10.0;
@@ -233,11 +258,9 @@ public sealed partial class TrackRankingService
         if (isConfirmedOfficial)
             return (OfficialTrustLevel.ConfirmedOfficial, authScore, popularityScore);
 
-        // Nível 2 — Alta confiança: sem marca oficial explícita, mas com correspondência limpa e indícios válidos
         if (authScore >= 45 || hasDistributionHint)
             return (OfficialTrustLevel.HighConfidence, authScore, popularityScore);
 
-        // Sem evidência suficiente de autenticidade -> rejeita para não exibir upload aleatório
         return (OfficialTrustLevel.Rejected, authScore, popularityScore);
     }
 
