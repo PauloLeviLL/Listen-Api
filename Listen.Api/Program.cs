@@ -133,7 +133,6 @@ app.UseCors();
 app.UseRateLimiter();
 app.UseAuthentication();
 app.UseAuthorization();
-
 var apiGroup = app.MapGroup(string.Empty).RequireRateLimiting("api");
 
 apiGroup.MapGet("/health", () => Results.Ok(new { status = "ok" }));
@@ -142,5 +141,6 @@ apiGroup.MapCatalogEndpoints();
 apiGroup.MapLibraryEndpoints();
 apiGroup.MapPlaylistEndpoints();
 apiGroup.MapRecommendationEndpoints();
+apiGroup.MapPlaybackResolutionEndpoints();
 
 app.Run();
