@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Net;
 using System.Net.Http.Json;
 using System.Text;
@@ -1646,12 +1647,62 @@ public sealed partial class YouTubeProvider : IDisposable
         return unique;
     }
 
+    private static async Task<string?> TryExtractStreamUrlViaYtDlpAsync(string videoId, CancellationToken ct)
+    {
+        try
+        {
+            using var procCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            procCts.CancelAfter(TimeSpan.FromSeconds(12));
+
+            var psi = new ProcessStartInfo
+            {
+                FileName = "yt-dlp",
+                Arguments = $"--no-warnings --no-playlist -f \"bestaudio[ext=m4a]/bestaudio[ext=webm]/bestaudio\" -g \"https://www.youtube.com/watch?v={videoId}\"",
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                UseShellExecute = false,
+                CreateNoWindow = true
+            };
+
+            using var proc = Process.Start(psi);
+            if (proc is null)
+                return null;
+
+            var stdoutTask = proc.StandardOutput.ReadToEndAsync(procCts.Token);
+            var stderrTask = proc.StandardError.ReadToEndAsync(procCts.Token);
+
+            await proc.WaitForExitAsync(procCts.Token);
+            var stdout = (await stdoutTask).Trim();
+            var stderr = (await stderrTask).Trim();
+
+            if (proc.ExitCode == 0 && !string.IsNullOrWhiteSpace(stdout))
+            {
+                var firstLine = stdout
+                    .Split(["\r\n", "\n"], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+                    .FirstOrDefault(u => Uri.IsWellFormedUriString(u, UriKind.Absolute));
+
+                if (!string.IsNullOrWhiteSpace(firstLine))
+                    return firstLine;
+            }
+
+            if (!string.IsNullOrWhiteSpace(stderr))
+            {
+                Console.Error.WriteLine($"[YtDlpStreamError:{videoId}] {stderr}");
+            }
+        }
+        catch
+        {
+        }
+
+        return null;
+    }
+
     public async Task<string?> GetAudioStreamUrlAsync(string videoId, CancellationToken ct = default)
     {
         if (string.IsNullOrWhiteSpace(videoId))
             return null;
 
-        var cacheKey = $"yt:stream:v2:{videoId}";
+        var cacheKey = $"yt:stream:v3:{videoId}";
         if (TryGetCacheItem<string>(cacheKey, out var cached) && !string.IsNullOrWhiteSpace(cached))
             return cached;
 
@@ -1659,6 +1710,8 @@ public sealed partial class YouTubeProvider : IDisposable
         {
             if (TryGetCacheItem<string>(cacheKey, out var doubleChecked) && !string.IsNullOrWhiteSpace(doubleChecked))
                 return doubleChecked;
+
+            string? resolvedUrl = null;
 
             try
             {
@@ -1669,17 +1722,22 @@ public sealed partial class YouTubeProvider : IDisposable
                     .ThenByDescending(s => s.Bitrate)
                     .FirstOrDefault();
 
-                var resolvedUrl = audioStream?.Url;
-                if (!string.IsNullOrWhiteSpace(resolvedUrl))
-                    SetCacheItem(cacheKey, resolvedUrl, TimeSpan.FromMinutes(20));
-
-                return resolvedUrl;
+                resolvedUrl = audioStream?.Url;
             }
             catch (Exception ex)
             {
                 Console.Error.WriteLine($"[YouTubeStreamError:{videoId}] {ex.Message}");
-                return null;
             }
+
+            if (string.IsNullOrWhiteSpace(resolvedUrl))
+            {
+                resolvedUrl = await TryExtractStreamUrlViaYtDlpAsync(videoId, ct);
+            }
+
+            if (!string.IsNullOrWhiteSpace(resolvedUrl))
+                SetCacheItem(cacheKey, resolvedUrl, TimeSpan.FromMinutes(20));
+
+            return resolvedUrl;
         });
     }
 
