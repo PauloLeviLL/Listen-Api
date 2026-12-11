@@ -46,13 +46,15 @@ public sealed partial class YouTubeProvider(
 {
     private sealed record ArtistVisualMedia(string? AvatarUrl, string? BannerUrl);
 
+    private sealed record OfficialArtistChannels(
+        string? MainChannelId,
+        string? TopicChannelId,
+        string? MainChannelTitle
+    );
+
     private sealed record LrclibResult(string? SyncedLyrics, string? PlainLyrics);
 
     private sealed record LyricsOvhResult(string? Lyrics);
-
-    private sealed record DeezerArtistMatch(string Id, string Name, int Fans);
-
-    private sealed record DeezerTrackRank(string NormalizedTitle, long Rank);
 
     private static readonly HttpClient FallbackHttp = new(new HttpClientHandler
     {
@@ -390,7 +392,7 @@ public sealed partial class YouTubeProvider(
     {
         var normalizedQuery = query.Trim();
         var normKey = NormalizeCacheKey(normalizedQuery);
-        var cacheKey = $"yt:candidates:v28:{normKey}:{limit}:{officialOnly}:{baseUrl}";
+        var cacheKey = $"yt:candidates:v32:{normKey}:{limit}:{officialOnly}:{baseUrl}";
 
         if (cache.TryGetValue(cacheKey, out IReadOnlyList<YouTubeSearchCandidate>? cached) && cached is not null)
             return cached;
@@ -450,23 +452,154 @@ public sealed partial class YouTubeProvider(
         int maxTracks = 50,
         CancellationToken ct = default)
     {
+        var queryTerm = string.IsNullOrWhiteSpace(albumHint)
+            ? $"{artist} album"
+            : $"{artist} {albumHint}";
+
         var albums = await SearchAlbumsAsync(
-            string.IsNullOrWhiteSpace(albumHint) ? $"{artist} album" : $"{artist} {albumHint} album",
+            queryTerm,
             artist,
             baseUrl,
-            limit: 1,
+            limit: 6,
             maxTracksPerAlbum: maxTracks,
             ct);
 
-        return albums.FirstOrDefault();
+        if (albums.Count == 0)
+            return null;
+
+        if (!string.IsNullOrWhiteSpace(albumHint))
+        {
+            var normHint = BuildAlbumDeduplicationKey(artist, albumHint);
+            var exactOrClose = albums.FirstOrDefault(a =>
+            {
+                var normTitle = BuildAlbumDeduplicationKey(a.Artist, a.AlbumTitle);
+                return normTitle.Equals(normHint, StringComparison.OrdinalIgnoreCase)
+                    || normTitle.Contains(normHint, StringComparison.OrdinalIgnoreCase)
+                    || normHint.Contains(normTitle, StringComparison.OrdinalIgnoreCase);
+            });
+
+            if (exactOrClose is not null)
+                return exactOrClose;
+        }
+
+        return albums.OrderByDescending(a => a.Tracks.Count).First();
+    }
+
+    private async Task<OfficialArtistChannels> ResolveOfficialArtistChannelsAsync(
+        string artistName,
+        CancellationToken ct)
+    {
+        var clean = CleanArtist(artistName).Trim();
+        if (string.IsNullOrWhiteSpace(clean))
+            return new OfficialArtistChannels(null, null, null);
+
+        var cacheKey = $"yt:official-channels:v1:{NormalizeCacheKey(clean)}";
+        if (cache.TryGetValue(cacheKey, out OfficialArtistChannels? cached) && cached is not null)
+            return cached;
+
+        var normTarget = NormalizeForComparison(clean);
+        string? mainChannelId = null;
+        string? mainChannelTitle = null;
+        string? topicChannelId = null;
+
+        try
+        {
+            var scanned = 0;
+            await foreach (var ch in _youtube.Search.GetChannelsAsync(clean).WithCancellation(ct))
+            {
+                scanned++;
+                var rawTitle = (ch.Title ?? string.Empty).Trim();
+                var isTopic = rawTitle.EndsWith(" - Topic", StringComparison.OrdinalIgnoreCase);
+                var normTitle = NormalizeForComparison(CleanArtist(rawTitle));
+
+                if (!normTitle.Equals(normTarget, StringComparison.OrdinalIgnoreCase))
+                {
+                    if (scanned >= 10) break;
+                    continue;
+                }
+
+                if (isTopic)
+                {
+                    topicChannelId ??= ch.Id.Value;
+                }
+                else if (mainChannelId is null && IsPlausibleArtistName(rawTitle))
+                {
+                    mainChannelId = ch.Id.Value;
+                    mainChannelTitle = rawTitle;
+                }
+
+                if (mainChannelId is not null && topicChannelId is not null)
+                    break;
+
+                if (scanned >= 10)
+                    break;
+            }
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch
+        {
+        }
+
+        var result = new OfficialArtistChannels(mainChannelId, topicChannelId, mainChannelTitle);
+        cache.Set(cacheKey, result, TimeSpan.FromHours(6));
+        return result;
+    }
+
+    private async Task<IReadOnlyList<string>> ScrapeOfficialChannelReleasePlaylistIdsAsync(
+        OfficialArtistChannels channels,
+        CancellationToken ct)
+    {
+        var ids = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var client = CreateClient("MediaLookup");
+
+        var urls = new List<string>();
+        if (!string.IsNullOrWhiteSpace(channels.MainChannelId))
+        {
+            urls.Add($"https://www.youtube.com/channel/{channels.MainChannelId}/releases");
+            urls.Add($"https://www.youtube.com/channel/{channels.MainChannelId}/playlists");
+        }
+        if (!string.IsNullOrWhiteSpace(channels.TopicChannelId))
+        {
+            urls.Add($"https://www.youtube.com/channel/{channels.TopicChannelId}/releases");
+            urls.Add($"https://www.youtube.com/channel/{channels.TopicChannelId}/playlists");
+        }
+
+        foreach (var url in urls)
+        {
+            try
+            {
+                using var reqCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                reqCts.CancelAfter(TimeSpan.FromSeconds(4));
+                var html = await client.GetStringAsync(url, reqCts.Token);
+
+                foreach (Match match in OfficialReleasePlaylistIdRegex().Matches(html))
+                {
+                    var plId = match.Groups[1].Value;
+                    if (!string.IsNullOrWhiteSpace(plId))
+                        ids.Add(plId);
+                }
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch
+            {
+            }
+        }
+
+        return ids.ToList();
     }
 
     public async Task<IReadOnlyList<YouTubeAlbumSearchResult>> SearchAlbumsAsync(
         string query,
         string? requiredArtist,
         string baseUrl,
-        int limit = 24,
-        int maxTracksPerAlbum = 50,
+        int limit = 40,
+        int maxTracksPerAlbum = 60,
         CancellationToken ct = default)
     {
         var cleanQuery = query.Trim();
@@ -475,29 +608,55 @@ public sealed partial class YouTubeProvider(
 
         var normQuery = NormalizeCacheKey(cleanQuery);
         var normArtist = NormalizeCacheKey(requiredArtist);
-        var cacheKey = $"yt:albums:v28:{normQuery}:{normArtist}:{limit}:{maxTracksPerAlbum}:{baseUrl}";
+        var cacheKey = $"yt:albums:v32:{normQuery}:{normArtist}:{limit}:{maxTracksPerAlbum}:{baseUrl}";
 
         if (cache.TryGetValue(cacheKey, out IReadOnlyList<YouTubeAlbumSearchResult>? cached) && cached is not null)
             return cached;
+
+        OfficialArtistChannels? officialChannels = null;
+        var directOfficialPlaylistIds = new List<string>();
+
+        if (!string.IsNullOrWhiteSpace(requiredArtist))
+        {
+            officialChannels = await ResolveOfficialArtistChannelsAsync(requiredArtist, ct);
+            var scraped = await ScrapeOfficialChannelReleasePlaylistIdsAsync(officialChannels, ct);
+            directOfficialPlaylistIds.AddRange(scraped);
+        }
 
         var searchTerms = new List<string>();
         if (!string.IsNullOrWhiteSpace(requiredArtist))
         {
             var cleanedReqArtist = CleanArtist(requiredArtist).Trim();
+            searchTerms.Add($"{cleanedReqArtist} - Topic");
             searchTerms.Add($"{cleanedReqArtist} album");
             searchTerms.Add($"{cleanedReqArtist} discografia");
-            searchTerms.Add($"{cleanedReqArtist} - Topic album");
+            searchTerms.Add($"{cleanedReqArtist} ep");
+
+            var cleanedQueryWithoutArtist = Regex.Replace(
+                cleanQuery,
+                Regex.Escape(cleanedReqArtist),
+                string.Empty,
+                RegexOptions.IgnoreCase).Trim();
+
+            if (!string.IsNullOrWhiteSpace(cleanedQueryWithoutArtist)
+                && !cleanedQueryWithoutArtist.Equals("album", StringComparison.OrdinalIgnoreCase))
+            {
+                searchTerms.Insert(0, $"{cleanedReqArtist} {cleanedQueryWithoutArtist} album");
+                searchTerms.Insert(1, $"{cleanedReqArtist} {cleanedQueryWithoutArtist}");
+            }
         }
         else
         {
             searchTerms.Add(cleanQuery.Contains("album", StringComparison.OrdinalIgnoreCase)
                 ? cleanQuery
                 : $"{cleanQuery} album");
+            searchTerms.Add($"{cleanQuery} full album");
             searchTerms.Add($"{cleanQuery} discografia");
         }
 
         var candidateMap = new Dictionary<string, PlaylistSearchResult>(StringComparer.OrdinalIgnoreCase);
-        var maxCandidatesPerTerm = Math.Clamp(limit * 2, 18, 45);
+        var maxCandidatesPerTerm = Math.Clamp(limit * 2, 24, 60);
+        var maxTotalCandidates = Math.Max(limit * 3, 90);
 
         foreach (var term in searchTerms.Distinct(StringComparer.OrdinalIgnoreCase))
         {
@@ -512,7 +671,7 @@ public sealed partial class YouTubeProvider(
                         candidateMap.TryAdd(pl.Id.Value, pl);
 
                     termCount++;
-                    if (termCount >= maxCandidatesPerTerm || candidateMap.Count >= Math.Max(limit * 3, 60))
+                    if (termCount >= maxCandidatesPerTerm || candidateMap.Count >= maxTotalCandidates)
                         break;
                 }
             }
@@ -523,28 +682,37 @@ public sealed partial class YouTubeProvider(
             catch
             {
             }
+
+            if (candidateMap.Count >= maxTotalCandidates)
+                break;
         }
 
         var rankedPlaylists = candidateMap.Values
             .Select(pl => new
             {
                 Playlist = pl,
-                Score = ScorePlaylist(pl, requiredArtist ?? string.Empty, cleanQuery)
+                Score = ScorePlaylist(pl, requiredArtist ?? string.Empty, cleanQuery, officialChannels)
             })
             .Where(x => x.Score > int.MinValue)
             .OrderByDescending(x => x.Score)
-            .Take(Math.Min(candidateMap.Count, Math.Max(limit + 8, 20)))
+            .Take(Math.Min(candidateMap.Count, Math.Max(limit + 16, 40)))
             .ToList();
 
-        var resolvedCandidates = await Task.WhenAll(
-            rankedPlaylists.Select(async item =>
+        var directPlaylistIdsToResolve = directOfficialPlaylistIds
+            .Where(id => !rankedPlaylists.Any(rp => rp.Playlist.Id.Value.Equals(id, StringComparison.OrdinalIgnoreCase)))
+            .Take(45)
+            .ToList();
+
+        var resolvedFromDirectTask = Task.WhenAll(
+            directPlaylistIdsToResolve.Select(async plId =>
             {
                 await AlbumResolutionSemaphore.WaitAsync(ct);
                 try
                 {
-                    return await ResolveSingleAlbumCandidateAsync(
-                        item.Playlist,
+                    return await ResolveOfficialPlaylistByIdAsync(
+                        plId,
                         requiredArtist,
+                        officialChannels,
                         baseUrl,
                         maxTracksPerAlbum,
                         ct);
@@ -555,16 +723,41 @@ public sealed partial class YouTubeProvider(
                 }
             }));
 
-        var results = new List<YouTubeAlbumSearchResult>();
-        var seenAlbumTitles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var resolvedFromSearchTask = Task.WhenAll(
+            rankedPlaylists.Select(async item =>
+            {
+                await AlbumResolutionSemaphore.WaitAsync(ct);
+                try
+                {
+                    return await ResolveSingleAlbumCandidateAsync(
+                        item.Playlist,
+                        requiredArtist,
+                        officialChannels,
+                        baseUrl,
+                        maxTracksPerAlbum,
+                        ct);
+                }
+                finally
+                {
+                    AlbumResolutionSemaphore.Release();
+                }
+            }));
 
-        foreach (var album in resolvedCandidates)
+        await Task.WhenAll(resolvedFromDirectTask, resolvedFromSearchTask);
+
+        var allResolved = (await resolvedFromDirectTask)
+            .Concat(await resolvedFromSearchTask);
+
+        var results = new List<YouTubeAlbumSearchResult>();
+        var seenAlbumKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        foreach (var album in allResolved)
         {
             if (album is null || results.Count >= limit)
                 continue;
 
-            var titleKey = $"{NormalizeForComparison(album.Artist)}::{NormalizeForComparison(album.AlbumTitle)}";
-            if (seenAlbumTitles.Add(titleKey))
+            var dedupKey = BuildAlbumDeduplicationKey(album.Artist, album.AlbumTitle);
+            if (!string.IsNullOrWhiteSpace(dedupKey) && seenAlbumKeys.Add(dedupKey))
             {
                 results.Add(album);
             }
@@ -575,16 +768,83 @@ public sealed partial class YouTubeProvider(
         return results;
     }
 
-    private async Task<YouTubeAlbumSearchResult?> ResolveSingleAlbumCandidateAsync(
-        PlaylistSearchResult pl,
+    private async Task<YouTubeAlbumSearchResult?> ResolveOfficialPlaylistByIdAsync(
+        string playlistId,
         string? requiredArtist,
+        OfficialArtistChannels? officialChannels,
         string baseUrl,
         int maxTracksPerAlbum,
         CancellationToken ct)
     {
+        try
+        {
+            using var metaCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            metaCts.CancelAfter(TimeSpan.FromSeconds(5));
+            var playlist = await _youtube.Playlists.GetAsync(playlistId, metaCts.Token);
+
+            var authorId = playlist.Author?.ChannelId.Value ?? string.Empty;
+            var authorTitle = playlist.Author?.ChannelTitle ?? string.Empty;
+
+            if (!string.IsNullOrWhiteSpace(requiredArtist)
+                && !IsOfficialChannelMatch(authorId, authorTitle, requiredArtist, officialChannels))
+            {
+                return null;
+            }
+
+            var resolvedArtist = !string.IsNullOrWhiteSpace(requiredArtist)
+                ? CleanArtist(requiredArtist)
+                : CleanArtist(authorTitle);
+
+            if (string.IsNullOrWhiteSpace(resolvedArtist))
+                resolvedArtist = "Artista";
+
+            var resolvedAlbumTitle = CleanAlbumTitle(playlist.Title ?? string.Empty, resolvedArtist);
+            if (string.IsNullOrWhiteSpace(resolvedAlbumTitle))
+                return null;
+
+            return await CollectAlbumTracksAsync(
+                playlist.Id,
+                playlist.Title ?? string.Empty,
+                playlist.Thumbnails,
+                resolvedArtist,
+                resolvedAlbumTitle,
+                requiredArtist,
+                officialChannels,
+                baseUrl,
+                maxTracksPerAlbum,
+                ct);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private async Task<YouTubeAlbumSearchResult?> ResolveSingleAlbumCandidateAsync(
+        PlaylistSearchResult pl,
+        string? requiredArtist,
+        OfficialArtistChannels? officialChannels,
+        string baseUrl,
+        int maxTracksPerAlbum,
+        CancellationToken ct)
+    {
+        var rawPlaylistAuthor = pl.Author?.ChannelTitle ?? string.Empty;
+        var authorChannelId = pl.Author?.ChannelId.Value ?? string.Empty;
+        var cleanPlaylistAuthor = CleanArtist(rawPlaylistAuthor);
+
+        if (!string.IsNullOrWhiteSpace(requiredArtist)
+            && !IsOfficialChannelMatch(authorChannelId, rawPlaylistAuthor, requiredArtist, officialChannels))
+        {
+            return null;
+        }
+
         var resolvedArtist = !string.IsNullOrWhiteSpace(requiredArtist)
             ? CleanArtist(requiredArtist)
-            : CleanArtist(pl.Author?.ChannelTitle ?? string.Empty);
+            : cleanPlaylistAuthor;
 
         if (string.IsNullOrWhiteSpace(resolvedArtist))
             resolvedArtist = "Artista";
@@ -593,22 +853,59 @@ public sealed partial class YouTubeProvider(
         if (string.IsNullOrWhiteSpace(resolvedAlbumTitle))
             return null;
 
+        return await CollectAlbumTracksAsync(
+            pl.Id,
+            pl.Title ?? string.Empty,
+            pl.Thumbnails,
+            resolvedArtist,
+            resolvedAlbumTitle,
+            requiredArtist,
+            officialChannels,
+            baseUrl,
+            maxTracksPerAlbum,
+            ct);
+    }
+
+    private async Task<YouTubeAlbumSearchResult?> CollectAlbumTracksAsync(
+        PlaylistId playlistId,
+        string rawPlaylistTitle,
+        IReadOnlyList<Thumbnail> playlistThumbnails,
+        string resolvedArtist,
+        string resolvedAlbumTitle,
+        string? requiredArtist,
+        OfficialArtistChannels? officialChannels,
+        string baseUrl,
+        int maxTracksPerAlbum,
+        CancellationToken ct)
+    {
+        var titleLower = rawPlaylistTitle.ToLowerInvariant();
+        if (titleLower.Contains("megamix")
+            || titleLower.Contains("compilation")
+            || titleLower.Contains("karaoke")
+            || titleLower.Contains("reaction")
+            || titleLower.Contains("cover"))
+        {
+            return null;
+        }
+
         var seenTrackKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var tracks = new List<YouTubeCatalogTrack>();
-        var playlistThumbUrl = PickBestThumbnailUrl(pl.Thumbnails, pl.Id.Value, preferSquare: true);
+        var officialTrackCount = 0;
+        var playlistThumbUrl = PickBestThumbnailUrl(playlistThumbnails, playlistId.Value, preferSquare: true);
         var scannedCount = 0;
-        var maxScan = Math.Max(maxTracksPerAlbum + 15, 30);
+        var maxScan = Math.Max(maxTracksPerAlbum * 2, 80);
 
         try
         {
             using var plCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            plCts.CancelAfter(TimeSpan.FromSeconds(6));
+            plCts.CancelAfter(TimeSpan.FromSeconds(8));
 
-            await foreach (var vid in _youtube.Playlists.GetVideosAsync(pl.Id).WithCancellation(plCts.Token))
+            await foreach (var vid in _youtube.Playlists.GetVideosAsync(playlistId).WithCancellation(plCts.Token))
             {
                 scannedCount++;
                 var seconds = (int)(vid.Duration?.TotalSeconds ?? 0);
                 var channelTitle = vid.Author?.ChannelTitle ?? string.Empty;
+                var videoChannelId = vid.Author?.ChannelId.Value ?? string.Empty;
 
                 if (!string.IsNullOrWhiteSpace(vid.Id.Value)
                     && !string.IsNullOrWhiteSpace(vid.Title)
@@ -617,6 +914,23 @@ public sealed partial class YouTubeProvider(
                     var rawArtist = CleanArtist(channelTitle);
                     var rawTitle = StripVariantSuffixes(CleanTitle(vid.Title));
                     var (parsedArtist, parsedTitle) = SplitArtistAndTitle(rawTitle, rawArtist);
+
+                    if (!string.IsNullOrWhiteSpace(requiredArtist))
+                    {
+                        var isTrackFromOfficialChannel = IsOfficialChannelMatch(
+                            videoChannelId,
+                            channelTitle,
+                            requiredArtist,
+                            officialChannels);
+
+                        if (!isTrackFromOfficialChannel)
+                        {
+                            if (scannedCount >= maxScan) break;
+                            continue;
+                        }
+
+                        officialTrackCount++;
+                    }
 
                     if (string.IsNullOrWhiteSpace(parsedArtist))
                         parsedArtist = resolvedArtist;
@@ -654,6 +968,9 @@ public sealed partial class YouTubeProvider(
         if (tracks.Count < 1)
             return null;
 
+        if (!string.IsNullOrWhiteSpace(requiredArtist) && officialTrackCount < 1)
+            return null;
+
         var fallbackYtArt = PickHigherResArtwork(playlistThumbUrl, tracks[0].ArtworkUrl);
         var officialCover = await ResolveOfficialAlbumCoverAsync(resolvedArtist, resolvedAlbumTitle, ct);
         var finalAlbumArt = !string.IsNullOrWhiteSpace(officialCover) ? officialCover : fallbackYtArt;
@@ -671,6 +988,58 @@ public sealed partial class YouTubeProvider(
             finalAlbumArt,
             tracks
         );
+    }
+
+    private static bool IsOfficialChannelMatch(
+        string? channelId,
+        string? rawChannelTitle,
+        string requiredArtist,
+        OfficialArtistChannels? officialChannels)
+    {
+        if (!string.IsNullOrWhiteSpace(channelId) && officialChannels is not null)
+        {
+            if (channelId.Equals(officialChannels.MainChannelId, StringComparison.OrdinalIgnoreCase)
+                || channelId.Equals(officialChannels.TopicChannelId, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        var trimmedAuthor = (rawChannelTitle ?? string.Empty).Trim();
+        if (string.IsNullOrWhiteSpace(trimmedAuthor))
+            return false;
+
+        var normTarget = NormalizeForComparison(CleanArtist(requiredArtist));
+        if (string.IsNullOrWhiteSpace(normTarget))
+            return false;
+
+        if (trimmedAuthor.EndsWith(" - Topic", StringComparison.OrdinalIgnoreCase))
+        {
+            var topicArtist = NormalizeForComparison(CleanArtist(trimmedAuthor));
+            return topicArtist.Equals(normTarget, StringComparison.OrdinalIgnoreCase);
+        }
+
+        if (!IsPlausibleArtistName(trimmedAuthor))
+            return false;
+
+        var normAuthor = NormalizeForComparison(CleanArtist(trimmedAuthor));
+        return normAuthor.Equals(normTarget, StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static string BuildAlbumDeduplicationKey(string artist, string albumTitle)
+    {
+        var normArtist = NormalizeForComparison(CleanArtist(artist));
+        var cleanedTitle = AlbumEditionSuffixRegex().Replace(
+            CleanAlbumTitle(albumTitle, artist),
+            string.Empty);
+        var normAlbum = NormalizeForComparison(cleanedTitle);
+
+        if (string.IsNullOrWhiteSpace(normAlbum))
+            return string.Empty;
+
+        return string.IsNullOrWhiteSpace(normArtist)
+            ? normAlbum
+            : $"{normArtist}::{normAlbum}";
     }
 
     public static IReadOnlyList<RecommendedAlbumResponse> MapSearchAlbums(
@@ -774,7 +1143,7 @@ public sealed partial class YouTubeProvider(
             return new CatalogSearchOverviewResponse(trimmed, [], [], []);
 
         var tracksTask = SearchAsync(trimmed, baseUrl, limit: 18, officialOnly: true, ct);
-        var albumsTask = SearchAlbumsAsync($"{trimmed} album", requiredArtist: null, baseUrl, limit: 12, maxTracksPerAlbum: 50, ct);
+        var albumsTask = SearchAlbumsAsync($"{trimmed} album", requiredArtist: null, baseUrl, limit: 16, maxTracksPerAlbum: 50, ct);
 
         await Task.WhenAll(tracksTask, albumsTask);
 
@@ -798,7 +1167,7 @@ public sealed partial class YouTubeProvider(
         CancellationToken ct = default)
     {
         var cleanName = CleanArtist(artistName).Trim();
-        var cacheKey = $"yt:artist-profile:v28:{NormalizeCacheKey(cleanName)}:{baseUrl}";
+        var cacheKey = $"yt:artist-profile:v32:{NormalizeCacheKey(cleanName)}:{baseUrl}";
 
         if (cache.TryGetValue(cacheKey, out ArtistProfileResponse? cached) && cached is not null)
         {
@@ -807,7 +1176,7 @@ public sealed partial class YouTubeProvider(
 
         var topTracksTask = SearchAsync($"{cleanName} top songs", baseUrl, limit: 30, officialOnly: true, ct);
         var artistSearchTask = SearchAsync(cleanName, baseUrl, limit: 30, officialOnly: true, ct);
-        var albumsTask = SearchAlbumsAsync($"{cleanName} album", cleanName, baseUrl, limit: 30, maxTracksPerAlbum: 50, ct);
+        var albumsTask = SearchAlbumsAsync($"{cleanName} album", cleanName, baseUrl, limit: 50, maxTracksPerAlbum: 60, ct);
         var mediaTask = ResolveArtistMediaAsync(cleanName, ct);
         var popularityTask = ResolveDeezerTopTracksPopularityAsync(cleanName, ct);
 
@@ -827,16 +1196,24 @@ public sealed partial class YouTubeProvider(
             .Take(10)
             .ToList();
 
-        var albums = rawAlbums
-            .Select((a, idx) => new RecommendedAlbumResponse(
-                $"artist-album-{idx}-{NormalizeForComparison(a.AlbumTitle).Replace(' ', '-')}",
-                a.AlbumTitle,
-                cleanName,
-                a.ArtworkUrl,
-                a.Tracks.Count,
-                a.Tracks
-            ))
-            .ToList();
+        var albums = new List<RecommendedAlbumResponse>();
+        var seenArtistAlbums = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        foreach (var (a, idx) in rawAlbums.Select((item, i) => (item, i)))
+        {
+            var dedupKey = BuildAlbumDeduplicationKey(cleanName, a.AlbumTitle);
+            if (!string.IsNullOrWhiteSpace(dedupKey) && seenArtistAlbums.Add(dedupKey))
+            {
+                albums.Add(new RecommendedAlbumResponse(
+                    $"artist-album-{idx}-{NormalizeForComparison(a.AlbumTitle).Replace(' ', '-')}",
+                    a.AlbumTitle,
+                    cleanName,
+                    a.ArtworkUrl,
+                    a.Tracks.Count,
+                    a.Tracks
+                ));
+            }
+        }
 
         var albumTrackKeys = albums
             .SelectMany(a => a.Tracks)
@@ -1275,9 +1652,7 @@ public sealed partial class YouTubeProvider(
         if (string.IsNullOrWhiteSpace(a) || string.IsNullOrWhiteSpace(b))
             return false;
 
-        return a.Equals(b, StringComparison.OrdinalIgnoreCase)
-            || a.Contains(b, StringComparison.OrdinalIgnoreCase)
-            || b.Contains(a, StringComparison.OrdinalIgnoreCase);
+        return a.Equals(b, StringComparison.OrdinalIgnoreCase);
     }
 
     private static string SanitizeGoogleImageUrl(string? url, int? fallbackSquareSize = null)
@@ -1347,7 +1722,7 @@ public sealed partial class YouTubeProvider(
         if (string.IsNullOrWhiteSpace(clean))
             return new ArtistVisualMedia(null, null);
 
-        var cacheKey = $"yt:artist-media:v28:{NormalizeCacheKey(clean)}";
+        var cacheKey = $"yt:artist-media:v32:{NormalizeCacheKey(clean)}";
         if (cache.TryGetValue(cacheKey, out ArtistVisualMedia? cached) && cached is not null)
             return cached;
 
@@ -1492,22 +1867,34 @@ public sealed partial class YouTubeProvider(
         }
     }
 
-    private static int ScorePlaylist(PlaylistSearchResult playlist, string requiredArtist, string cleanQuery)
+    private static int ScorePlaylist(
+        PlaylistSearchResult playlist,
+        string requiredArtist,
+        string cleanQuery,
+        OfficialArtistChannels? officialChannels)
     {
         var titleLower = (playlist.Title ?? string.Empty).ToLowerInvariant();
-        var authorLower = (playlist.Author?.ChannelTitle ?? string.Empty).ToLowerInvariant();
+        var rawAuthor = playlist.Author?.ChannelTitle ?? string.Empty;
+        var authorLower = rawAuthor.ToLowerInvariant();
+        var authorChannelId = playlist.Author?.ChannelId.Value ?? string.Empty;
 
-        if (titleLower.Contains("megamix") || titleLower.Contains("compilation") || titleLower.Contains("karaoke"))
+        if (titleLower.Contains("megamix")
+            || titleLower.Contains("compilation")
+            || titleLower.Contains("karaoke")
+            || titleLower.Contains("reaction")
+            || titleLower.Contains("cover"))
+        {
             return int.MinValue;
+        }
 
         var score = 0;
 
         if (!string.IsNullOrWhiteSpace(requiredArtist))
         {
-            if (IsSameArtist(authorLower, requiredArtist) || titleLower.Contains(requiredArtist.ToLowerInvariant()))
-                score += 80;
-            else
+            if (!IsOfficialChannelMatch(authorChannelId, rawAuthor, requiredArtist, officialChannels))
                 return int.MinValue;
+
+            score += 120;
         }
         else if (!string.IsNullOrWhiteSpace(cleanQuery))
         {
@@ -1523,6 +1910,9 @@ public sealed partial class YouTubeProvider(
             else
                 return int.MinValue;
         }
+
+        if (playlist.Id.Value.StartsWith("OLAK5uy_", StringComparison.OrdinalIgnoreCase))
+            score += 80;
 
         if (authorLower.EndsWith(" - topic"))
             score += 55;
@@ -1818,6 +2208,9 @@ public sealed partial class YouTubeProvider(
     [GeneratedRegex(@"""cover_xl""\s*:\s*""([^""]+)""")]
     private static partial Regex DeezerAlbumCoverRegex();
 
+    [GeneratedRegex(@"""playlistId""\s*:\s*""((?:OLAK5uy_|PL)[a-zA-Z0-9_\-]+)""")]
+    private static partial Regex OfficialReleasePlaylistIdRegex();
+
     [GeneratedRegex(@"(?:feat\.?|ft\.?|part\.?)\s+([^\)\]\-]+)", RegexOptions.IgnoreCase)]
     private static partial Regex FeatExtractRegex();
 
@@ -1826,6 +2219,9 @@ public sealed partial class YouTubeProvider(
 
     [GeneratedRegex(@"\b(album|álbum|full\s*album|playlist)\b", RegexOptions.IgnoreCase)]
     private static partial Regex AlbumWordsRegex();
+
+    [GeneratedRegex(@"\b(deluxe|edition|edicao|edição|remaster(ed)?|expanded|bonus\s*track(s)?|explicit|clean|vol\.?\s*\d+)\b", RegexOptions.IgnoreCase)]
+    private static partial Regex AlbumEditionSuffixRegex();
 
     [GeneratedRegex(@"[\(\[]\s*[\)\]]")]
     private static partial Regex EmptyBracketsRegex();

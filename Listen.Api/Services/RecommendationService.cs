@@ -38,7 +38,7 @@ public sealed class RecommendationService(
         CancellationToken ct = default)
     {
         var version = GetUserCacheVersion(userId);
-        var cacheKey = $"recs:v8:{userId}:v{version}:{baseUrl}";
+        var cacheKey = $"recs:v9:{userId}:v{version}:{baseUrl}";
         if (cache.TryGetValue(cacheKey, out RecommendationsResponse? cached) && cached is not null)
             return cached;
 
@@ -105,7 +105,7 @@ public sealed class RecommendationService(
                 coldAlbums
             );
 
-            cache.Set(cacheKey, coldPayload, TimeSpan.FromMinutes(5));
+            cache.Set(cacheKey, coldPayload, TimeSpan.FromMinutes(2));
             return coldPayload;
         }
 
@@ -282,7 +282,7 @@ public sealed class RecommendationService(
             albums
         );
 
-        cache.Set(cacheKey, payload, TimeSpan.FromMinutes(5));
+        cache.Set(cacheKey, payload, TimeSpan.FromMinutes(2));
         return payload;
     }
 
@@ -549,7 +549,7 @@ public sealed class RecommendationService(
                 seed.Artist,
                 seed.AlbumTitle,
                 baseUrl,
-                maxTracks: 50,
+                maxTracks: 60,
                 ct);
 
             var finalTracks = fullAlbum is not null && fullAlbum.Tracks.Count > 0
@@ -595,8 +595,8 @@ public sealed class RecommendationService(
                     $"{artist} album",
                     requiredArtist: artist,
                     baseUrl,
-                    limit: 4,
-                    maxTracksPerAlbum: 50,
+                    limit: 6,
+                    maxTracksPerAlbum: 60,
                     ct);
 
                 foreach (var al in found)
