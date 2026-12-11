@@ -15,9 +15,10 @@ public static class LibraryEndpoints
 
     public static IEndpointRouteBuilder MapLibraryEndpoints(this IEndpointRouteBuilder app)
     {
-        var group = app.MapGroup("/api/library").RequireAuthorization();
+        var libraryGroup = app.MapGroup("/api/library").RequireAuthorization();
+        var playbackGroup = app.MapGroup("/api/playback").RequireAuthorization();
 
-        group.MapGet("/likes", async (
+        libraryGroup.MapGet("/likes", async (
             ClaimsPrincipal principal,
             ListenDbContext db,
             HttpContext http,
@@ -53,10 +54,10 @@ public static class LibraryEndpoints
             RecommendationService recommender,
             CancellationToken ct) => ToggleLikeAsync(dto, principal, db, recommender, ct);
 
-        group.MapPost("/likes", ToggleLikeHandler);
-        group.MapPost("/likes/toggle", ToggleLikeHandler);
+        libraryGroup.MapPost("/likes", ToggleLikeHandler);
+        libraryGroup.MapPost("/likes/toggle", ToggleLikeHandler);
 
-        group.MapGet("/history", async (
+        libraryGroup.MapGet("/history", async (
             ClaimsPrincipal principal,
             ListenDbContext db,
             HttpContext http,
@@ -86,7 +87,7 @@ public static class LibraryEndpoints
             return Results.Ok(tracks);
         });
 
-        group.MapPost("/history", async (
+        libraryGroup.MapPost("/history", async (
             YouTubeCatalogTrack dto,
             ClaimsPrincipal principal,
             ListenDbContext db,
@@ -144,7 +145,7 @@ public static class LibraryEndpoints
             return Results.NoContent();
         });
 
-        group.MapDelete("/history", async (
+        libraryGroup.MapDelete("/history", async (
             ClaimsPrincipal principal,
             ListenDbContext db,
             CancellationToken ct) =>
@@ -165,7 +166,7 @@ public static class LibraryEndpoints
             return Results.NoContent();
         });
 
-        group.MapPost("/searches", async (
+        libraryGroup.MapPost("/searches", async (
             SearchQueryLogRequest dto,
             ClaimsPrincipal principal,
             RecommendationService recommender,
@@ -178,85 +179,102 @@ public static class LibraryEndpoints
             return Results.NoContent();
         });
 
-        group.MapGet("/session", async (
+        Task<IResult> GetSessionHandler(
             ClaimsPrincipal principal,
             ListenDbContext db,
             HttpContext http,
-            CancellationToken ct) =>
-        {
-            if (!TryGetUserId(principal, out var userId))
-                return Results.Unauthorized();
+            CancellationToken ct) => GetSessionAsync(principal, db, http, ct);
 
-            var session = await db.UserPlaybackSessions
-                .AsNoTracking()
-                .FirstOrDefaultAsync(s => s.UserId == userId, ct);
-
-            if (session is null)
-                return Results.Ok(new PlaybackSessionDto(null, 0, false, "off", []));
-
-            var baseUrl = $"{http.Request.Scheme}://{http.Request.Host}";
-            YouTubeCatalogTrack? current = null;
-            if (!string.IsNullOrWhiteSpace(session.CurrentTrackJson))
-            {
-                var parsed = JsonSerializer.Deserialize<YouTubeCatalogTrack>(session.CurrentTrackJson);
-                if (parsed is not null)
-                    current = parsed with { StreamUrl = $"{baseUrl}/api/catalog/stream/{parsed.ExternalId}" };
-            }
-
-            var queue = new List<YouTubeCatalogTrack>();
-            if (!string.IsNullOrWhiteSpace(session.QueueJson))
-            {
-                var parsedQueue = JsonSerializer.Deserialize<List<YouTubeCatalogTrack>>(session.QueueJson) ?? [];
-                queue = parsedQueue
-                    .Take(50)
-                    .Select(t => t with { StreamUrl = $"{baseUrl}/api/catalog/stream/{t.ExternalId}" })
-                    .ToList();
-            }
-
-            return Results.Ok(new PlaybackSessionDto(
-                current,
-                session.PositionSeconds,
-                session.Shuffle,
-                session.RepeatMode,
-                queue
-            ));
-        });
-
-        group.MapPut("/session", async (
+        Task<IResult> SaveSessionHandler(
             PlaybackSessionDto dto,
             ClaimsPrincipal principal,
             ListenDbContext db,
-            CancellationToken ct) =>
-        {
-            if (!TryGetUserId(principal, out var userId))
-                return Results.Unauthorized();
+            CancellationToken ct) => SaveSessionAsync(dto, principal, db, ct);
 
-            var safeQueue = (dto.Queue ?? [])
-                .Where(t => t.Provider != "local")
-                .Take(50)
-                .ToList();
-
-            var safeCurrent = dto.CurrentTrack is { Provider: not "local" } ? dto.CurrentTrack : null;
-
-            var session = await db.UserPlaybackSessions.FirstOrDefaultAsync(s => s.UserId == userId, ct);
-            if (session is null)
-            {
-                session = new UserPlaybackSession { UserId = userId };
-                db.UserPlaybackSessions.Add(session);
-            }
-
-            session.CurrentTrackJson = safeCurrent is null ? null : JsonSerializer.Serialize(safeCurrent);
-            session.PositionSeconds = Math.Max(0, dto.PositionSeconds);
-            session.Shuffle = dto.Shuffle;
-            session.RepeatMode = string.IsNullOrWhiteSpace(dto.RepeatMode) ? "off" : dto.RepeatMode;
-            session.QueueJson = JsonSerializer.Serialize(safeQueue);
-            session.UpdatedAtUtc = DateTime.UtcNow;
-
-            await db.SaveChangesAsync(ct);
-            return Results.NoContent();
-        });
+        libraryGroup.MapGet("/session", GetSessionHandler);
+        libraryGroup.MapPut("/session", SaveSessionHandler);
+        playbackGroup.MapGet("/session", GetSessionHandler);
+        playbackGroup.MapPut("/session", SaveSessionHandler);
 
         return app;
+    }
+
+    private static async Task<IResult> GetSessionAsync(
+        ClaimsPrincipal principal,
+        ListenDbContext db,
+        HttpContext http,
+        CancellationToken ct)
+    {
+        if (!TryGetUserId(principal, out var userId))
+            return Results.Unauthorized();
+
+        var session = await db.UserPlaybackSessions
+            .AsNoTracking()
+            .FirstOrDefaultAsync(s => s.UserId == userId, ct);
+
+        if (session is null)
+            return Results.Ok(new PlaybackSessionDto(null, 0, false, "off", []));
+
+        var baseUrl = $"{http.Request.Scheme}://{http.Request.Host}";
+        YouTubeCatalogTrack? current = null;
+        if (!string.IsNullOrWhiteSpace(session.CurrentTrackJson))
+        {
+            var parsed = JsonSerializer.Deserialize<YouTubeCatalogTrack>(session.CurrentTrackJson);
+            if (parsed is not null)
+                current = parsed with { StreamUrl = $"{baseUrl}/api/catalog/stream/{parsed.ExternalId}" };
+        }
+
+        var queue = new List<YouTubeCatalogTrack>();
+        if (!string.IsNullOrWhiteSpace(session.QueueJson))
+        {
+            var parsedQueue = JsonSerializer.Deserialize<List<YouTubeCatalogTrack>>(session.QueueJson) ?? [];
+            queue = parsedQueue
+                .Take(50)
+                .Select(t => t with { StreamUrl = $"{baseUrl}/api/catalog/stream/{t.ExternalId}" })
+                .ToList();
+        }
+
+        return Results.Ok(new PlaybackSessionDto(
+            current,
+            session.PositionSeconds,
+            session.Shuffle,
+            session.RepeatMode,
+            queue
+        ));
+    }
+
+    private static async Task<IResult> SaveSessionAsync(
+        PlaybackSessionDto dto,
+        ClaimsPrincipal principal,
+        ListenDbContext db,
+        CancellationToken ct)
+    {
+        if (!TryGetUserId(principal, out var userId))
+            return Results.Unauthorized();
+
+        var safeQueue = (dto.Queue ?? [])
+            .Where(t => t.Provider != "local")
+            .Take(50)
+            .ToList();
+
+        var safeCurrent = dto.CurrentTrack is { Provider: not "local" } ? dto.CurrentTrack : null;
+
+        var session = await db.UserPlaybackSessions.FirstOrDefaultAsync(s => s.UserId == userId, ct);
+        if (session is null)
+        {
+            session = new UserPlaybackSession { UserId = userId };
+            db.UserPlaybackSessions.Add(session);
+        }
+
+        session.CurrentTrackJson = safeCurrent is null ? null : JsonSerializer.Serialize(safeCurrent);
+        session.PositionSeconds = Math.Max(0, dto.PositionSeconds);
+        session.Shuffle = dto.Shuffle;
+        session.RepeatMode = string.IsNullOrWhiteSpace(dto.RepeatMode) ? "off" : dto.RepeatMode;
+        session.QueueJson = JsonSerializer.Serialize(safeQueue);
+        session.UpdatedAtUtc = DateTime.UtcNow;
+
+        await db.SaveChangesAsync(ct);
+        return Results.NoContent();
     }
 
     private static async Task<IResult> ToggleLikeAsync(
