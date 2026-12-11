@@ -1,5 +1,4 @@
 using System.Collections.Concurrent;
-using System.Diagnostics;
 using System.Net;
 using System.Net.Http.Json;
 using System.Text;
@@ -8,6 +7,7 @@ using System.Text.RegularExpressions;
 using Listen.Api.Contracts;
 using Listen.Api.Endpoints;
 using Microsoft.Extensions.Caching.Memory;
+using Microsoft.Extensions.Configuration;
 using YoutubeExplode;
 using YoutubeExplode.Channels;
 using YoutubeExplode.Common;
@@ -165,15 +165,18 @@ public sealed partial class YouTubeProvider : IDisposable
 
     private readonly IMemoryCache _cache;
     private readonly IHttpClientFactory? _httpClientFactory;
+    private readonly IConfiguration? _configuration;
     private readonly YoutubeClient _youtube;
     private readonly ConcurrentDictionary<string, Lazy<Task<object?>>> _inFlight = new(StringComparer.Ordinal);
 
     public YouTubeProvider(
         IMemoryCache cache,
-        IHttpClientFactory? httpClientFactory = null)
+        IHttpClientFactory? httpClientFactory = null,
+        IConfiguration? configuration = null)
     {
         _cache = cache;
         _httpClientFactory = httpClientFactory;
+        _configuration = configuration;
         _youtube = new YoutubeClient(CreateClient("YoutubeExplode"));
     }
 
@@ -1647,54 +1650,14 @@ public sealed partial class YouTubeProvider : IDisposable
         return unique;
     }
 
-    private static async Task<string?> TryExtractStreamUrlViaYtDlpAsync(string videoId, CancellationToken ct)
+    private string? BuildFallbackStreamUrl(string videoId)
     {
-        try
-        {
-            using var procCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            procCts.CancelAfter(TimeSpan.FromSeconds(12));
+        var template = _configuration?["Stream:FallbackUrlTemplate"];
+        if (string.IsNullOrWhiteSpace(template))
+            return null;
 
-            var psi = new ProcessStartInfo
-            {
-                FileName = "yt-dlp",
-                Arguments = $"--no-warnings --no-playlist -f \"bestaudio[ext=m4a]/bestaudio[ext=webm]/bestaudio\" -g \"https://www.youtube.com/watch?v={videoId}\"",
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-                UseShellExecute = false,
-                CreateNoWindow = true
-            };
-
-            using var proc = Process.Start(psi);
-            if (proc is null)
-                return null;
-
-            var stdoutTask = proc.StandardOutput.ReadToEndAsync(procCts.Token);
-            var stderrTask = proc.StandardError.ReadToEndAsync(procCts.Token);
-
-            await proc.WaitForExitAsync(procCts.Token);
-            var stdout = (await stdoutTask).Trim();
-            var stderr = (await stderrTask).Trim();
-
-            if (proc.ExitCode == 0 && !string.IsNullOrWhiteSpace(stdout))
-            {
-                var firstLine = stdout
-                    .Split(["\r\n", "\n"], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
-                    .FirstOrDefault(u => Uri.IsWellFormedUriString(u, UriKind.Absolute));
-
-                if (!string.IsNullOrWhiteSpace(firstLine))
-                    return firstLine;
-            }
-
-            if (!string.IsNullOrWhiteSpace(stderr))
-            {
-                Console.Error.WriteLine($"[YtDlpStreamError:{videoId}] {stderr}");
-            }
-        }
-        catch
-        {
-        }
-
-        return null;
+        var candidate = template.Replace("{videoId}", Uri.EscapeDataString(videoId), StringComparison.OrdinalIgnoreCase);
+        return Uri.IsWellFormedUriString(candidate, UriKind.Absolute) ? candidate : null;
     }
 
     public async Task<string?> GetAudioStreamUrlAsync(string videoId, CancellationToken ct = default)
@@ -1702,7 +1665,7 @@ public sealed partial class YouTubeProvider : IDisposable
         if (string.IsNullOrWhiteSpace(videoId))
             return null;
 
-        var cacheKey = $"yt:stream:v3:{videoId}";
+        var cacheKey = $"yt:stream:v4:{videoId}";
         if (TryGetCacheItem<string>(cacheKey, out var cached) && !string.IsNullOrWhiteSpace(cached))
             return cached;
 
@@ -1731,7 +1694,7 @@ public sealed partial class YouTubeProvider : IDisposable
 
             if (string.IsNullOrWhiteSpace(resolvedUrl))
             {
-                resolvedUrl = await TryExtractStreamUrlViaYtDlpAsync(videoId, ct);
+                resolvedUrl = BuildFallbackStreamUrl(videoId);
             }
 
             if (!string.IsNullOrWhiteSpace(resolvedUrl))

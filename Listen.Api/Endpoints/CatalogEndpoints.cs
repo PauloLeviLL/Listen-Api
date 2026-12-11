@@ -365,7 +365,11 @@ public static class CatalogEndpoints
 
             var streamUrl = await youtube.GetAudioStreamUrlAsync(cleanId, ct);
             if (string.IsNullOrWhiteSpace(streamUrl))
-                return Results.NotFound(new { message = "Stream não encontrado." });
+            {
+                return Results.Json(
+                    new { message = "Stream bloqueado (403) ou indisponível no servidor Render." },
+                    statusCode: StatusCodes.Status502BadGateway);
+            }
 
             try
             {
