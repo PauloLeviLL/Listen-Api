@@ -449,7 +449,7 @@ public sealed partial class YouTubeProvider : IDisposable
     {
         var normalizedQuery = query.Trim();
         var normKey = NormalizeCacheKey(normalizedQuery);
-        var cacheKey = $"yt:candidates:v32:{normKey}:{limit}:{officialOnly}:{baseUrl}";
+        var cacheKey = $"yt:candidates:v33:{normKey}:{limit}:{officialOnly}:{baseUrl}";
 
         if (TryGetCacheItem<IReadOnlyList<YouTubeSearchCandidate>>(cacheKey, out var cached) && cached is not null)
             return cached;
@@ -464,7 +464,7 @@ public sealed partial class YouTubeProvider : IDisposable
                 : normalizedQuery;
 
             var rawVideos = new List<VideoSearchResult>();
-            var fetchTarget = Math.Clamp(limit * 3, 28, 72);
+            var fetchTarget = Math.Clamp(limit * 3, 24, 60);
 
             await foreach (var video in _youtube.Search.GetVideosAsync(effectiveQuery).WithCancellation(ct))
             {
@@ -582,7 +582,7 @@ public sealed partial class YouTubeProvider : IDisposable
 
                     if (!normTitle.Equals(normTarget, StringComparison.OrdinalIgnoreCase))
                     {
-                        if (scanned >= 10) break;
+                        if (scanned >= 8) break;
                         continue;
                     }
 
@@ -599,7 +599,7 @@ public sealed partial class YouTubeProvider : IDisposable
                     if (mainChannelId is not null && topicChannelId is not null)
                         break;
 
-                    if (scanned >= 10)
+                    if (scanned >= 8)
                         break;
                 }
             }
@@ -686,7 +686,7 @@ public sealed partial class YouTubeProvider : IDisposable
 
         var normQuery = NormalizeCacheKey(cleanQuery);
         var normArtist = NormalizeCacheKey(requiredArtist);
-        var cacheKey = $"yt:albums:v32:{normQuery}:{normArtist}:{limit}:{maxTracksPerAlbum}:{baseUrl}";
+        var cacheKey = $"yt:albums:v33:{normQuery}:{normArtist}:{limit}:{maxTracksPerAlbum}:{baseUrl}";
 
         if (TryGetCacheItem<IReadOnlyList<YouTubeAlbumSearchResult>>(cacheKey, out var cached) && cached is not null)
             return cached;
@@ -712,7 +712,6 @@ public sealed partial class YouTubeProvider : IDisposable
                 var cleanedReqArtist = CleanArtist(requiredArtist).Trim();
                 searchTerms.Add($"{cleanedReqArtist} - Topic");
                 searchTerms.Add($"{cleanedReqArtist} album");
-                searchTerms.Add($"{cleanedReqArtist} discografia");
                 searchTerms.Add($"{cleanedReqArtist} ep");
 
                 var cleanedQueryWithoutArtist = Regex.Replace(
@@ -725,7 +724,6 @@ public sealed partial class YouTubeProvider : IDisposable
                     && !cleanedQueryWithoutArtist.Equals("album", StringComparison.OrdinalIgnoreCase))
                 {
                     searchTerms.Insert(0, $"{cleanedReqArtist} {cleanedQueryWithoutArtist} album");
-                    searchTerms.Insert(1, $"{cleanedReqArtist} {cleanedQueryWithoutArtist}");
                 }
             }
             else
@@ -733,13 +731,11 @@ public sealed partial class YouTubeProvider : IDisposable
                 searchTerms.Add(cleanQuery.Contains("album", StringComparison.OrdinalIgnoreCase)
                     ? cleanQuery
                     : $"{cleanQuery} album");
-                searchTerms.Add($"{cleanQuery} full album");
-                searchTerms.Add($"{cleanQuery} discografia");
             }
 
             var candidateMap = new ConcurrentDictionary<string, PlaylistSearchResult>(StringComparer.OrdinalIgnoreCase);
-            var maxCandidatesPerTerm = Math.Clamp(limit * 2, 24, 60);
-            var maxTotalCandidates = Math.Max(limit * 3, 90);
+            var maxCandidatesPerTerm = Math.Clamp(limit * 2, 16, 40);
+            var maxTotalCandidates = Math.Max(limit * 2, 56);
             var distinctTerms = searchTerms.Distinct(StringComparer.OrdinalIgnoreCase).ToList();
 
             await Task.WhenAll(
@@ -778,7 +774,7 @@ public sealed partial class YouTubeProvider : IDisposable
                 })
                 .Where(x => x.Score > int.MinValue)
                 .OrderByDescending(x => x.Score)
-                .Take(Math.Min(candidateMap.Count, Math.Max(limit + 16, 40)))
+                .Take(Math.Min(candidateMap.Count, Math.Max(limit + 8, 24)))
                 .ToList();
 
             var rankedIdSet = rankedPlaylists
@@ -787,7 +783,7 @@ public sealed partial class YouTubeProvider : IDisposable
 
             var directPlaylistIdsToResolve = directOfficialPlaylistIds
                 .Where(id => !rankedIdSet.Contains(id))
-                .Take(45)
+                .Take(24)
                 .ToList();
 
             var resolvedFromDirectTask = Task.WhenAll(
@@ -982,12 +978,12 @@ public sealed partial class YouTubeProvider : IDisposable
         var officialTrackCount = 0;
         var playlistThumbUrl = PickBestThumbnailUrl(playlistThumbnails, playlistId.Value, preferSquare: true);
         var scannedCount = 0;
-        var maxScan = Math.Max(maxTracksPerAlbum * 2, 80);
+        var maxScan = Math.Max(maxTracksPerAlbum * 2, 70);
 
         try
         {
             using var plCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            plCts.CancelAfter(TimeSpan.FromSeconds(8));
+            plCts.CancelAfter(TimeSpan.FromSeconds(7));
 
             await foreach (var vid in _youtube.Playlists.GetVideosAsync(playlistId).WithCancellation(plCts.Token))
             {
@@ -1256,7 +1252,7 @@ public sealed partial class YouTubeProvider : IDisposable
         CancellationToken ct = default)
     {
         var cleanName = CleanArtist(artistName).Trim();
-        var cacheKey = $"yt:artist-profile:v32:{NormalizeCacheKey(cleanName)}:{baseUrl}";
+        var cacheKey = $"yt:artist-profile:v33:{NormalizeCacheKey(cleanName)}:{baseUrl}";
 
         if (TryGetCacheItem<ArtistProfileResponse>(cacheKey, out var cached) && cached is not null)
         {
@@ -1268,23 +1264,20 @@ public sealed partial class YouTubeProvider : IDisposable
             if (TryGetCacheItem<ArtistProfileResponse>(cacheKey, out var doubleChecked) && doubleChecked is not null)
                 return doubleChecked;
 
-            var topTracksTask = SearchAsync($"{cleanName} top songs", baseUrl, limit: 30, officialOnly: true, ct);
-            var artistSearchTask = SearchAsync(cleanName, baseUrl, limit: 30, officialOnly: true, ct);
-            var albumsTask = SearchAlbumsAsync($"{cleanName} album", cleanName, baseUrl, limit: 50, maxTracksPerAlbum: 60, ct);
+            var artistSearchTask = SearchAsync(cleanName, baseUrl, limit: 35, officialOnly: true, ct);
+            var albumsTask = SearchAlbumsAsync($"{cleanName} album", cleanName, baseUrl, limit: 40, maxTracksPerAlbum: 60, ct);
             var mediaTask = ResolveArtistMediaAsync(cleanName, ct);
             var popularityTask = ResolveDeezerTopTracksPopularityAsync(cleanName, ct);
 
-            await Task.WhenAll(topTracksTask, artistSearchTask, albumsTask, mediaTask, popularityTask);
+            await Task.WhenAll(artistSearchTask, albumsTask, mediaTask, popularityTask);
 
-            var topQueryTracks = await topTracksTask;
             var generalQueryTracks = await artistSearchTask;
             var rawAlbums = await albumsTask;
             var media = await mediaTask;
             var popularityMap = await popularityTask;
 
             var mergedOwnTracks = MergeAndDeduplicateTracks(
-                topQueryTracks.Concat(generalQueryTracks)
-                    .Where(t => IsSameArtist(t.Artist, cleanName)));
+                generalQueryTracks.Where(t => IsSameArtist(t.Artist, cleanName)));
 
             var orderedTopTracks = OrderByProviderPopularity(mergedOwnTracks, popularityMap)
                 .Take(10)
@@ -1842,7 +1835,7 @@ public sealed partial class YouTubeProvider : IDisposable
         if (string.IsNullOrWhiteSpace(clean))
             return new ArtistVisualMedia(null, null);
 
-        var cacheKey = $"yt:artist-media:v32:{NormalizeCacheKey(clean)}";
+        var cacheKey = $"yt:artist-media:v33:{NormalizeCacheKey(clean)}";
         if (TryGetCacheItem<ArtistVisualMedia>(cacheKey, out var cached) && cached is not null)
             return cached;
 

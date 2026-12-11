@@ -1,3 +1,4 @@
+using System.Net.Http.Headers;
 using System.Security.Claims;
 using System.Text.Json;
 using Listen.Api.Infrastructure.Persistence;
@@ -347,13 +348,64 @@ public static class CatalogEndpoints
 
         group.MapGet("/stream/{videoId}", async (
             string videoId,
+            string? download,
+            HttpContext http,
             YouTubeProvider youtube,
+            IHttpClientFactory httpClientFactory,
             CancellationToken ct) =>
         {
-            var streamUrl = await youtube.GetAudioStreamUrlAsync(videoId, ct);
-            return string.IsNullOrWhiteSpace(streamUrl)
-                ? Results.NotFound(new { message = "Stream não encontrado." })
-                : Results.Redirect(streamUrl);
+            var cleanId = Uri.UnescapeDataString(videoId ?? string.Empty).Trim();
+            if (string.IsNullOrWhiteSpace(cleanId))
+                return Results.BadRequest(new { message = "ID do vídeo obrigatório." });
+
+            var isDownload = !string.IsNullOrWhiteSpace(download)
+                && (string.Equals(download, "1", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(download, "true", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(download, "yes", StringComparison.OrdinalIgnoreCase));
+
+            var streamUrl = await youtube.GetAudioStreamUrlAsync(cleanId, ct);
+            if (string.IsNullOrWhiteSpace(streamUrl))
+                return Results.NotFound(new { message = "Stream não encontrado." });
+
+            if (isDownload)
+            {
+                try
+                {
+                    var client = httpClientFactory.CreateClient("YoutubeExplode");
+                    using var request = new HttpRequestMessage(HttpMethod.Get, streamUrl);
+                    request.Headers.Referrer = new Uri("https://www.youtube.com/");
+
+                    var upstream = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct);
+                    if (upstream.IsSuccessStatusCode)
+                    {
+                        var contentType = upstream.Content.Headers.ContentType?.ToString() ?? "audio/webm";
+                        var ext = contentType.Contains("mp4", StringComparison.OrdinalIgnoreCase)
+                            ? "m4a"
+                            : contentType.Contains("mpeg", StringComparison.OrdinalIgnoreCase)
+                                ? "mp3"
+                                : contentType.Contains("ogg", StringComparison.OrdinalIgnoreCase)
+                                    ? "ogg"
+                                    : "webm";
+
+                        http.Response.Headers.ContentDisposition = $"attachment; filename=\"{cleanId}.{ext}\"";
+                        http.Response.Headers.AccessControlExposeHeaders = "Content-Disposition, Content-Length, Content-Type";
+
+                        if (upstream.Content.Headers.ContentLength is long len && len > 0)
+                        {
+                            http.Response.ContentLength = len;
+                        }
+
+                        var bodyStream = await upstream.Content.ReadAsStreamAsync(ct);
+                        return Results.Stream(bodyStream, contentType: contentType, enableRangeProcessing: false);
+                    }
+                }
+                catch (Exception ex)
+                {
+                    Console.Error.WriteLine($"[CatalogStreamProxyError] {ex.Message}");
+                }
+            }
+
+            return Results.Redirect(streamUrl);
         });
 
         return app;
