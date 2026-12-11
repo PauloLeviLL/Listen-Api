@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using Listen.Api.Contracts;
 using Listen.Api.Domain;
 using Listen.Api.Infrastructure.Persistence;
@@ -20,6 +21,8 @@ public sealed class RecommendationService(
         bool IsLiked,
         bool MostlySkippedEarly
     );
+
+    private static readonly SemaphoreSlim AlbumSeedSemaphore = new(4, 4);
 
     private static string UserVersionCacheKey(Guid userId) => $"recs:ver:{userId}";
 
@@ -44,6 +47,13 @@ public sealed class RecommendationService(
 
         var nowUtc = DateTime.UtcNow;
 
+        var trendingTask = youtube.SearchAsync(
+            "top hits brasil oficial topic",
+            baseUrl,
+            limit: 30,
+            officialOnly: true,
+            ct);
+
         var signals = await db.UserTrackSignals
             .AsNoTracking()
             .Where(s => s.UserId == userId)
@@ -66,13 +76,7 @@ public sealed class RecommendationService(
             .Take(120)
             .ToListAsync(ct);
 
-        var trendingRaw = await youtube.SearchAsync(
-            "top hits brasil oficial topic",
-            baseUrl,
-            limit: 30,
-            officialOnly: true,
-            ct);
-
+        var trendingRaw = await trendingTask;
         var officialTrending = SanitizeTracks(trendingRaw);
 
         if (signals.Count == 0 && playlistTracks.Count == 0)
@@ -105,7 +109,7 @@ public sealed class RecommendationService(
                 coldAlbums
             );
 
-            cache.Set(cacheKey, coldPayload, TimeSpan.FromMinutes(2));
+            cache.Set(cacheKey, coldPayload, TimeSpan.FromMinutes(10));
             return coldPayload;
         }
 
@@ -282,7 +286,7 @@ public sealed class RecommendationService(
             albums
         );
 
-        cache.Set(cacheKey, payload, TimeSpan.FromMinutes(2));
+        cache.Set(cacheKey, payload, TimeSpan.FromMinutes(10));
         return payload;
     }
 
@@ -522,6 +526,7 @@ public sealed class RecommendationService(
                 albumScores.TryGetValue(g.Key, out var score);
                 return new
                 {
+                    Key = $"{first.Artist.Trim()}::{first.Album.Trim()}",
                     Score = score + (g.Count() * 0.8),
                     Artist = first.Artist.Trim(),
                     AlbumTitle = first.Album.Trim(),
@@ -533,44 +538,54 @@ public sealed class RecommendationService(
             .Take(limit)
             .ToList();
 
-        var resolvedAlbums = new List<RecommendedAlbumResponse>();
-        var existingKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var existingKeys = new ConcurrentDictionary<string, byte>(StringComparer.OrdinalIgnoreCase);
 
-        foreach (var seed in groupedSeeds)
+        var resolvedSeedTasks = groupedSeeds.Select(async seed =>
         {
-            if (resolvedAlbums.Count >= limit)
-                break;
+            if (!existingKeys.TryAdd(seed.Key, 0))
+                return null;
 
-            var key = $"{seed.Artist}::{seed.AlbumTitle}";
-            if (!existingKeys.Add(key))
-                continue;
+            await AlbumSeedSemaphore.WaitAsync(ct);
+            try
+            {
+                var fullAlbum = await youtube.FindAlbumAsync(
+                    seed.Artist,
+                    seed.AlbumTitle,
+                    baseUrl,
+                    maxTracks: 60,
+                    ct);
 
-            var fullAlbum = await youtube.FindAlbumAsync(
-                seed.Artist,
-                seed.AlbumTitle,
-                baseUrl,
-                maxTracks: 60,
-                ct);
+                var finalTracks = fullAlbum is not null && fullAlbum.Tracks.Count > 0
+                    ? fullAlbum.Tracks
+                    : seed.SeedTracks;
 
-            var finalTracks = fullAlbum is not null && fullAlbum.Tracks.Count > 0
-                ? fullAlbum.Tracks
-                : seed.SeedTracks;
+                var finalTitle = fullAlbum?.AlbumTitle ?? seed.AlbumTitle;
+                var finalArtist = fullAlbum?.Artist ?? seed.Artist;
+                var finalArt = !string.IsNullOrWhiteSpace(fullAlbum?.ArtworkUrl)
+                    ? fullAlbum.ArtworkUrl
+                    : seed.ArtworkUrl;
 
-            var finalTitle = fullAlbum?.AlbumTitle ?? seed.AlbumTitle;
-            var finalArtist = fullAlbum?.Artist ?? seed.Artist;
-            var finalArt = !string.IsNullOrWhiteSpace(fullAlbum?.ArtworkUrl)
-                ? fullAlbum.ArtworkUrl
-                : seed.ArtworkUrl;
+                return new RecommendedAlbumResponse(
+                    $"rec-album-{Math.Abs(seed.Key.GetHashCode())}",
+                    finalTitle,
+                    finalArtist,
+                    finalArt,
+                    finalTracks.Count,
+                    finalTracks
+                );
+            }
+            finally
+            {
+                AlbumSeedSemaphore.Release();
+            }
+        });
 
-            resolvedAlbums.Add(new RecommendedAlbumResponse(
-                $"rec-album-{Math.Abs(key.GetHashCode())}",
-                finalTitle,
-                finalArtist,
-                finalArt,
-                finalTracks.Count,
-                finalTracks
-            ));
-        }
+        var resolvedSeeds = await Task.WhenAll(resolvedSeedTasks);
+        var resolvedAlbums = resolvedSeeds
+            .Where(a => a is not null)
+            .Cast<RecommendedAlbumResponse>()
+            .Take(limit)
+            .ToList();
 
         if (resolvedAlbums.Count >= limit)
             return resolvedAlbums;
@@ -584,42 +599,47 @@ public sealed class RecommendationService(
                 .Take(3)
                 .ToList();
 
-        foreach (var artist in seedArtists)
+        var artistAlbumResults = await Task.WhenAll(
+            seedArtists.Select(async artist =>
+            {
+                try
+                {
+                    return await youtube.SearchAlbumsAsync(
+                        $"{artist} album",
+                        requiredArtist: artist,
+                        baseUrl,
+                        limit: 6,
+                        maxTracksPerAlbum: 60,
+                        ct);
+                }
+                catch
+                {
+                    return (IReadOnlyList<YouTubeAlbumSearchResult>)[];
+                }
+            }));
+
+        foreach (var found in artistAlbumResults)
         {
             if (resolvedAlbums.Count >= limit)
                 break;
 
-            try
+            foreach (var al in found)
             {
-                var found = await youtube.SearchAlbumsAsync(
-                    $"{artist} album",
-                    requiredArtist: artist,
-                    baseUrl,
-                    limit: 6,
-                    maxTracksPerAlbum: 60,
-                    ct);
+                if (resolvedAlbums.Count >= limit)
+                    break;
 
-                foreach (var al in found)
+                var key = $"{al.Artist}::{al.AlbumTitle}";
+                if (existingKeys.TryAdd(key, 0))
                 {
-                    if (resolvedAlbums.Count >= limit)
-                        break;
-
-                    var key = $"{al.Artist}::{al.AlbumTitle}";
-                    if (existingKeys.Add(key))
-                    {
-                        resolvedAlbums.Add(new RecommendedAlbumResponse(
-                            $"rec-album-{Math.Abs(key.GetHashCode())}",
-                            al.AlbumTitle,
-                            al.Artist,
-                            al.ArtworkUrl,
-                            al.Tracks.Count,
-                            al.Tracks
-                        ));
-                    }
+                    resolvedAlbums.Add(new RecommendedAlbumResponse(
+                        $"rec-album-{Math.Abs(key.GetHashCode())}",
+                        al.AlbumTitle,
+                        al.Artist,
+                        al.ArtworkUrl,
+                        al.Tracks.Count,
+                        al.Tracks
+                    ));
                 }
-            }
-            catch
-            {
             }
         }
 

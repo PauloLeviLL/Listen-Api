@@ -4,6 +4,7 @@ using Listen.Api.Infrastructure.Persistence;
 using Listen.Api.Infrastructure.Providers;
 using Listen.Api.Services;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Caching.Memory;
 
 namespace Listen.Api.Endpoints;
 
@@ -20,9 +21,15 @@ public static class CatalogEndpoints
             YouTubeProvider youtube,
             TrackRankingService ranker,
             CatalogRepositoryService catalogRepo,
+            IMemoryCache cache,
             CancellationToken ct) =>
         {
             var baseUrl = $"{http.Request.Scheme}://{http.Request.Host}";
+            var cacheKey = $"catalog:trending:v1:{baseUrl}";
+
+            if (cache.TryGetValue(cacheKey, out IReadOnlyList<YouTubeCatalogTrack>? cachedTrending) && cachedTrending is not null)
+                return Results.Ok(cachedTrending);
+
             var rawCandidates = await youtube.SearchDetailedAsync(
                 "top hits brasil oficial topic",
                 baseUrl,
@@ -41,9 +48,14 @@ public static class CatalogEndpoints
                 Console.Error.WriteLine($"[CatalogTrendingPersistError] {ex.Message}");
             }
 
-            var tracks = ranked.Count > 0
+            IReadOnlyList<YouTubeCatalogTrack> tracks = ranked.Count > 0
                 ? ranked.Take(20).Select(r => r.Track).ToList()
                 : rawCandidates.Select(c => c.Track).Take(20).ToList();
+
+            if (tracks.Count > 0)
+            {
+                cache.Set(cacheKey, tracks, TimeSpan.FromMinutes(10));
+            }
 
             return Results.Ok(tracks);
         });
@@ -124,7 +136,7 @@ public static class CatalogEndpoints
             }
 
             var baseUrl = $"{http.Request.Scheme}://{http.Request.Host}";
-            var writeLock = new SemaphoreSlim(1, 1);
+            using var writeLock = new SemaphoreSlim(1, 1);
 
             async Task SafeEmitAsync(string eventName, object payload)
             {
