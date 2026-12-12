@@ -78,7 +78,8 @@ public sealed partial class YouTubeProvider : IDisposable
     };
 
     private static readonly SemaphoreSlim MediaLookupSemaphore = new(8, 8);
-    private static readonly SemaphoreSlim AlbumResolutionSemaphore = new(6, 6);
+    private const int AlbumResolutionConcurrency = 6;
+    private static readonly SemaphoreSlim AlbumResolutionSemaphore = new(AlbumResolutionConcurrency, AlbumResolutionConcurrency);
 
     private static readonly string[] HardNoiseKeywords =
     [
@@ -1042,19 +1043,39 @@ public sealed partial class YouTubeProvider : IDisposable
                 .Take(Math.Min(rawPlaylists.Count, limit + 8))
                 .ToList();
 
-            var resolved = await Task.WhenAll(
-                rankedPlaylists.Select(async item =>
+            var results = new List<YouTubeAlbumSearchResult>();
+            var seenAlbumKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            // Preserve rank order while avoiding work on lower-ranked playlists after enough
+            // usable albums have already been resolved.
+            foreach (var batch in rankedPlaylists.Chunk(AlbumResolutionConcurrency))
+            {
+                var resolvedBatch = await Task.WhenAll(batch.Select(async item =>
                 {
+                    var timer = Stopwatch.StartNew();
                     await WaitForGateAsync(AlbumResolutionSemaphore, "album_resolution", ct);
                     try
                     {
-                        return await ResolveSingleAlbumCandidateAsync(
-                            item.Playlist,
-                            requiredArtist,
-                            officialChannels,
-                            baseUrl,
-                            maxTracksPerAlbum,
-                            ct);
+                        var album = await ResolveSingleAlbumCandidateAsync(
+                            item.Playlist, requiredArtist, officialChannels, baseUrl, maxTracksPerAlbum, ct);
+                        timer.Stop();
+                        _logger?.LogInformation(
+                            "Perf.AlbumResolution correlation_id={CorrelationId} source=youtube_playlist outcome={Outcome} duration_ms={DurationMs:F1} tracks={TrackCount}",
+                            PerformanceCorrelation.CurrentId, album is null ? "discarded" : "success",
+                            timer.Elapsed.TotalMilliseconds, album?.Tracks.Count ?? 0);
+                        return album;
+                    }
+                    catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                    {
+                        throw;
+                    }
+                    catch (Exception ex)
+                    {
+                        timer.Stop();
+                        _logger?.LogWarning(
+                            "Perf.AlbumResolution correlation_id={CorrelationId} source=youtube_playlist outcome=failed duration_ms={DurationMs:F1} error={ErrorType}",
+                            PerformanceCorrelation.CurrentId, timer.Elapsed.TotalMilliseconds, ex.GetType().Name);
+                        return null;
                     }
                     finally
                     {
@@ -1062,19 +1083,16 @@ public sealed partial class YouTubeProvider : IDisposable
                     }
                 }));
 
-            var results = new List<YouTubeAlbumSearchResult>();
-            var seenAlbumKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-
-            foreach (var album in resolved)
-            {
-                if (album is null || results.Count >= limit)
-                    continue;
-
-                var dedupKey = BuildAlbumDeduplicationKey(album.Artist, album.AlbumTitle);
-                if (!string.IsNullOrWhiteSpace(dedupKey) && seenAlbumKeys.Add(dedupKey))
+                foreach (var album in resolvedBatch)
                 {
-                    results.Add(album);
+                    if (album is null) continue;
+                    var dedupKey = BuildAlbumDeduplicationKey(album.Artist, album.AlbumTitle);
+                    if (!string.IsNullOrWhiteSpace(dedupKey) && seenAlbumKeys.Add(dedupKey))
+                        results.Add(album);
+                    if (results.Count >= limit) break;
                 }
+
+                if (results.Count >= limit) break;
             }
 
             IReadOnlyList<YouTubeAlbumSearchResult> finalResults = results;
@@ -1420,6 +1438,131 @@ public sealed partial class YouTubeProvider : IDisposable
         );
     }
 
+    public async Task<IReadOnlyList<RecommendedAlbumResponse>> GetArtistAlbumsAsync(
+        string artistName,
+        string baseUrl,
+        CancellationToken ct = default)
+    {
+        var cleanName = CleanArtist(artistName).Trim();
+        if (string.IsNullOrWhiteSpace(cleanName)) return [];
+
+        var cacheKey = $"yt:artist-albums:v1:{NormalizeCacheKey(cleanName)}:{baseUrl}";
+        if (TryGetCacheItem<IReadOnlyList<RecommendedAlbumResponse>>(cacheKey, out var cached) && cached is not null)
+            return cached;
+
+        return await RunSingleFlightAsync(cacheKey, async () =>
+        {
+            if (TryGetCacheItem<IReadOnlyList<RecommendedAlbumResponse>>(cacheKey, out var doubleChecked)
+                && doubleChecked is not null) return doubleChecked;
+
+            var totalTimer = Stopwatch.StartNew();
+            var officialChannelsTask = ResolveOfficialArtistChannelsAsync(cleanName, ct);
+            var discographyTask = FetchOfficialDiscographyFromDeezerAsync(cleanName, ct);
+            await Task.WhenAll(officialChannelsTask, discographyTask);
+
+            var officialChannels = await officialChannelsTask;
+            var officialDiscography = await discographyTask;
+            var albums = new List<RecommendedAlbumResponse>();
+            var seenArtistAlbums = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            var resolvedDiscography = await Task.WhenAll(
+                officialDiscography.Take(24).Select(async (dzAlbum, idx) =>
+                {
+                    var albumTimer = Stopwatch.StartNew();
+                    await WaitForGateAsync(AlbumResolutionSemaphore, "album_resolution", ct);
+                    try
+                    {
+                        var tracks = await FetchAlbumTracksFromDeezerAndYouTubeAsync(
+                            dzAlbum, cleanName, officialChannels, baseUrl, maxTracks: 50, ct);
+                        albumTimer.Stop();
+                        _logger?.LogInformation(
+                            "Perf.AlbumResolution correlation_id={CorrelationId} source=deezer_discography outcome={Outcome} duration_ms={DurationMs:F1} tracks={TrackCount}",
+                            PerformanceCorrelation.CurrentId, tracks.Count == 0 ? "empty" : "success",
+                            albumTimer.Elapsed.TotalMilliseconds, tracks.Count);
+                        return tracks.Count == 0
+                            ? null
+                            : new RecommendedAlbumResponse(
+                                $"artist-album-{dzAlbum.Id}-{idx}", dzAlbum.Title, cleanName,
+                                !string.IsNullOrWhiteSpace(dzAlbum.CoverUrl)
+                                    ? dzAlbum.CoverUrl
+                                    : (tracks.FirstOrDefault()?.ArtworkUrl ?? string.Empty),
+                                tracks.Count, tracks);
+                    }
+                    catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                    {
+                        throw;
+                    }
+                    catch (Exception ex)
+                    {
+                        albumTimer.Stop();
+                        _logger?.LogWarning(
+                            "Perf.AlbumResolution correlation_id={CorrelationId} source=deezer_discography outcome=failed duration_ms={DurationMs:F1} error={ErrorType}",
+                            PerformanceCorrelation.CurrentId, albumTimer.Elapsed.TotalMilliseconds, ex.GetType().Name);
+                        return null;
+                    }
+                    finally
+                    {
+                        AlbumResolutionSemaphore.Release();
+                    }
+                }));
+
+            foreach (var album in resolvedDiscography)
+            {
+                if (album is null) continue;
+                var dedupKey = BuildAlbumDeduplicationKey(cleanName, album.Title);
+                if (!string.IsNullOrWhiteSpace(dedupKey) && seenArtistAlbums.Add(dedupKey)) albums.Add(album);
+            }
+
+            _logger?.LogInformation(
+                "Perf.artist_discography_primary_completed correlation_id={CorrelationId} duration_ms={DurationMs:F1} albums={AlbumCount} candidates={CandidateCount}",
+                PerformanceCorrelation.CurrentId, totalTimer.Elapsed.TotalMilliseconds, albums.Count, officialDiscography.Count);
+
+            if (albums.Count < 3)
+            {
+                var fallbackTimer = Stopwatch.StartNew();
+                _logger?.LogInformation(
+                    "Perf.artist_discography_fallback_started correlation_id={CorrelationId} source=youtube albums_before={AlbumCount}",
+                    PerformanceCorrelation.CurrentId, albums.Count);
+                try
+                {
+                    var fallbackAlbums = await SearchAlbumsAsync(
+                        $"{cleanName} album", cleanName, baseUrl, limit: 20, maxTracksPerAlbum: 50, ct);
+                    foreach (var (album, idx) in fallbackAlbums.Select((item, index) => (item, index)))
+                    {
+                        var dedupKey = BuildAlbumDeduplicationKey(cleanName, album.AlbumTitle);
+                        if (string.IsNullOrWhiteSpace(dedupKey) || !seenArtistAlbums.Add(dedupKey)) continue;
+                        albums.Add(new RecommendedAlbumResponse(
+                            $"artist-album-yt-{idx}-{NormalizeForComparison(album.AlbumTitle).Replace(' ', '-')}",
+                            album.AlbumTitle, cleanName, album.ArtworkUrl, album.Tracks.Count, album.Tracks));
+                    }
+                    fallbackTimer.Stop();
+                    _logger?.LogInformation(
+                        "Perf.artist_discography_fallback_completed correlation_id={CorrelationId} source=youtube duration_ms={DurationMs:F1} albums={AlbumCount}",
+                        PerformanceCorrelation.CurrentId, fallbackTimer.Elapsed.TotalMilliseconds, fallbackAlbums.Count);
+                }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    fallbackTimer.Stop();
+                    _logger?.LogWarning(
+                        "Perf.artist_discography_fallback_completed correlation_id={CorrelationId} source=youtube outcome=failed duration_ms={DurationMs:F1} error={ErrorType}",
+                        PerformanceCorrelation.CurrentId, fallbackTimer.Elapsed.TotalMilliseconds, ex.GetType().Name);
+                }
+            }
+
+            totalTimer.Stop();
+            _logger?.LogInformation(
+                "Perf.artist_discography_resolved correlation_id={CorrelationId} duration_ms={DurationMs:F1} albums={AlbumCount}",
+                PerformanceCorrelation.CurrentId, totalTimer.Elapsed.TotalMilliseconds, albums.Count);
+            IReadOnlyList<RecommendedAlbumResponse> result = albums;
+            SetCacheItem(cacheKey, result, TimeSpan.FromMinutes(result.Count == 0 ? 2 : 25));
+            return result;
+        });
+    }
+
     public async Task<ArtistProfileResponse> GetArtistProfileAsync(
         string artistName,
         IReadOnlyList<YouTubeCatalogTrack> libraryTracks,
@@ -1440,7 +1583,6 @@ public sealed partial class YouTubeProvider : IDisposable
             if (TryGetCacheItem<ArtistProfileResponse>(cacheKey, out var doubleChecked) && doubleChecked is not null)
                 return doubleChecked;
 
-            var officialChannelsTask = ResolveOfficialArtistChannelsAsync(cleanName, ct);
             var trustedSeeds = (seedTracks ?? [])
                 .Where(track => !string.IsNullOrWhiteSpace(track.ExternalId)
                     && IsSameArtist(track.Artist, cleanName)
@@ -1453,15 +1595,14 @@ public sealed partial class YouTubeProvider : IDisposable
             Task<IReadOnlyList<YouTubeCatalogTrack>> artistSearchTask = trustedSeeds.Count >= 18
                 ? Task.FromResult<IReadOnlyList<YouTubeCatalogTrack>>(trustedSeeds)
                 : SearchAsync(cleanName, baseUrl, limit: 35, officialOnly: true, ct);
-            var discographyTask = FetchOfficialDiscographyFromDeezerAsync(cleanName, ct);
+            var albumsTask = GetArtistAlbumsAsync(cleanName, baseUrl, ct);
             var mediaTask = ResolveArtistMediaAsync(cleanName, ct);
             var popularityTask = ResolveDeezerTopTracksPopularityAsync(cleanName, ct);
 
-            await Task.WhenAll(officialChannelsTask, artistSearchTask, discographyTask, mediaTask, popularityTask);
+            await Task.WhenAll(artistSearchTask, albumsTask, mediaTask, popularityTask);
 
-            var officialChannels = await officialChannelsTask;
             var generalQueryTracks = await artistSearchTask;
-            var officialDiscography = await discographyTask;
+            var albums = await albumsTask;
             var media = await mediaTask;
             var popularityMap = await popularityTask;
 
@@ -1471,85 +1612,6 @@ public sealed partial class YouTubeProvider : IDisposable
             var orderedTopTracks = OrderByProviderPopularity(mergedOwnTracks, popularityMap)
                 .Take(10)
                 .ToList();
-
-            var albums = new List<RecommendedAlbumResponse>();
-            var seenArtistAlbums = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-
-            if (officialDiscography.Count > 0)
-            {
-                var resolvedDiscography = await Task.WhenAll(
-                    officialDiscography.Take(24).Select(async (dzAlbum, idx) =>
-                    {
-                        await WaitForGateAsync(AlbumResolutionSemaphore, "album_resolution", ct);
-                        try
-                        {
-                            var tracks = await FetchAlbumTracksFromDeezerAndYouTubeAsync(
-                                dzAlbum,
-                                cleanName,
-                                officialChannels,
-                                baseUrl,
-                                maxTracks: 50,
-                                ct);
-
-                            if (tracks.Count == 0)
-                                return null;
-
-                            return new RecommendedAlbumResponse(
-                                $"artist-album-{dzAlbum.Id}-{idx}",
-                                dzAlbum.Title,
-                                cleanName,
-                                !string.IsNullOrWhiteSpace(dzAlbum.CoverUrl)
-                                    ? dzAlbum.CoverUrl
-                                    : (tracks.FirstOrDefault()?.ArtworkUrl ?? string.Empty),
-                                tracks.Count,
-                                tracks
-                            );
-                        }
-                        finally
-                        {
-                            AlbumResolutionSemaphore.Release();
-                        }
-                    }));
-
-                foreach (var album in resolvedDiscography)
-                {
-                    if (album is null) continue;
-                    var dedupKey = BuildAlbumDeduplicationKey(cleanName, album.Title);
-                    if (!string.IsNullOrWhiteSpace(dedupKey) && seenArtistAlbums.Add(dedupKey))
-                    {
-                        albums.Add(album);
-                    }
-                }
-            }
-
-            // O fallback complementa resultados parciais; a consulta primária ainda tem prioridade
-            // e os mesmos critérios de identidade/deduplicação são aplicados aos candidatos.
-            if (albums.Count < 3)
-            {
-                var fallbackYtAlbums = await SearchAlbumsAsync(
-                    $"{cleanName} album",
-                    cleanName,
-                    baseUrl,
-                    limit: 20,
-                    maxTracksPerAlbum: 50,
-                    ct);
-
-                foreach (var (a, idx) in fallbackYtAlbums.Select((item, i) => (item, i)))
-                {
-                    var dedupKey = BuildAlbumDeduplicationKey(cleanName, a.AlbumTitle);
-                    if (!string.IsNullOrWhiteSpace(dedupKey) && seenArtistAlbums.Add(dedupKey))
-                    {
-                        albums.Add(new RecommendedAlbumResponse(
-                            $"artist-album-yt-{idx}-{NormalizeForComparison(a.AlbumTitle).Replace(' ', '-')}",
-                            a.AlbumTitle,
-                            cleanName,
-                            a.ArtworkUrl,
-                            a.Tracks.Count,
-                            a.Tracks
-                        ));
-                    }
-                }
-            }
 
             var albumTrackKeys = albums
                 .SelectMany(a => a.Tracks)

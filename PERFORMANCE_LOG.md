@@ -40,6 +40,17 @@ No representative production server logs, database access, or provider workload 
 
 ## Remaining measurements and risks
 
+## Album loading follow-up (2026-12-12)
+
+- Confirmed path: home `/api/recommendations` built up to 12 album seeds with nested YouTube playlist candidate resolution. It awaited every candidate before applying the result limit; all candidate resolutions shared the six-slot album gate with artist discography. One uncaught seed exception could fail the entire recommendation response. The desktop converted that failure into empty shelves/albums and cached recommendations, which looked like a load that never completed or an unexplained empty section.
+- Artist profile awaited album discography before returning. The provider profile builder now delegates to the same cached/single-flight `GetArtistAlbumsAsync` operation exposed as `GET /api/catalog/artist/{name}/albums`, so the desktop can render album results separately while profile metadata resolves.
+- Playlist candidates are now resolved in batches of the existing six-slot gate, stopping once the requested number of valid albums has been found. The concurrency limit was not raised. Per-candidate failures are logged and skipped; request cancellation still propagates and the gate is released in `finally`.
+- Recommendation seed failures fall back to already available valid seed tracks. Empty album recommendation results use a shorter two-minute TTL (success remains ten minutes) to limit persistence of transient failures.
+- Validation: Release build passed. Application startup was attempted but blocked before endpoint creation because local `Auth:JwtSecret` / `Auth__JwtSecret` is not configured (minimum 32 chars); therefore route initialization and live provider requests were not validated. No API test project is present in this checkout.
+- No provider latency benchmarks were collected. The recorded 16-second semaphore wait remains evidence of contention, not a deadlock; real cold/warm timings and endpoint percentile changes require an authenticated production-like run.
+
+## Remaining measurements and risks
+
 - Run a representative workload and capture `Perf.Api`, `Perf.Db`, `Perf.External`, `Perf.ProviderGate`, `Perf.Cache`, and `Perf.Serialization` events. Compare route-specific percentiles and correlated timings before choosing priorities or altering limits.
 - Current logs are emitted at Information for request, DB, external, gate, and serialization events; high request volume can create log volume. Cache hit/miss is Debug-level.
 - External HTTP latency ends at response headers; provider body parsing/consumption is attributed to total endpoint/provider time, not the external TTFB metric.

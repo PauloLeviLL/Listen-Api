@@ -322,6 +322,18 @@ public static class CatalogEndpoints
             YouTubeProvider youtube, CancellationToken ct) =>
             await HandleArtistProfileAsync(name, request.Tracks ?? [], http, db, youtube, ct));
 
+        group.MapGet("/artist/{name}/albums", async (
+            string name, HttpContext http, YouTubeProvider youtube, CancellationToken ct) =>
+        {
+            var cleanName = Uri.UnescapeDataString(name ?? string.Empty).Trim();
+            if (string.IsNullOrWhiteSpace(cleanName))
+                return Results.BadRequest(new { message = "Nome do artista obrigatório." });
+
+            var baseUrl = $"{http.Request.Scheme}://{http.Request.Host}";
+            var albums = await youtube.GetArtistAlbumsAsync(cleanName, baseUrl, ct);
+            return Results.Ok(albums);
+        });
+
         group.MapGet("/lyrics", async (
             string? title,
             string? artist,

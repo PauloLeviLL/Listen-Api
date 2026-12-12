@@ -141,7 +141,7 @@ public sealed class RecommendationService(
                 coldAlbums
             );
 
-            cache.Set(cacheKey, coldPayload, TimeSpan.FromMinutes(10));
+            cache.Set(cacheKey, coldPayload, TimeSpan.FromMinutes(coldAlbums.Count == 0 ? 2 : 10));
             return coldPayload;
         }
 
@@ -318,7 +318,7 @@ public sealed class RecommendationService(
             albums
         );
 
-        cache.Set(cacheKey, payload, TimeSpan.FromMinutes(10));
+        cache.Set(cacheKey, payload, TimeSpan.FromMinutes(albums.Count == 0 ? 2 : 10));
         return payload;
     }
 
@@ -580,12 +580,31 @@ public sealed class RecommendationService(
             await WaitForAlbumSeedGateAsync(ct);
             try
             {
-                var fullAlbum = await youtube.FindAlbumAsync(
-                    seed.Artist,
-                    seed.AlbumTitle,
-                    baseUrl,
-                    maxTracks: 60,
-                    ct);
+                var resolutionTimer = Stopwatch.StartNew();
+                YouTubeAlbumSearchResult? fullAlbum = null;
+                try
+                {
+                    fullAlbum = await youtube.FindAlbumAsync(
+                        seed.Artist,
+                        seed.AlbumTitle,
+                        baseUrl,
+                        maxTracks: 60,
+                        ct);
+                }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    logger.LogWarning(
+                        "Perf.AlbumResolution correlation_id={CorrelationId} source=recommendation_seed outcome=failed duration_ms={DurationMs:F1} error={ErrorType}",
+                        PerformanceCorrelation.CurrentId, resolutionTimer.Elapsed.TotalMilliseconds, ex.GetType().Name);
+                }
+                finally
+                {
+                    resolutionTimer.Stop();
+                }
 
                 var finalTracks = fullAlbum is not null && fullAlbum.Tracks.Count > 0
                     ? fullAlbum.Tracks
