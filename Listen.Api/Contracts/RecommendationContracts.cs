@@ -23,6 +23,15 @@ public sealed record RecommendedAlbumResponse(
     string Artist,
     string ArtworkUrl,
     int TrackCount,
+    IReadOnlyList<YouTubeCatalogTrack> Tracks,
+    string? SourceProvider = null,
+    string? SourceAlbumId = null,
+    bool TracksLoaded = true
+);
+
+public sealed record AlbumTracklistResponse(
+    string Status,
+    int ExpectedTracks,
     IReadOnlyList<YouTubeCatalogTrack> Tracks
 );
 

@@ -334,12 +334,74 @@ public static class CatalogEndpoints
             logger.LogInformation("Perf.ArtistAlbumsEndpoint correlation_id={CorrelationId} outcome=request_started artist={Artist}",
                 PerformanceCorrelation.CurrentId, cleanName);
             var baseUrl = $"{http.Request.Scheme}://{http.Request.Host}";
-            var albums = await youtube.GetArtistAlbumsAsync(cleanName, baseUrl, ct);
-            timer.Stop();
-            logger.LogInformation("Perf.ArtistAlbumsEndpoint correlation_id={CorrelationId} outcome=completed artist={Artist} albums={AlbumCount} tracks={TrackCount} duration_ms={DurationMs:F1}",
-                PerformanceCorrelation.CurrentId, cleanName, albums.Count,
-                albums.Sum(album => album.Tracks.Count), timer.Elapsed.TotalMilliseconds);
-            return Results.Ok(albums);
+            try
+            {
+                var albums = await youtube.GetArtistAlbumsAsync(cleanName, baseUrl, ct);
+                timer.Stop();
+                logger.LogInformation("Perf.ArtistAlbumsEndpoint correlation_id={CorrelationId} outcome=completed artist={Artist} albums={AlbumCount} duration_ms={DurationMs:F1}",
+                    PerformanceCorrelation.CurrentId, cleanName, albums.Count, timer.Elapsed.TotalMilliseconds);
+                return Results.Ok(albums);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (TimeoutException ex)
+            {
+                timer.Stop();
+                logger.LogWarning(ex, "Perf.ArtistAlbumsEndpoint correlation_id={CorrelationId} outcome=timeout artist={Artist} duration_ms={DurationMs:F1}",
+                    PerformanceCorrelation.CurrentId, cleanName, timer.Elapsed.TotalMilliseconds);
+                return Results.Problem("Os metadados da discografia demoraram demais para responder.", statusCode: StatusCodes.Status504GatewayTimeout);
+            }
+            catch (Exception ex)
+            {
+                timer.Stop();
+                logger.LogWarning(ex, "Perf.ArtistAlbumsEndpoint correlation_id={CorrelationId} outcome=provider_error artist={Artist} duration_ms={DurationMs:F1}",
+                    PerformanceCorrelation.CurrentId, cleanName, timer.Elapsed.TotalMilliseconds);
+                return Results.Problem("Não foi possível consultar a discografia neste momento.", statusCode: StatusCodes.Status502BadGateway);
+            }
+        });
+
+        group.MapGet("/albums/{provider}/{albumId}/tracks", async (
+            string provider,
+            string albumId,
+            string artist,
+            string album,
+            HttpContext http,
+            YouTubeProvider youtube,
+            ILogger<YouTubeProvider> logger,
+            CancellationToken ct) =>
+        {
+            var timer = Stopwatch.StartNew();
+            try
+            {
+                var baseUrl = $"{http.Request.Scheme}://{http.Request.Host}";
+                var result = await youtube.GetAlbumTracksAsync(provider, albumId, artist, album, baseUrl, ct);
+                timer.Stop();
+                logger.LogInformation("Perf.AlbumTracklistEndpoint correlation_id={CorrelationId} provider={Provider} outcome={Outcome} tracks={TrackCount} expected={ExpectedTracks} duration_ms={DurationMs:F1}",
+                    PerformanceCorrelation.CurrentId, provider, result.Status, result.Tracks.Count, result.ExpectedTracks, timer.Elapsed.TotalMilliseconds);
+                return Results.Ok(result);
+            }
+            catch (ArgumentException ex)
+            {
+                return Results.BadRequest(new { message = ex.Message });
+            }
+            catch (TimeoutException ex)
+            {
+                logger.LogWarning(ex, "Perf.AlbumTracklistEndpoint correlation_id={CorrelationId} outcome=timeout provider={Provider} duration_ms={DurationMs:F1}",
+                    PerformanceCorrelation.CurrentId, provider, timer.Elapsed.TotalMilliseconds);
+                return Results.Problem("A tracklist demorou demais para carregar.", statusCode: StatusCodes.Status504GatewayTimeout);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                logger.LogWarning(ex, "Perf.AlbumTracklistEndpoint correlation_id={CorrelationId} outcome=provider_error provider={Provider} duration_ms={DurationMs:F1}",
+                    PerformanceCorrelation.CurrentId, provider, timer.Elapsed.TotalMilliseconds);
+                return Results.Problem("Não foi possível carregar a tracklist neste momento.", statusCode: StatusCodes.Status502BadGateway);
+            }
         });
 
         group.MapGet("/lyrics", async (
