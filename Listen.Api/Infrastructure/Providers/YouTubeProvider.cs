@@ -1558,7 +1558,7 @@ public sealed partial class YouTubeProvider : IDisposable
                 "Perf.artist_discography_resolved correlation_id={CorrelationId} duration_ms={DurationMs:F1} albums={AlbumCount}",
                 PerformanceCorrelation.CurrentId, totalTimer.Elapsed.TotalMilliseconds, albums.Count);
             IReadOnlyList<RecommendedAlbumResponse> result = albums;
-            SetCacheItem(cacheKey, result, TimeSpan.FromMinutes(result.Count == 0 ? 2 : 25));
+            SetCacheItem(cacheKey, result, TimeSpan.FromMinutes(result.Count == 0 ? 0.5 : 25));
             return result;
         });
     }
@@ -1570,11 +1570,14 @@ public sealed partial class YouTubeProvider : IDisposable
         CancellationToken ct = default,
         IReadOnlyList<YouTubeCatalogTrack>? seedTracks = null)
     {
+        var profileTimer = Stopwatch.StartNew();
         var cleanName = CleanArtist(artistName).Trim();
         var cacheKey = $"yt:artist-profile:v35:{NormalizeCacheKey(cleanName)}:{baseUrl}";
 
         if (TryGetCacheItem<ArtistProfileResponse>(cacheKey, out var cached) && cached is not null)
         {
+            _logger?.LogInformation("Perf.ArtistProfile correlation_id={CorrelationId} outcome=cache_hit artist={Artist} tracks={TrackCount} singles={SingleCount} albums={AlbumCount}",
+                PerformanceCorrelation.CurrentId, cleanName, cached.TopTracks.Count, cached.Singles.Count, cached.Albums.Count);
             return cached with { LibraryTracks = libraryTracks };
         }
 
@@ -1595,14 +1598,17 @@ public sealed partial class YouTubeProvider : IDisposable
             Task<IReadOnlyList<YouTubeCatalogTrack>> artistSearchTask = trustedSeeds.Count >= 18
                 ? Task.FromResult<IReadOnlyList<YouTubeCatalogTrack>>(trustedSeeds)
                 : SearchAsync(cleanName, baseUrl, limit: 35, officialOnly: true, ct);
-            var albumsTask = GetArtistAlbumsAsync(cleanName, baseUrl, ct);
+            // The profile response must not wait for album track resolution. The client
+            // loads albums independently through /artist/{name}/albums.
+            var discographyTask = FetchOfficialDiscographyFromDeezerAsync(cleanName, ct);
             var mediaTask = ResolveArtistMediaAsync(cleanName, ct);
             var popularityTask = ResolveDeezerTopTracksPopularityAsync(cleanName, ct);
 
-            await Task.WhenAll(artistSearchTask, albumsTask, mediaTask, popularityTask);
+            await Task.WhenAll(artistSearchTask, discographyTask, mediaTask, popularityTask);
 
             var generalQueryTracks = await artistSearchTask;
-            var albums = await albumsTask;
+            var albumMetadata = await discographyTask;
+            IReadOnlyList<RecommendedAlbumResponse> albums = [];
             var media = await mediaTask;
             var popularityMap = await popularityTask;
 
@@ -1613,13 +1619,26 @@ public sealed partial class YouTubeProvider : IDisposable
                 .Take(10)
                 .ToList();
 
-            var albumTrackKeys = albums
-                .SelectMany(a => a.Tracks)
-                .Select(t => BuildCanonicalTrackKey(t.Artist, t.Title))
+            var albumTitles = albumMetadata
+                .Select(a => NormalizeForComparison(a.Title))
+                .Where(title => !string.IsNullOrWhiteSpace(title))
+                .ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+            var albumTrackKeys = mergedOwnTracks
+                .Where(track => !string.IsNullOrWhiteSpace(track.Album)
+                    && albumTitles.Contains(NormalizeForComparison(track.Album)))
+                .Select(track => BuildCanonicalTrackKey(track.Artist, track.Title))
+                .ToHashSet(StringComparer.OrdinalIgnoreCase);
+            var topTrackKeys = orderedTopTracks
+                .Select(track => BuildCanonicalTrackKey(track.Artist, track.Title))
                 .ToHashSet(StringComparer.OrdinalIgnoreCase);
 
             var singles = OrderByProviderPopularity(
-                    mergedOwnTracks.Where(t => !albumTrackKeys.Contains(BuildCanonicalTrackKey(t.Artist, t.Title))),
+                    mergedOwnTracks.Where(t =>
+                    {
+                        var key = BuildCanonicalTrackKey(t.Artist, t.Title);
+                        return !albumTrackKeys.Contains(key) && !topTrackKeys.Contains(key);
+                    }),
                     popularityMap)
                 .Take(8)
                 .ToList();
@@ -1645,10 +1664,14 @@ public sealed partial class YouTubeProvider : IDisposable
                 resolvedRelated
             );
 
-            SetCacheItem(cacheKey, builtProfile, TimeSpan.FromMinutes(albums.Count == 0 ? 2 : 25));
+            SetCacheItem(cacheKey, builtProfile, TimeSpan.FromMinutes(orderedTopTracks.Count == 0 ? 2 : 25));
             return builtProfile;
         });
 
+        profileTimer.Stop();
+        _logger?.LogInformation("Perf.ArtistProfile correlation_id={CorrelationId} outcome=completed artist={Artist} tracks={TrackCount} singles={SingleCount} albums={AlbumCount} duration_ms={DurationMs:F1}",
+            PerformanceCorrelation.CurrentId, cleanName, baseProfile.TopTracks.Count, baseProfile.Singles.Count,
+            baseProfile.Albums.Count, profileTimer.Elapsed.TotalMilliseconds);
         return baseProfile with { LibraryTracks = libraryTracks };
     }
 

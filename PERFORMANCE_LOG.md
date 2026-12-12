@@ -40,6 +40,13 @@ No representative production server logs, database access, or provider workload 
 
 ## Remaining measurements and risks
 
+## Artist/home regression follow-up (2026-12-12)
+
+- Added `Perf.ArtistProfile` logs for cache hits and completed profile responses, including top-track, single, album counts, and duration. Added `Perf.HomeAlbums` counts for cache hits and completed recommendation builds. Existing per-album provider failure logs remain in place.
+- Empty album recommendation and artist discography responses now have a 30-second cache TTL; successful results retain the existing ten-minute/25-minute TTLs. This limits a transient provider miss from persisting across repeated user retries while avoiding an unbounded burst of repeated work.
+- The catalog response path could not be exercised locally because required `Auth:JwtSecret` configuration is absent. The repository contains no API test project; three real authenticated artist endpoint comparisons and real home response measurements remain outstanding.
+- Profile assembly no longer awaits up to 24 full album track resolutions behind `album_resolution`. It waits only for the existing short-capped Deezer album metadata lookup, then returns the top tracks and other non-album tracks; the separate discography route resolves album tracks independently. This removes album provider contention from the artist song response. Album metadata still filters album tracks from the singles list when available.
+
 ## Album loading follow-up (2026-12-12)
 
 - Confirmed path: home `/api/recommendations` built up to 12 album seeds with nested YouTube playlist candidate resolution. It awaited every candidate before applying the result limit; all candidate resolutions shared the six-slot album gate with artist discography. One uncaught seed exception could fail the entire recommendation response. The desktop converted that failure into empty shelves/albums and cached recommendations, which looked like a load that never completed or an unexplained empty section.

@@ -68,11 +68,14 @@ public sealed class RecommendationService(
         string baseUrl,
         CancellationToken ct = default)
     {
+        var requestTimer = Stopwatch.StartNew();
         var version = GetUserCacheVersion(userId);
         var cacheKey = $"recs:v9:{userId}:v{version}:{baseUrl}";
         if (cache.TryGetValue(cacheKey, out RecommendationsResponse? cached) && cached is not null)
         {
-            logger.LogInformation("Perf.Cache correlation_id={CorrelationId} outcome=hit category=recommendations", PerformanceCorrelation.CurrentId);
+            logger.LogInformation("Perf.Cache correlation_id={CorrelationId} outcome=hit category=recommendations albums={AlbumCount}", PerformanceCorrelation.CurrentId, cached.Albums.Count);
+            logger.LogInformation("Perf.HomeAlbums correlation_id={CorrelationId} outcome=cache_hit requested={Requested} received={Received} duration_ms={DurationMs:F1}",
+                PerformanceCorrelation.CurrentId, 12, cached.Albums.Count, requestTimer.Elapsed.TotalMilliseconds);
             return cached;
         }
         logger.LogInformation("Perf.Cache correlation_id={CorrelationId} outcome=miss category=recommendations", PerformanceCorrelation.CurrentId);
@@ -141,7 +144,9 @@ public sealed class RecommendationService(
                 coldAlbums
             );
 
-            cache.Set(cacheKey, coldPayload, TimeSpan.FromMinutes(coldAlbums.Count == 0 ? 2 : 10));
+            cache.Set(cacheKey, coldPayload, TimeSpan.FromMinutes(coldAlbums.Count == 0 ? 0.5 : 10));
+            logger.LogInformation("Perf.HomeAlbums correlation_id={CorrelationId} outcome=completed requested={Requested} received={Received} duration_ms={DurationMs:F1}",
+                PerformanceCorrelation.CurrentId, 12, coldAlbums.Count, requestTimer.Elapsed.TotalMilliseconds);
             return coldPayload;
         }
 
@@ -318,7 +323,9 @@ public sealed class RecommendationService(
             albums
         );
 
-        cache.Set(cacheKey, payload, TimeSpan.FromMinutes(albums.Count == 0 ? 2 : 10));
+        cache.Set(cacheKey, payload, TimeSpan.FromMinutes(albums.Count == 0 ? 0.5 : 10));
+        logger.LogInformation("Perf.HomeAlbums correlation_id={CorrelationId} outcome=completed requested={Requested} received={Received} duration_ms={DurationMs:F1}",
+            PerformanceCorrelation.CurrentId, 12, albums.Count, requestTimer.Elapsed.TotalMilliseconds);
         return payload;
     }
 
