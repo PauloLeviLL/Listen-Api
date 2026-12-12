@@ -1,4 +1,5 @@
-﻿using System.ComponentModel.DataAnnotations;
+﻿
+using System.ComponentModel.DataAnnotations;
 using System.IdentityModel.Tokens.Jwt;
 using System.Security.Claims;
 using Google.Apis.Auth;
@@ -10,7 +11,10 @@ using Microsoft.EntityFrameworkCore;
 
 namespace Listen.Api.Services;
 
-public class AuthService(ListenDbContext db, IConfiguration configuration, ValidatedJwtConfig jwtConfig)
+public class AuthService(
+    ListenDbContext db,
+    IConfiguration configuration,
+    ValidatedJwtConfig jwtConfig)
 {
     private static readonly EmailAddressAttribute EmailValidator = new();
 
@@ -35,13 +39,18 @@ public class AuthService(ListenDbContext db, IConfiguration configuration, Valid
             return (null, "Informe um endereço de e-mail válido.");
 
         var passwordError = ValidatePassword(password);
+
         if (passwordError is not null)
             return (null, passwordError);
 
-        if (request.ConfirmPassword is not null && !string.Equals(password, request.ConfirmPassword, StringComparison.Ordinal))
+        if (request.ConfirmPassword is not null &&
+            !string.Equals(password, request.ConfirmPassword, StringComparison.Ordinal))
+        {
             return (null, "A confirmação de senha não confere.");
+        }
 
         var exists = await db.Users.AnyAsync(u => u.Email == email, ct);
+
         if (exists)
             return (null, "Já existe uma conta cadastrada com este e-mail.");
 
@@ -79,7 +88,10 @@ public class AuthService(ListenDbContext db, IConfiguration configuration, Valid
         if (!IsValidEmail(email) || string.IsNullOrWhiteSpace(password))
             return (null, "Informe um e-mail e uma senha válidos.");
 
-        var user = await db.Users.FirstOrDefaultAsync(u => u.Email == email, ct);
+        var user = await db.Users.FirstOrDefaultAsync(
+            u => u.Email == email,
+            ct);
+
         if (user is null)
             return (null, "E-mail ou senha inválidos.");
 
@@ -90,7 +102,10 @@ public class AuthService(ListenDbContext db, IConfiguration configuration, Valid
                 : (null, "E-mail ou senha inválidos.");
         }
 
-        var validPassword = BCrypt.Net.BCrypt.Verify(password, user.PasswordHash);
+        var validPassword = BCrypt.Net.BCrypt.Verify(
+            password,
+            user.PasswordHash);
+
         if (!validPassword)
             return (null, "E-mail ou senha inválidos.");
 
@@ -104,22 +119,40 @@ public class AuthService(ListenDbContext db, IConfiguration configuration, Valid
         if (string.IsNullOrWhiteSpace(request.IdToken))
             return (null, "Token do Google não informado.");
 
+        var clientId = configuration["Auth:GoogleClientId"];
+
+        if (string.IsNullOrWhiteSpace(clientId))
+            return (null, "Auth:GoogleClientId não configurado na API.");
+
         GoogleJsonWebSignature.Payload payload;
+
         try
         {
-            var clientId = configuration["Auth:GoogleClientId"];
-            var settings = string.IsNullOrWhiteSpace(clientId)
-                ? new GoogleJsonWebSignature.ValidationSettings()
-                : new GoogleJsonWebSignature.ValidationSettings { Audience = [clientId] };
+            var settings = new GoogleJsonWebSignature.ValidationSettings
+            {
+                Audience = [clientId]
+            };
 
-            payload = await GoogleJsonWebSignature.ValidateAsync(request.IdToken, settings);
+            payload = await GoogleJsonWebSignature.ValidateAsync(
+                request.IdToken,
+                settings);
         }
         catch
         {
             return (null, "Token do Google inválido ou expirado.");
         }
 
+        if (string.IsNullOrWhiteSpace(payload.Subject) ||
+            string.IsNullOrWhiteSpace(payload.Email))
+        {
+            return (null, "O Google não retornou os dados necessários para autenticação.");
+        }
+
         var email = payload.Email.Trim().ToLowerInvariant();
+
+        if (!IsValidEmail(email))
+            return (null, "O Google retornou um endereço de e-mail inválido.");
+
         var user = await db.Users.FirstOrDefaultAsync(
             u => u.GoogleSubjectId == payload.Subject || u.Email == email,
             ct);
@@ -128,29 +161,40 @@ public class AuthService(ListenDbContext db, IConfiguration configuration, Valid
         {
             user = new User
             {
-                Name = string.IsNullOrWhiteSpace(payload.Name) ? email.Split('@')[0] : payload.Name.Trim(),
+                Name = string.IsNullOrWhiteSpace(payload.Name)
+                    ? email.Split('@')[0]
+                    : payload.Name.Trim(),
                 Email = email,
                 GoogleSubjectId = payload.Subject,
                 AvatarUrl = payload.Picture
             };
+
             db.Users.Add(user);
         }
         else
         {
             user.GoogleSubjectId ??= payload.Subject;
-            if (string.IsNullOrWhiteSpace(user.AvatarUrl) && !string.IsNullOrWhiteSpace(payload.Picture))
+
+            if (string.IsNullOrWhiteSpace(user.AvatarUrl) &&
+                !string.IsNullOrWhiteSpace(payload.Picture))
             {
                 user.AvatarUrl = payload.Picture;
             }
         }
 
         await db.SaveChangesAsync(ct);
+
         return (CreateAuthResponse(user), null);
     }
 
-    public async Task<UserProfileResponse?> GetProfileAsync(Guid userId, CancellationToken ct)
+    public async Task<UserProfileResponse?> GetProfileAsync(
+        Guid userId,
+        CancellationToken ct)
     {
-        var user = await db.Users.AsNoTracking().FirstOrDefaultAsync(u => u.Id == userId, ct);
+        var user = await db.Users
+            .AsNoTracking()
+            .FirstOrDefaultAsync(u => u.Id == userId, ct);
+
         return user is null ? null : MapProfile(user);
     }
 
@@ -160,12 +204,18 @@ public class AuthService(ListenDbContext db, IConfiguration configuration, Valid
             return false;
 
         var atIndex = email.IndexOf('@');
+
         if (atIndex <= 0 || atIndex != email.LastIndexOf('@'))
             return false;
 
         var domain = email[(atIndex + 1)..];
-        if (!domain.Contains('.') || domain.StartsWith('.') || domain.EndsWith('.'))
+
+        if (!domain.Contains('.') ||
+            domain.StartsWith('.') ||
+            domain.EndsWith('.'))
+        {
             return false;
+        }
 
         return EmailValidator.IsValid(email);
     }
@@ -178,8 +228,11 @@ public class AuthService(ListenDbContext db, IConfiguration configuration, Valid
         if (password.Length > 128)
             return "A senha deve ter no máximo 128 caracteres.";
 
-        if (!password.Any(char.IsLetter) || !password.Any(char.IsDigit))
+        if (!password.Any(char.IsLetter) ||
+            !password.Any(char.IsDigit))
+        {
             return "A senha deve conter pelo menos uma letra e um número.";
+        }
 
         return null;
     }
@@ -201,11 +254,15 @@ public class AuthService(ListenDbContext db, IConfiguration configuration, Valid
             audience: jwtConfig.Audience,
             claims: claims,
             expires: expiresAt,
-            signingCredentials: jwtConfig.SigningCredentials
-        );
+            signingCredentials: jwtConfig.SigningCredentials);
 
-        var encodedToken = new JwtSecurityTokenHandler().WriteToken(token);
-        return new AuthResponse(encodedToken, expiresAt, MapProfile(user));
+        var encodedToken = new JwtSecurityTokenHandler()
+            .WriteToken(token);
+
+        return new AuthResponse(
+            encodedToken,
+            expiresAt,
+            MapProfile(user));
     }
 
     private static UserProfileResponse MapProfile(User user) =>
@@ -216,6 +273,5 @@ public class AuthService(ListenDbContext db, IConfiguration configuration, Valid
             user.Email,
             user.AvatarUrl,
             !string.IsNullOrWhiteSpace(user.GoogleSubjectId),
-            !string.IsNullOrWhiteSpace(user.PasswordHash)
-        );
+            !string.IsNullOrWhiteSpace(user.PasswordHash));
 }
