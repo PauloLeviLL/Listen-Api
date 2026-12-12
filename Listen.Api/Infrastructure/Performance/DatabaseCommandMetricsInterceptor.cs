@@ -29,11 +29,12 @@ public sealed class DatabaseCommandMetricsInterceptor(ILogger<DatabaseCommandMet
     public override Task CommandFailedAsync(DbCommand command, CommandErrorEventData eventData,
         CancellationToken cancellationToken = default)
     {
-        logger.LogWarning("Perf.Db operation={Operation} outcome=error duration_ms={DurationMs:F1} error={ErrorType}",
-            command.CommandType, eventData.Duration.TotalMilliseconds, eventData.Exception.GetType().Name);
+        logger.LogWarning("Perf.Db correlation_id={CorrelationId} operation={Operation} outcome=error duration_ms={DurationMs:F1} error={ErrorType}",
+            PerformanceCorrelation.CurrentId, command.CommandType, eventData.Duration.TotalMilliseconds, eventData.Exception.GetType().Name);
         return base.CommandFailedAsync(command, eventData, cancellationToken);
     }
 
     private void Log(DbCommand command, TimeSpan duration) => logger.LogInformation(
-        "Perf.Db operation={Operation} duration_ms={DurationMs:F1}", command.CommandType, duration.TotalMilliseconds);
+        "Perf.Db correlation_id={CorrelationId} operation={Operation} duration_ms={DurationMs:F1}",
+        PerformanceCorrelation.CurrentId, command.CommandType, duration.TotalMilliseconds);
 }

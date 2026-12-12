@@ -23,37 +23,41 @@ public sealed class CatalogRepositoryService(ListenDbContext db)
         if (terms.Length == 0)
             return [];
 
-        var sources = await db.CatalogTrackSources
+        var queryable = db.CatalogTrackSources
             .AsNoTracking()
             .Include(s => s.Track)
                 .ThenInclude(t => t.Artist)
             .Include(s => s.Track)
                 .ThenInclude(t => t.Album)
-            .Where(s => s.TrustLevel != OfficialTrustLevel.Rejected)
+            .Where(s => s.TrustLevel != OfficialTrustLevel.Rejected);
+
+        foreach (var rawTerm in terms)
+        {
+            var term = rawTerm.Replace("\\", "\\\\", StringComparison.Ordinal)
+                .Replace("%", "\\%", StringComparison.Ordinal)
+                .Replace("_", "\\_", StringComparison.Ordinal);
+            queryable = queryable.Where(s =>
+                EF.Functions.ILike(s.Track.Title, $"%{term}%", "\\")
+                || EF.Functions.ILike(s.Track.Artist.Name, $"%{term}%", "\\")
+                || (s.Track.Album != null && EF.Functions.ILike(s.Track.Album.Title, $"%{term}%", "\\")));
+        }
+
+        var matched = await queryable
             .OrderByDescending(s => s.TrustLevel)
             .ThenByDescending(s => s.AuthenticityScore)
             .ThenByDescending(s => s.PopularityScore)
-            .Take(200)
-            .ToListAsync(ct);
-
-        var matched = sources
-            .Where(s =>
-            {
-                var hay = $"{s.Track.Title} {s.Track.Artist.Name} {s.Track.Album?.Title ?? string.Empty}".ToLowerInvariant();
-                return terms.All(term => hay.Contains(term, StringComparison.OrdinalIgnoreCase));
-            })
             .Take(limit)
             .Select(s => new YouTubeCatalogTrack(
                 s.Provider,
                 s.ProviderTrackId,
                 s.Track.Title,
                 s.Track.Artist.Name,
-                s.Track.Album?.Title ?? string.Empty,
+                s.Track.Album == null ? string.Empty : s.Track.Album.Title,
                 s.Track.DurationSeconds,
                 s.Track.CoverUrl ?? string.Empty,
                 $"{baseUrl}/api/catalog/stream/{s.ProviderTrackId}"
             ))
-            .ToList();
+            .ToListAsync(ct);
 
         return matched;
     }

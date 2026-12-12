@@ -94,19 +94,6 @@ public static partial class PlaybackResolutionEndpoints
         var provider = (request.Provider ?? string.Empty).Trim();
         var externalId = (request.ExternalId ?? string.Empty).Trim();
 
-        var directStream = NormalizeDirectLicensedStreamUrl(request.StreamUrl);
-        if (!string.IsNullOrEmpty(directStream))
-        {
-            return Results.Ok(new TrackAvailabilityDto(
-                Provider: provider,
-                ExternalId: externalId,
-                Available: true,
-                Modality: "LICENSED STREAM",
-                FromLocalDisk: false,
-                Reason: null
-            ));
-        }
-
         var videoId = ExtractYouTubeVideoId(provider, externalId, request.StreamUrl);
         if (!string.IsNullOrEmpty(videoId))
         {
@@ -126,7 +113,7 @@ public static partial class PlaybackResolutionEndpoints
             Available: false,
             Modality: "UNAVAILABLE",
             FromLocalDisk: false,
-            Reason: "Faixa indisponível para reprodução remota no momento."
+            Reason: "A fonte atual não possui autorização offline confirmada."
         ));
     }
 

@@ -14,14 +14,14 @@ public sealed class ExternalHttpMetricsHandler(ILogger<ExternalHttpMetricsHandle
         try
         {
             var response = await base.SendAsync(request, cancellationToken);
-            logger.LogInformation("Perf.External host={Host} status={Status} ttfb_ms={ElapsedMs:F1} active={Active}",
-                host, (int)response.StatusCode, timer.Elapsed.TotalMilliseconds, active);
+            logger.LogInformation("Perf.External correlation_id={CorrelationId} host={Host} status={Status} ttfb_ms={ElapsedMs:F1} active={Active}",
+                PerformanceCorrelation.CurrentId, host, (int)response.StatusCode, timer.Elapsed.TotalMilliseconds, active);
             return response;
         }
         catch (Exception ex)
         {
-            logger.LogWarning("Perf.External host={Host} outcome={Outcome} elapsed_ms={ElapsedMs:F1} active={Active}",
-                host, ex.GetType().Name, timer.Elapsed.TotalMilliseconds, active);
+            logger.LogWarning("Perf.External correlation_id={CorrelationId} host={Host} outcome={Outcome} elapsed_ms={ElapsedMs:F1} active={Active}",
+                PerformanceCorrelation.CurrentId, host, ex.GetType().Name, timer.Elapsed.TotalMilliseconds, active);
             throw;
         }
         finally

@@ -1,6 +1,6 @@
 # Listen API — Performance Log
 
-Updated: 2026-12-11
+Updated: 2026-12-12
 
 ## Instrumentation now available
 
@@ -11,6 +11,7 @@ Updated: 2026-12-11
 - `Perf.Cache`: provider memory-cache hit/miss by key category at Debug level (no search key).
 - `Perf.Serialization`: SSE JSON conversion duration/bytes and general `IResult` response write duration/known content length.
 - `Perf.Startup`: elapsed time through database migration and API readiness milestones.
+- Performance events include a validated random correlation ID for requests that supply `X-Correlation-ID`; API, EF, external HTTP, provider gate/cache, and serialization logs carry the same ID where an ASP.NET activity is available. Query strings, bodies, identities, and tokens remain excluded.
 
 Endpoint elapsed time includes awaited work and response writes; `Perf.Serialization` reports result-write time for endpoint results and isolates each SSE JSON conversion/size. `Perf.External` measures until headers arrive, not full body consumption. Cache events also cover trending and recommendations, without user identifiers.
 
@@ -19,6 +20,11 @@ Endpoint elapsed time includes awaited work and response writes; `Perf.Serializa
 - `/api/catalog/search/overview` called `SearchOverviewAsync`, which searched tracks and albums, then called `SearchDetailedAsync` again for the same query with a different track limit. That repeated provider work on the overview fallback. The endpoint now shares one detailed candidate search with overview assembly; album search still overlaps the track search, ranking/persistence remain active, and artist cards use the ranked track results.
 - `YouTubeProvider` gates are static/shared across searches and album resolution paths. They can create cross-feature contention by design. Runtime wait telemetry is in place so queue separation/priorities can be evaluated from observed wait distributions. No semaphore limit or queue topology was changed.
 - `CatalogRepositoryService.GetCachedTracksAsync` currently loads up to 200 related records, then filters text in application memory. This is a code-confirmed inefficiency, but there are no query-plan or DB timing samples yet to justify a schema/query rewrite.
+- `GetCachedTracksAsync` now filters each search term in PostgreSQL with escaped `ILIKE` predicates before ordering and limiting, rather than materializing 200 rows and filtering in memory. Existing trust/authenticity/popularity ordering is retained.
+- The SSE search endpoint emits non-empty database results immediately, then emits the provider-enriched union with stable provider/external-ID deduplication. Candidate persistence uses its own DI scope and runs after the `done` event, so it does not gate progressive result delivery.
+- Artist profiles supplement fewer than three resolved primary-provider albums with the existing YouTube album fallback, deduplicate across both sources, use a shorter cache TTL when no albums resolve, and request up to 50 album tracks (the provider lookup cap).
+- The existing artist-profile GET remains supported. A new POST form accepts exact-name seed tracks from search and reuses them only after server validation of provider, artist, and YouTube ID; at least 18 valid tracks are required to skip the same-name provider search. Profile artwork, discography, popularity, library signals, and related artists retain their existing resolution paths.
+- Availability no longer classifies arbitrary HTTP(S) URLs as `LICENSED STREAM`. YouTube Embed remains playable but offline-ineligible; other sources remain unavailable until an explicitly authorized offline provider integration exists. `/api/playback/resolve` still accepts its prior direct stream behavior for playback.
 
 ## Measurements available
 
@@ -29,6 +35,7 @@ No representative production server logs, database access, or provider workload 
 ## Validation
 
 - `dotnet build Listen.Api/Listen.Api.csproj --no-restore`: passed after the final instrumentation and overview deduplication changes. The build reported existing advisory NU1903 for `Microsoft.Bcl.Cryptography` 10.0.2.
+- `dotnet build Listen.Api/Listen.Api.csproj -c Release --no-restore`: passed after this change with the existing NU1903 advisory. No API test project is present in this checkout.
 - There is no API test project in this checkout. No database migration or production search endpoint was run for testing.
 
 ## Remaining measurements and risks

@@ -7,6 +7,7 @@ using System.Text.Json;
 using System.Text.RegularExpressions;
 using Listen.Api.Contracts;
 using Listen.Api.Endpoints;
+using Listen.Api.Infrastructure.Performance;
 using Microsoft.Extensions.Caching.Memory;
 using Microsoft.Extensions.Configuration;
 using YoutubeExplode;
@@ -196,14 +197,14 @@ public sealed partial class YouTubeProvider : IDisposable
         {
             await gate.WaitAsync(ct);
             timer.Stop();
-            _logger?.LogInformation("Perf.ProviderGate gate={Gate} wait_ms={WaitMs:F1} queued={Queued} available={Available}",
-                gateName, timer.Elapsed.TotalMilliseconds, queued, gate.CurrentCount);
+            _logger?.LogInformation("Perf.ProviderGate correlation_id={CorrelationId} gate={Gate} wait_ms={WaitMs:F1} queued={Queued} available={Available}",
+                PerformanceCorrelation.CurrentId, gateName, timer.Elapsed.TotalMilliseconds, queued, gate.CurrentCount);
         }
         catch (OperationCanceledException)
         {
             timer.Stop();
-            _logger?.LogInformation("Perf.ProviderGate gate={Gate} outcome=cancelled wait_ms={WaitMs:F1} queued={Queued}",
-                gateName, timer.Elapsed.TotalMilliseconds, queued);
+            _logger?.LogInformation("Perf.ProviderGate correlation_id={CorrelationId} gate={Gate} outcome=cancelled wait_ms={WaitMs:F1} queued={Queued}",
+                PerformanceCorrelation.CurrentId, gateName, timer.Elapsed.TotalMilliseconds, queued);
             throw;
         }
         finally
@@ -221,12 +222,14 @@ public sealed partial class YouTubeProvider : IDisposable
     {
         if (_cache.TryGetValue(key, out object? boxedValue) && boxedValue is T typedValue)
         {
-            _logger?.LogDebug("Perf.Cache outcome=hit category={Category}", key.Split(':', 2)[0]);
+            _logger?.LogDebug("Perf.Cache correlation_id={CorrelationId} outcome=hit category={Category}",
+                PerformanceCorrelation.CurrentId, key.Split(':', 2)[0]);
             value = typedValue;
             return true;
         }
 
-        _logger?.LogDebug("Perf.Cache outcome=miss category={Category}", key.Split(':', 2)[0]);
+        _logger?.LogDebug("Perf.Cache correlation_id={CorrelationId} outcome=miss category={Category}",
+            PerformanceCorrelation.CurrentId, key.Split(':', 2)[0]);
         value = default;
         return false;
     }
@@ -1421,7 +1424,8 @@ public sealed partial class YouTubeProvider : IDisposable
         string artistName,
         IReadOnlyList<YouTubeCatalogTrack> libraryTracks,
         string baseUrl,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        IReadOnlyList<YouTubeCatalogTrack>? seedTracks = null)
     {
         var cleanName = CleanArtist(artistName).Trim();
         var cacheKey = $"yt:artist-profile:v35:{NormalizeCacheKey(cleanName)}:{baseUrl}";
@@ -1437,7 +1441,18 @@ public sealed partial class YouTubeProvider : IDisposable
                 return doubleChecked;
 
             var officialChannelsTask = ResolveOfficialArtistChannelsAsync(cleanName, ct);
-            var artistSearchTask = SearchAsync(cleanName, baseUrl, limit: 35, officialOnly: true, ct);
+            var trustedSeeds = (seedTracks ?? [])
+                .Where(track => !string.IsNullOrWhiteSpace(track.ExternalId)
+                    && IsSameArtist(track.Artist, cleanName)
+                    && string.Equals(track.Provider, "youtube", StringComparison.OrdinalIgnoreCase)
+                    && !string.IsNullOrWhiteSpace(track.Title)
+                    && System.Text.RegularExpressions.Regex.IsMatch(track.ExternalId, "^[A-Za-z0-9_-]{11}$"))
+                .DistinctBy(track => track.ExternalId, StringComparer.OrdinalIgnoreCase)
+                .Take(24)
+                .ToList();
+            Task<IReadOnlyList<YouTubeCatalogTrack>> artistSearchTask = trustedSeeds.Count >= 18
+                ? Task.FromResult<IReadOnlyList<YouTubeCatalogTrack>>(trustedSeeds)
+                : SearchAsync(cleanName, baseUrl, limit: 35, officialOnly: true, ct);
             var discographyTask = FetchOfficialDiscographyFromDeezerAsync(cleanName, ct);
             var mediaTask = ResolveArtistMediaAsync(cleanName, ct);
             var popularityTask = ResolveDeezerTopTracksPopularityAsync(cleanName, ct);
@@ -1473,7 +1488,7 @@ public sealed partial class YouTubeProvider : IDisposable
                                 cleanName,
                                 officialChannels,
                                 baseUrl,
-                                maxTracks: 40,
+                                maxTracks: 50,
                                 ct);
 
                             if (tracks.Count == 0)
@@ -1507,14 +1522,16 @@ public sealed partial class YouTubeProvider : IDisposable
                 }
             }
 
-            if (albums.Count == 0)
+            // O fallback complementa resultados parciais; a consulta primária ainda tem prioridade
+            // e os mesmos critérios de identidade/deduplicação são aplicados aos candidatos.
+            if (albums.Count < 3)
             {
                 var fallbackYtAlbums = await SearchAlbumsAsync(
                     $"{cleanName} album",
                     cleanName,
                     baseUrl,
                     limit: 20,
-                    maxTracksPerAlbum: 40,
+                    maxTracksPerAlbum: 50,
                     ct);
 
                 foreach (var (a, idx) in fallbackYtAlbums.Select((item, i) => (item, i)))
@@ -1566,7 +1583,7 @@ public sealed partial class YouTubeProvider : IDisposable
                 resolvedRelated
             );
 
-            SetCacheItem(cacheKey, builtProfile, TimeSpan.FromMinutes(25));
+            SetCacheItem(cacheKey, builtProfile, TimeSpan.FromMinutes(albums.Count == 0 ? 2 : 25));
             return builtProfile;
         });
 

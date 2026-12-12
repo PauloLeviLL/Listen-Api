@@ -3,6 +3,7 @@ using System.Diagnostics;
 using Listen.Api.Contracts;
 using Listen.Api.Domain;
 using Listen.Api.Infrastructure.Persistence;
+using Listen.Api.Infrastructure.Performance;
 using Listen.Api.Infrastructure.Providers;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Caching.Memory;
@@ -35,14 +36,14 @@ public sealed class RecommendationService(
         {
             await AlbumSeedSemaphore.WaitAsync(ct);
             timer.Stop();
-            logger.LogInformation("Perf.ProviderGate gate=recommendation_album_seed wait_ms={WaitMs:F1} queued={Queued} available={Available}",
-                timer.Elapsed.TotalMilliseconds, queued, AlbumSeedSemaphore.CurrentCount);
+            logger.LogInformation("Perf.ProviderGate correlation_id={CorrelationId} gate=recommendation_album_seed wait_ms={WaitMs:F1} queued={Queued} available={Available}",
+                PerformanceCorrelation.CurrentId, timer.Elapsed.TotalMilliseconds, queued, AlbumSeedSemaphore.CurrentCount);
         }
         catch (OperationCanceledException)
         {
             timer.Stop();
-            logger.LogInformation("Perf.ProviderGate gate=recommendation_album_seed outcome=cancelled wait_ms={WaitMs:F1} queued={Queued}",
-                timer.Elapsed.TotalMilliseconds, queued);
+            logger.LogInformation("Perf.ProviderGate correlation_id={CorrelationId} gate=recommendation_album_seed outcome=cancelled wait_ms={WaitMs:F1} queued={Queued}",
+                PerformanceCorrelation.CurrentId, timer.Elapsed.TotalMilliseconds, queued);
             throw;
         }
         finally
@@ -71,10 +72,10 @@ public sealed class RecommendationService(
         var cacheKey = $"recs:v9:{userId}:v{version}:{baseUrl}";
         if (cache.TryGetValue(cacheKey, out RecommendationsResponse? cached) && cached is not null)
         {
-            logger.LogInformation("Perf.Cache outcome=hit category=recommendations");
+            logger.LogInformation("Perf.Cache correlation_id={CorrelationId} outcome=hit category=recommendations", PerformanceCorrelation.CurrentId);
             return cached;
         }
-        logger.LogInformation("Perf.Cache outcome=miss category=recommendations");
+        logger.LogInformation("Perf.Cache correlation_id={CorrelationId} outcome=miss category=recommendations", PerformanceCorrelation.CurrentId);
 
         var nowUtc = DateTime.UtcNow;
 
