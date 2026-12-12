@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Net;
 using System.Net.Http.Json;
 using System.Text;
@@ -166,18 +167,50 @@ public sealed partial class YouTubeProvider : IDisposable
     private readonly IMemoryCache _cache;
     private readonly IHttpClientFactory? _httpClientFactory;
     private readonly IConfiguration? _configuration;
+    private readonly ILogger<YouTubeProvider>? _logger;
+    private static long _mediaLookupWaiters;
+    private static long _albumResolutionWaiters;
     private readonly YoutubeClient _youtube;
     private readonly ConcurrentDictionary<string, Lazy<Task<object?>>> _inFlight = new(StringComparer.Ordinal);
 
     public YouTubeProvider(
         IMemoryCache cache,
         IHttpClientFactory? httpClientFactory = null,
-        IConfiguration? configuration = null)
+        IConfiguration? configuration = null,
+        ILogger<YouTubeProvider>? logger = null)
     {
         _cache = cache;
         _httpClientFactory = httpClientFactory;
         _configuration = configuration;
+        _logger = logger;
         _youtube = new YoutubeClient(CreateClient("YoutubeExplode"));
+    }
+
+    private async Task WaitForGateAsync(SemaphoreSlim gate, string gateName, CancellationToken ct)
+    {
+        var queued = gateName == "media_lookup"
+            ? Interlocked.Increment(ref _mediaLookupWaiters)
+            : Interlocked.Increment(ref _albumResolutionWaiters);
+        var timer = Stopwatch.StartNew();
+        try
+        {
+            await gate.WaitAsync(ct);
+            timer.Stop();
+            _logger?.LogInformation("Perf.ProviderGate gate={Gate} wait_ms={WaitMs:F1} queued={Queued} available={Available}",
+                gateName, timer.Elapsed.TotalMilliseconds, queued, gate.CurrentCount);
+        }
+        catch (OperationCanceledException)
+        {
+            timer.Stop();
+            _logger?.LogInformation("Perf.ProviderGate gate={Gate} outcome=cancelled wait_ms={WaitMs:F1} queued={Queued}",
+                gateName, timer.Elapsed.TotalMilliseconds, queued);
+            throw;
+        }
+        finally
+        {
+            if (gateName == "media_lookup") Interlocked.Decrement(ref _mediaLookupWaiters);
+            else Interlocked.Decrement(ref _albumResolutionWaiters);
+        }
     }
 
     public void Dispose()
@@ -188,10 +221,12 @@ public sealed partial class YouTubeProvider : IDisposable
     {
         if (_cache.TryGetValue(key, out object? boxedValue) && boxedValue is T typedValue)
         {
+            _logger?.LogDebug("Perf.Cache outcome=hit category={Category}", key.Split(':', 2)[0]);
             value = typedValue;
             return true;
         }
 
+        _logger?.LogDebug("Perf.Cache outcome=miss category={Category}", key.Split(':', 2)[0]);
         value = default;
         return false;
     }
@@ -647,7 +682,7 @@ public sealed partial class YouTubeProvider : IDisposable
             if (TryGetCacheItem<IReadOnlyList<DeezerAlbumInfo>>(cacheKey, out var doubleChecked) && doubleChecked is not null)
                 return doubleChecked;
 
-            await MediaLookupSemaphore.WaitAsync(ct);
+            await WaitForGateAsync(MediaLookupSemaphore, "media_lookup", ct);
             try
             {
                 if (TryGetCacheItem<IReadOnlyList<DeezerAlbumInfo>>(cacheKey, out var innerCached) && innerCached is not null)
@@ -1007,7 +1042,7 @@ public sealed partial class YouTubeProvider : IDisposable
             var resolved = await Task.WhenAll(
                 rankedPlaylists.Select(async item =>
                 {
-                    await AlbumResolutionSemaphore.WaitAsync(ct);
+                    await WaitForGateAsync(AlbumResolutionSemaphore, "album_resolution", ct);
                     try
                     {
                         return await ResolveSingleAlbumCandidateAsync(
@@ -1350,7 +1385,21 @@ public sealed partial class YouTubeProvider : IDisposable
         if (string.IsNullOrWhiteSpace(trimmed))
             return new CatalogSearchOverviewResponse(trimmed, [], [], []);
 
-        var tracksTask = SearchAsync(trimmed, baseUrl, limit: 18, officialOnly: true, ct);
+        return await SearchOverviewAsync(trimmed, baseUrl,
+            () => SearchAsync(trimmed, baseUrl, limit: 18, officialOnly: true, ct), ct);
+    }
+
+    public async Task<CatalogSearchOverviewResponse> SearchOverviewAsync(
+        string query,
+        string baseUrl,
+        Func<Task<IReadOnlyList<YouTubeCatalogTrack>>> tracksFactory,
+        CancellationToken ct = default)
+    {
+        var trimmed = query.Trim();
+        if (string.IsNullOrWhiteSpace(trimmed))
+            return new CatalogSearchOverviewResponse(trimmed, [], [], []);
+
+        var tracksTask = tracksFactory();
         var albumsTask = SearchAlbumsAsync($"{trimmed} album", requiredArtist: null, baseUrl, limit: 16, maxTracksPerAlbum: 40, ct);
 
         await Task.WhenAll(tracksTask, albumsTask);
@@ -1416,7 +1465,7 @@ public sealed partial class YouTubeProvider : IDisposable
                 var resolvedDiscography = await Task.WhenAll(
                     officialDiscography.Take(24).Select(async (dzAlbum, idx) =>
                     {
-                        await AlbumResolutionSemaphore.WaitAsync(ct);
+                        await WaitForGateAsync(AlbumResolutionSemaphore, "album_resolution", ct);
                         try
                         {
                             var tracks = await FetchAlbumTracksFromDeezerAndYouTubeAsync(
@@ -1539,7 +1588,7 @@ public sealed partial class YouTubeProvider : IDisposable
             if (TryGetCacheItem<Dictionary<string, long>>(cacheKey, out var doubleChecked) && doubleChecked is not null)
                 return doubleChecked;
 
-            await MediaLookupSemaphore.WaitAsync(ct);
+            await WaitForGateAsync(MediaLookupSemaphore, "media_lookup", ct);
             try
             {
                 if (TryGetCacheItem<Dictionary<string, long>>(cacheKey, out var innerCached) && innerCached is not null)
@@ -1735,7 +1784,7 @@ public sealed partial class YouTubeProvider : IDisposable
             if (TryGetCacheItem<string>(cacheKey, out var doubleChecked))
                 return doubleChecked;
 
-            await MediaLookupSemaphore.WaitAsync(ct);
+            await WaitForGateAsync(MediaLookupSemaphore, "media_lookup", ct);
             try
             {
                 if (TryGetCacheItem<string>(cacheKey, out var innerCached))
@@ -2053,7 +2102,7 @@ public sealed partial class YouTubeProvider : IDisposable
             if (TryGetCacheItem<ArtistVisualMedia>(cacheKey, out var doubleChecked) && doubleChecked is not null)
                 return doubleChecked;
 
-            await MediaLookupSemaphore.WaitAsync(ct);
+            await WaitForGateAsync(MediaLookupSemaphore, "media_lookup", ct);
             try
             {
                 if (TryGetCacheItem<ArtistVisualMedia>(cacheKey, out var innerCached) && innerCached is not null)

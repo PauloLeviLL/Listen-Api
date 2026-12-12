@@ -1,9 +1,11 @@
 ﻿using System.Net;
 using System.Threading.RateLimiting;
+using System.Diagnostics;
 using Listen.Api.Endpoints;
 using Listen.Api.Infrastructure.Persistence;
 using Listen.Api.Infrastructure.Providers;
 using Listen.Api.Infrastructure.Security;
+using Listen.Api.Infrastructure.Performance;
 using Listen.Api.Services;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.AspNetCore.RateLimiting;
@@ -11,12 +13,16 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.IdentityModel.Tokens;
 
 var builder = WebApplication.CreateBuilder(args);
+var startupTimer = Stopwatch.StartNew();
 
 var jwtConfig = JwtConfiguration.LoadAndValidate(builder.Configuration);
 builder.Services.AddSingleton(jwtConfig);
 
-builder.Services.AddDbContext<ListenDbContext>(options =>
-    options.UseNpgsql(builder.Configuration.GetConnectionString("DefaultConnection")));
+builder.Services.AddSingleton<DatabaseCommandMetricsInterceptor>();
+builder.Services.AddDbContext<ListenDbContext>((services, options) =>
+    options.UseNpgsql(builder.Configuration.GetConnectionString("DefaultConnection"))
+        .AddInterceptors(services.GetRequiredService<DatabaseCommandMetricsInterceptor>()));
+builder.Services.AddTransient<ExternalHttpMetricsHandler>();
 
 builder.Services.AddMemoryCache();
 
@@ -32,7 +38,7 @@ builder.Services.AddHttpClient("Deezer", client =>
 {
     client.Timeout = TimeSpan.FromSeconds(4);
     client.DefaultRequestHeaders.UserAgent.ParseAdd("ListenApi/1.0");
-}).ConfigurePrimaryHttpMessageHandler(CreatePooledHandler);
+}).ConfigurePrimaryHttpMessageHandler(CreatePooledHandler).AddHttpMessageHandler<ExternalHttpMetricsHandler>();
 
 builder.Services.AddHttpClient("MediaLookup", client =>
 {
@@ -40,7 +46,7 @@ builder.Services.AddHttpClient("MediaLookup", client =>
     client.DefaultRequestHeaders.UserAgent.ParseAdd(
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36");
     client.DefaultRequestHeaders.AcceptLanguage.ParseAdd("pt-BR,pt;q=0.9,en;q=0.8");
-}).ConfigurePrimaryHttpMessageHandler(CreatePooledHandler);
+}).ConfigurePrimaryHttpMessageHandler(CreatePooledHandler).AddHttpMessageHandler<ExternalHttpMetricsHandler>();
 
 builder.Services.AddHttpClient("YoutubeExplode", client =>
 {
@@ -48,7 +54,7 @@ builder.Services.AddHttpClient("YoutubeExplode", client =>
     client.DefaultRequestHeaders.UserAgent.ParseAdd(
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36");
     client.DefaultRequestHeaders.AcceptLanguage.ParseAdd("pt-BR,pt;q=0.9,en;q=0.8");
-}).ConfigurePrimaryHttpMessageHandler(CreatePooledHandler);
+}).ConfigurePrimaryHttpMessageHandler(CreatePooledHandler).AddHttpMessageHandler<ExternalHttpMetricsHandler>();
 
 builder.Services.AddSingleton<YouTubeProvider>();
 builder.Services.AddScoped<TrackRankingService>();
@@ -123,17 +129,22 @@ builder.Services.AddCors(options =>
 
 var app = builder.Build();
 
+app.UseMiddleware<ApiPerformanceMiddleware>();
+
 using (var scope = app.Services.CreateScope())
 {
     var db = scope.ServiceProvider.GetRequiredService<ListenDbContext>();
     await db.Database.MigrateAsync();
+    app.Logger.LogInformation("Perf.Startup milestone=database_migration_complete elapsed_ms={ElapsedMs:F1}", startupTimer.Elapsed.TotalMilliseconds);
 }
 
 app.UseCors();
 app.UseRateLimiter();
 app.UseAuthentication();
 app.UseAuthorization();
-var apiGroup = app.MapGroup(string.Empty).RequireRateLimiting("api");
+var apiGroup = app.MapGroup(string.Empty)
+    .RequireRateLimiting("api")
+    .AddEndpointFilter<SerializationMetricsFilter>();
 
 apiGroup.MapGet("/health", () => Results.Ok(new { status = "ok" }));
 apiGroup.MapAuthEndpoints();
@@ -143,4 +154,6 @@ apiGroup.MapPlaylistEndpoints();
 apiGroup.MapRecommendationEndpoints();
 apiGroup.MapPlaybackResolutionEndpoints();
 
+startupTimer.Stop();
+app.Logger.LogInformation("Perf.Startup milestone=ready elapsed_ms={ElapsedMs:F1}", startupTimer.Elapsed.TotalMilliseconds);
 app.Run();

@@ -1,6 +1,7 @@
 using System.Net;
 using System.Security.Claims;
 using System.Text.Json;
+using System.Diagnostics;
 using Listen.Api.Infrastructure.Persistence;
 using Listen.Api.Infrastructure.Providers;
 using Listen.Api.Services;
@@ -23,13 +24,18 @@ public static class CatalogEndpoints
             TrackRankingService ranker,
             CatalogRepositoryService catalogRepo,
             IMemoryCache cache,
+            ILogger logger,
             CancellationToken ct) =>
         {
             var baseUrl = $"{http.Request.Scheme}://{http.Request.Host}";
             var cacheKey = $"catalog:trending:v1:{baseUrl}";
 
             if (cache.TryGetValue(cacheKey, out IReadOnlyList<YouTubeCatalogTrack>? cachedTrending) && cachedTrending is not null)
+            {
+                logger.LogInformation("Perf.Cache outcome=hit category=trending");
                 return Results.Ok(cachedTrending);
+            }
+            logger.LogInformation("Perf.Cache outcome=miss category=trending");
 
             var rawCandidates = await youtube.SearchDetailedAsync(
                 "top hits brasil oficial topic",
@@ -111,6 +117,7 @@ public static class CatalogEndpoints
             YouTubeProvider youtube,
             TrackRankingService ranker,
             CatalogRepositoryService catalogRepo,
+            ILogger logger,
             CancellationToken ct) =>
         {
             var trimmed = (q ?? string.Empty).Trim();
@@ -122,7 +129,11 @@ public static class CatalogEndpoints
             async Task WriteEventAsync(string eventName, object payload, CancellationToken token)
             {
                 if (token.IsCancellationRequested) return;
+                var serializeTimer = Stopwatch.StartNew();
                 var json = JsonSerializer.Serialize(payload, SseJsonOptions);
+                serializeTimer.Stop();
+                logger.LogInformation("Perf.Serialization event={Event} elapsed_ms={ElapsedMs:F1} bytes={Bytes}",
+                    eventName, serializeTimer.Elapsed.TotalMilliseconds, System.Text.Encoding.UTF8.GetByteCount(json));
                 await http.Response.WriteAsync($"event: {eventName}\ndata: {json}\n\n", token);
                 await http.Response.Body.FlushAsync(token);
             }
@@ -254,13 +265,13 @@ public static class CatalogEndpoints
 
             try
             {
-                var overview = await youtube.SearchOverviewAsync(q ?? string.Empty, baseUrl, ct);
-
-                if (!string.IsNullOrWhiteSpace(q) && overview.Tracks.Count > 0)
+                IReadOnlyList<YouTubeSearchCandidate> candidates = [];
+                IReadOnlyList<YouTubeCatalogTrack> tracks = [];
+                var overview = await youtube.SearchOverviewAsync(q ?? string.Empty, baseUrl, async () =>
                 {
-                    var detailedCandidates = await youtube.SearchDetailedAsync(q, baseUrl, limit: 24, officialOnly: true, ct);
-                    var ranked = ranker.RankAndFilter(detailedCandidates, q, includeHighConfidence: true);
-
+                    if (string.IsNullOrWhiteSpace(q)) return tracks;
+                    candidates = await youtube.SearchDetailedAsync(q, baseUrl, limit: 24, officialOnly: true, ct);
+                    var ranked = ranker.RankAndFilter(candidates, q, includeHighConfidence: true);
                     try
                     {
                         await catalogRepo.PersistRankedCandidatesAsync(ranked, ct);
@@ -270,13 +281,11 @@ public static class CatalogEndpoints
                         Console.Error.WriteLine($"[CatalogOverviewPersistError] {ex.Message}");
                     }
 
-                    var filteredTracks = ranked.Count > 0
+                    tracks = ranked.Count > 0
                         ? ranked.Select(r => r.Track).ToList()
-                        : overview.Tracks;
-
-                    return Results.Ok(overview with { Tracks = filteredTracks });
-                }
-
+                        : candidates.Select(candidate => candidate.Track).ToList();
+                    return tracks;
+                }, ct);
                 return Results.Ok(overview);
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)

@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using Listen.Api.Contracts;
 using Listen.Api.Domain;
 using Listen.Api.Infrastructure.Persistence;
@@ -11,7 +12,8 @@ namespace Listen.Api.Services;
 public sealed class RecommendationService(
     ListenDbContext db,
     YouTubeProvider youtube,
-    IMemoryCache cache)
+    IMemoryCache cache,
+    ILogger<RecommendationService> logger)
 {
     private sealed record TrackAffinity(
         string Key,
@@ -23,6 +25,31 @@ public sealed class RecommendationService(
     );
 
     private static readonly SemaphoreSlim AlbumSeedSemaphore = new(4, 4);
+    private static long _albumSeedWaiters;
+
+    private async Task WaitForAlbumSeedGateAsync(CancellationToken ct)
+    {
+        var queued = Interlocked.Increment(ref _albumSeedWaiters);
+        var timer = Stopwatch.StartNew();
+        try
+        {
+            await AlbumSeedSemaphore.WaitAsync(ct);
+            timer.Stop();
+            logger.LogInformation("Perf.ProviderGate gate=recommendation_album_seed wait_ms={WaitMs:F1} queued={Queued} available={Available}",
+                timer.Elapsed.TotalMilliseconds, queued, AlbumSeedSemaphore.CurrentCount);
+        }
+        catch (OperationCanceledException)
+        {
+            timer.Stop();
+            logger.LogInformation("Perf.ProviderGate gate=recommendation_album_seed outcome=cancelled wait_ms={WaitMs:F1} queued={Queued}",
+                timer.Elapsed.TotalMilliseconds, queued);
+            throw;
+        }
+        finally
+        {
+            Interlocked.Decrement(ref _albumSeedWaiters);
+        }
+    }
 
     private static string UserVersionCacheKey(Guid userId) => $"recs:ver:{userId}";
 
@@ -43,7 +70,11 @@ public sealed class RecommendationService(
         var version = GetUserCacheVersion(userId);
         var cacheKey = $"recs:v9:{userId}:v{version}:{baseUrl}";
         if (cache.TryGetValue(cacheKey, out RecommendationsResponse? cached) && cached is not null)
+        {
+            logger.LogInformation("Perf.Cache outcome=hit category=recommendations");
             return cached;
+        }
+        logger.LogInformation("Perf.Cache outcome=miss category=recommendations");
 
         var nowUtc = DateTime.UtcNow;
 
@@ -545,7 +576,7 @@ public sealed class RecommendationService(
             if (!existingKeys.TryAdd(seed.Key, 0))
                 return null;
 
-            await AlbumSeedSemaphore.WaitAsync(ct);
+            await WaitForAlbumSeedGateAsync(ct);
             try
             {
                 var fullAlbum = await youtube.FindAlbumAsync(
