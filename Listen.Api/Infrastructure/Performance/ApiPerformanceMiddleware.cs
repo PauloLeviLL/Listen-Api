@@ -18,7 +18,7 @@ public sealed class ApiPerformanceMiddleware(RequestDelegate next, ILogger<ApiPe
         {
             timer.Stop();
             var remaining = Interlocked.Decrement(ref _activeRequests);
-            var route = context.GetEndpoint()?.Metadata.GetMetadata<Microsoft.AspNetCore.Routing.RouteEndpoint>()?.RoutePattern.RawText
+            var route = (context.GetEndpoint() as Microsoft.AspNetCore.Routing.RouteEndpoint)?.RoutePattern.RawText
                 ?? "unknown";
             logger.LogInformation("Perf.Api method={Method} route={Route} status={Status} total_ms={ElapsedMs:F1} active_at_start={ActiveAtStart} active_after={ActiveAfter}",
                 context.Request.Method, route, context.Response.StatusCode, timer.Elapsed.TotalMilliseconds, active, remaining);
@@ -41,7 +41,7 @@ public sealed class SerializationMetricsFilter(ILogger<SerializationMetricsFilte
             var timer = Stopwatch.StartNew();
             await inner.ExecuteAsync(context);
             timer.Stop();
-            var route = context.GetEndpoint()?.Metadata.GetMetadata<Microsoft.AspNetCore.Routing.RouteEndpoint>()?.RoutePattern.RawText ?? "unknown";
+            var route = (context.GetEndpoint() as Microsoft.AspNetCore.Routing.RouteEndpoint)?.RoutePattern.RawText ?? "unknown";
             logger.LogInformation("Perf.Serialization route={Route} result_write_ms={ElapsedMs:F1} bytes={Bytes}",
                 route, timer.Elapsed.TotalMilliseconds, context.Response.ContentLength ?? -1);
         }

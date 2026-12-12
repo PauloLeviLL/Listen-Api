@@ -24,7 +24,7 @@ public static class CatalogEndpoints
             TrackRankingService ranker,
             CatalogRepositoryService catalogRepo,
             IMemoryCache cache,
-            ILogger logger,
+            ILogger<YouTubeProvider> logger,
             CancellationToken ct) =>
         {
             var baseUrl = $"{http.Request.Scheme}://{http.Request.Host}";
@@ -117,7 +117,7 @@ public static class CatalogEndpoints
             YouTubeProvider youtube,
             TrackRankingService ranker,
             CatalogRepositoryService catalogRepo,
-            ILogger logger,
+            ILogger<YouTubeProvider> logger,
             CancellationToken ct) =>
         {
             var trimmed = (q ?? string.Empty).Trim();
