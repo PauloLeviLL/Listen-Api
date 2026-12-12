@@ -223,15 +223,12 @@ public static class CatalogEndpoints
             {
                 try
                 {
-                    var rawAlbums = await youtube.SearchAlbumsAsync(
-                        $"{trimmed} album",
-                        requiredArtist: null,
+                    var mappedAlbums = await youtube.SearchAlbumMetadataAsync(
+                        trimmed,
                         baseUrl,
                         limit: 12,
-                        maxTracksPerAlbum: 50,
                         ct);
 
-                    var mappedAlbums = YouTubeProvider.MapSearchAlbums(rawAlbums);
                     await SafeEmitAsync("albums", mappedAlbums);
                 }
                 catch (OperationCanceledException) when (ct.IsCancellationRequested)

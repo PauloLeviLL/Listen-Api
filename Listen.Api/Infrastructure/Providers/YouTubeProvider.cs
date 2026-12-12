@@ -1444,6 +1444,180 @@ public sealed partial class YouTubeProvider : IDisposable
             }));
     }
 
+    public async Task<IReadOnlyList<RecommendedAlbumResponse>> SearchAlbumMetadataAsync(
+        string query,
+        string baseUrl,
+        int limit = 12,
+        CancellationToken ct = default)
+    {
+        var cleanQuery = (query ?? string.Empty).Trim();
+        if (string.IsNullOrWhiteSpace(cleanQuery))
+            return [];
+
+        var normQuery = NormalizeCacheKey(cleanQuery);
+        var cacheKey = $"yt:search-albums:v1:{normQuery}:{limit}:{baseUrl}";
+        if (TryGetCacheItem<IReadOnlyList<RecommendedAlbumResponse>>(cacheKey, out var cached) && cached is not null)
+            return cached;
+
+        return await RunSingleFlightAsync(cacheKey, async () =>
+        {
+            if (TryGetCacheItem<IReadOnlyList<RecommendedAlbumResponse>>(cacheKey, out var doubleChecked) && doubleChecked is not null)
+                return doubleChecked;
+
+            var results = new List<RecommendedAlbumResponse>();
+            var seenAlbumKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            // 1. Primary fast metadata lookup via Deezer album search
+            try
+            {
+                using var dzCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                dzCts.CancelAfter(TimeSpan.FromSeconds(4));
+                var gateAcquired = false;
+                try
+                {
+                    await WaitForGateAsync(MediaLookupSemaphore, "media_lookup", dzCts.Token);
+                    gateAcquired = true;
+                    var client = CreateClient("Deezer");
+                    var dzLimit = Math.Clamp(limit * 2, 12, 24);
+                    var json = await client.GetStringAsync(
+                        $"https://api.deezer.com/search/album?q={Uri.EscapeDataString(cleanQuery)}&limit={dzLimit}",
+                        dzCts.Token);
+
+                    using var doc = JsonDocument.Parse(json);
+                    if (doc.RootElement.TryGetProperty("data", out var dataArr) && dataArr.ValueKind == JsonValueKind.Array)
+                    {
+                        foreach (var item in dataArr.EnumerateArray())
+                        {
+                            var albumId = item.TryGetProperty("id", out var idProp) && idProp.TryGetInt64(out var parsedId)
+                                ? parsedId
+                                : 0L;
+                            var rawTitle = item.TryGetProperty("title", out var titleProp) ? titleProp.GetString() ?? string.Empty : string.Empty;
+                            var recordType = item.TryGetProperty("record_type", out var typeProp) ? typeProp.GetString() ?? "album" : "album";
+                            var trackCount = item.TryGetProperty("nb_tracks", out var countProp) && countProp.TryGetInt32(out var parsedCount)
+                                ? parsedCount
+                                : 0;
+                            var cover = item.TryGetProperty("cover_xl", out var xlProp) ? xlProp.GetString()
+                                : item.TryGetProperty("cover_big", out var bigProp) ? bigProp.GetString()
+                                : string.Empty;
+                            var artistName = item.TryGetProperty("artist", out var artistObj)
+                                && artistObj.TryGetProperty("name", out var artistNameProp)
+                                ? artistNameProp.GetString() ?? string.Empty
+                                : string.Empty;
+
+                            if (albumId <= 0 || string.IsNullOrWhiteSpace(rawTitle) || string.IsNullOrWhiteSpace(artistName))
+                                continue;
+                            if (!recordType.Equals("album", StringComparison.OrdinalIgnoreCase)
+                                && !recordType.Equals("ep", StringComparison.OrdinalIgnoreCase))
+                                continue;
+
+                            var cleanTitle = StripAlbumEditionSuffixes(rawTitle.Trim());
+                            if (string.IsNullOrWhiteSpace(cleanTitle))
+                                cleanTitle = rawTitle.Trim();
+
+                            var dedupKey = BuildAlbumDeduplicationKey(artistName, cleanTitle);
+                            if (string.IsNullOrWhiteSpace(dedupKey) || !seenAlbumKeys.Add(dedupKey))
+                                continue;
+
+                            results.Add(new RecommendedAlbumResponse(
+                                $"search-album-deezer-{albumId}",
+                                cleanTitle,
+                                artistName.Trim(),
+                                cover ?? string.Empty,
+                                trackCount,
+                                [],
+                                "deezer",
+                                albumId.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                                TracksLoaded: false));
+
+                            if (results.Count >= limit)
+                                break;
+                        }
+                    }
+                }
+                finally
+                {
+                    if (gateAcquired) MediaLookupSemaphore.Release();
+                }
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                _logger?.LogWarning("Perf.SearchAlbums source=deezer outcome=failed error={ErrorType}", ex.GetType().Name);
+            }
+
+            // 2. Supplement/fallback with YouTube playlist metadata (without resolving 50 tracks upfront)
+            if (results.Count < Math.Min(limit, 6))
+            {
+                try
+                {
+                    using var ytCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                    ytCts.CancelAfter(TimeSpan.FromSeconds(4));
+                    var effectiveQuery = cleanQuery.Contains("album", StringComparison.OrdinalIgnoreCase)
+                        ? cleanQuery
+                        : $"{cleanQuery} album";
+
+                    var rawPlaylists = new List<PlaylistSearchResult>();
+                    await foreach (var pl in _youtube.Search.GetPlaylistsAsync(effectiveQuery).WithCancellation(ytCts.Token))
+                    {
+                        rawPlaylists.Add(pl);
+                        if (rawPlaylists.Count >= 20) break;
+                    }
+
+                    var rankedPlaylists = rawPlaylists
+                        .Select(pl => new
+                        {
+                            Playlist = pl,
+                            Score = ScorePlaylist(pl, string.Empty, cleanQuery, null)
+                        })
+                        .Where(x => x.Score > int.MinValue)
+                        .OrderByDescending(x => x.Score);
+
+                    foreach (var item in rankedPlaylists)
+                    {
+                        if (results.Count >= limit) break;
+                        var pl = item.Playlist;
+                        var cleanAuthor = CleanArtist(pl.Author?.ChannelTitle ?? string.Empty);
+                        if (string.IsNullOrWhiteSpace(cleanAuthor))
+                            cleanAuthor = "Artista";
+                        var cleanTitle = CleanAlbumTitle(pl.Title ?? string.Empty, cleanAuthor);
+                        if (string.IsNullOrWhiteSpace(cleanTitle))
+                            continue;
+
+                        var dedupKey = BuildAlbumDeduplicationKey(cleanAuthor, cleanTitle);
+                        if (string.IsNullOrWhiteSpace(dedupKey) || !seenAlbumKeys.Add(dedupKey))
+                            continue;
+
+                        results.Add(new RecommendedAlbumResponse(
+                            $"search-album-youtube-{pl.Id.Value}",
+                            cleanTitle,
+                            cleanAuthor,
+                            PickBestThumbnailUrl(pl.Thumbnails, pl.Id.Value, preferSquare: true) ?? string.Empty,
+                            0,
+                            [],
+                            "youtube-playlist",
+                            pl.Id.Value,
+                            TracksLoaded: false));
+                    }
+                }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    _logger?.LogWarning("Perf.SearchAlbums source=youtube_playlist outcome=failed error={ErrorType}", ex.GetType().Name);
+                }
+            }
+
+            IReadOnlyList<RecommendedAlbumResponse> finalResults = results;
+            SetCacheItem(cacheKey, finalResults, TimeSpan.FromMinutes(finalResults.Count > 0 ? 15 : 1));
+            return finalResults;
+        });
+    }
+
     public async Task<CatalogSearchOverviewResponse> SearchOverviewAsync(
         string query,
         string baseUrl,
@@ -1468,14 +1642,13 @@ public sealed partial class YouTubeProvider : IDisposable
             return new CatalogSearchOverviewResponse(trimmed, [], [], []);
 
         var tracksTask = tracksFactory();
-        var albumsTask = SearchAlbumsAsync($"{trimmed} album", requiredArtist: null, baseUrl, limit: 16, maxTracksPerAlbum: 40, ct);
+        var albumsTask = SearchAlbumMetadataAsync(trimmed, baseUrl, limit: 12, ct);
 
         await Task.WhenAll(tracksTask, albumsTask);
 
         var tracks = await tracksTask;
-        var rawAlbums = await albumsTask;
+        var albums = await albumsTask;
         var resolvedArtists = await BuildArtistCardsFromTracksAsync(trimmed, tracks, ct);
-        var albums = MapSearchAlbums(rawAlbums);
 
         return new CatalogSearchOverviewResponse(
             trimmed,
@@ -2424,7 +2597,7 @@ public sealed partial class YouTubeProvider : IDisposable
         return results;
     }
 
-    private static bool IsPlausibleArtistName(string? name)
+    internal static bool IsPlausibleArtistName(string? name)
     {
         if (string.IsNullOrWhiteSpace(name))
             return false;

@@ -42,7 +42,7 @@ public sealed class RecommendationService(
     {
         var requestTimer = Stopwatch.StartNew();
         var version = GetUserCacheVersion(userId);
-        var cacheKey = $"recs:v9:{userId}:v{version}:{baseUrl}";
+        var cacheKey = $"recs:v10:{userId}:v{version}:{baseUrl}";
         if (cache.TryGetValue(cacheKey, out RecommendationsResponse? cached) && cached is not null)
         {
             logger.LogInformation("Perf.Cache correlation_id={CorrelationId} outcome=hit category=recommendations albums={AlbumCount}", PerformanceCorrelation.CurrentId, cached.Albums.Count);
@@ -90,10 +90,13 @@ public sealed class RecommendationService(
         {
             var coldSeed = await FetchCandidatePoolAsync(recentSearches, [], baseUrl, ct);
             var coldCombined = MergeAndDeduplicate([.. officialTrending, .. coldSeed]);
-            var coldAlbums = BuildRecommendedAlbums(
+            var coldAlbums = await BuildRecommendedAlbumsWithArtistFallbackAsync(
                 coldCombined,
                 new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase),
-                limit: 12);
+                [],
+                baseUrl,
+                limit: 12,
+                ct);
 
             var coldPayload = new RecommendationsResponse(
                 [
@@ -266,7 +269,13 @@ public sealed class RecommendationService(
             maxPerArtist: 2,
             limit: 12);
 
-        var albums = BuildRecommendedAlbums(allCandidates, albumScores, limit: 12);
+        var albums = await BuildRecommendedAlbumsWithArtistFallbackAsync(
+            allCandidates,
+            albumScores,
+            topArtists,
+            baseUrl,
+            limit: 12,
+            ct);
 
         var payload = new RecommendationsResponse(
             [
@@ -507,6 +516,85 @@ public sealed class RecommendationService(
         }
 
         return selected;
+    }
+
+    private async Task<List<RecommendedAlbumResponse>> BuildRecommendedAlbumsWithArtistFallbackAsync(
+        IReadOnlyList<YouTubeCatalogTrack> tracks,
+        Dictionary<string, double> albumScores,
+        IReadOnlyList<string> topArtists,
+        string baseUrl,
+        int limit,
+        CancellationToken ct)
+    {
+        var albums = BuildRecommendedAlbums(tracks, albumScores, limit);
+        if (albums.Count >= limit)
+            return albums;
+
+        var seenKeys = new HashSet<string>(
+            albums.Select(a => $"{a.Artist.Trim()}::{a.Title.Trim()}"),
+            StringComparer.OrdinalIgnoreCase);
+
+        var seedArtists = topArtists
+            .Concat(tracks.Select(t => t.Artist.Trim()))
+            .Where(a => !string.IsNullOrWhiteSpace(a)
+                        && !a.Equals("Artista", StringComparison.OrdinalIgnoreCase)
+                        && YouTubeProvider.IsPlausibleArtistName(a))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .Take(4)
+            .ToList();
+
+        if (seedArtists.Count == 0)
+            return albums;
+
+        using var fallbackCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        fallbackCts.CancelAfter(TimeSpan.FromSeconds(6));
+
+        var artistDiscographies = await Task.WhenAll(
+            seedArtists.Select(async artist =>
+            {
+                try
+                {
+                    return await youtube.GetArtistAlbumsAsync(artist, baseUrl, fallbackCts.Token);
+                }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    logger.LogWarning(
+                        "Perf.HomeAlbums correlation_id={CorrelationId} outcome=artist_fallback_failed artist={Artist} error={ErrorType}",
+                        PerformanceCorrelation.CurrentId, artist, ex.GetType().Name);
+                    return (IReadOnlyList<RecommendedAlbumResponse>)[];
+                }
+            }));
+
+        const int maxPerArtist = 4;
+        var index = 0;
+        var addedAny = true;
+        while (albums.Count < limit && addedAny && index < maxPerArtist * 2)
+        {
+            addedAny = false;
+            foreach (var discography in artistDiscographies)
+            {
+                if (albums.Count >= limit) break;
+                if (index >= discography.Count) continue;
+                addedAny = true;
+
+                var candidate = discography[index];
+                if (string.IsNullOrWhiteSpace(candidate.Title) || string.IsNullOrWhiteSpace(candidate.Artist))
+                    continue;
+                if (string.IsNullOrWhiteSpace(candidate.SourceProvider) || string.IsNullOrWhiteSpace(candidate.SourceAlbumId))
+                    continue;
+
+                var key = $"{candidate.Artist.Trim()}::{candidate.Title.Trim()}";
+                if (seenKeys.Add(key))
+                    albums.Add(candidate);
+            }
+            index++;
+        }
+
+        return albums;
     }
 
     private static List<RecommendedAlbumResponse> BuildRecommendedAlbums(
