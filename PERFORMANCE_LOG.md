@@ -40,6 +40,14 @@ No representative production server logs, database access, or provider workload 
 
 ## Remaining measurements and risks
 
+## Artist profile pending investigation (2026-12-12)
+
+- Current source starts `/artist/{name}/albums` in `handleOpenArtist` before awaiting `getArtistProfile`; no profile-to-album dependency exists in that click path. Search also prefetches the first artist profile on the SSE artists event, so a DevTools profile request without an albums request can be a search prefetch rather than an opened artist page. Added `request_dispatched`, `prefetch_started`, and service network/cache/in-flight logs to distinguish them.
+- The API profile has a primary YouTube detailed search plus Deezer album metadata, artist media, Deezer popularity, and related-artist work. Several optional stages shared an eight-slot media semaphore whose wait occurred before their internal provider timeout. Added operation-level deadlines covering queue wait and provider call: 15s for primary track search (failure returns an API error), 6s for optional profile enrichments, and 2s for personalized library DB lookup. Optional failures now log and fall back; request cancellation remains propagated. Album route has its own official-channel/metadata stage logs and existing album-gate wait/per-candidate metrics.
+- Logs now include API endpoint/DB/provider durations, provider stage outcomes, single-flight joins/wait durations, response track and album counts, and frontend received/state/rendered counts. No token, user ID, or account data is logged.
+- Real endpoint requests for Radiohead, The Beatles, and Queen could not be run from this workspace: DNS/network access to `listen-api-y1p6.onrender.com` failed (`Este host não é conhecido`) and local API startup lacks `Auth:JwtSecret`. The supplied DevTools evidence only includes response byte sizes and elapsed times, not payload track counts or internal server timings. Therefore the exact slow internal provider stage and the real API-to-render track count sequence remain unmeasured.
+- The artist page regression is source-confirmed: the previous UI rendered a one-track search seed as the entire provisional profile after the full-profile skeleton had been removed. That was removed earlier; current loading state again uses the skeleton, and only complete profile payloads populate artist songs.
+
 ## Artist/home regression follow-up (2026-12-12)
 
 - Added `Perf.ArtistProfile` logs for cache hits and completed profile responses, including top-track, single, album counts, and duration. Added `Perf.HomeAlbums` counts for cache hits and completed recommendation builds. Existing per-album provider failure logs remain in place.

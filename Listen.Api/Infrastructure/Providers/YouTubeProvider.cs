@@ -242,23 +242,50 @@ public sealed partial class YouTubeProvider : IDisposable
 
     private async Task<T> RunSingleFlightAsync<T>(string key, Func<Task<T>> factory)
     {
-        var lazy = _inFlight.GetOrAdd(
-            key,
-            _ => new Lazy<Task<object?>>(async () =>
+        var candidate = new Lazy<Task<object?>>(async () =>
+        {
+            try
             {
-                try
-                {
-                    object? boxed = await factory();
-                    return boxed;
-                }
-                finally
-                {
-                    _inFlight.TryRemove(key, out Lazy<Task<object?>>? _);
-                }
-            }, LazyThreadSafetyMode.ExecutionAndPublication));
+                object? boxed = await factory();
+                return boxed;
+            }
+            finally
+            {
+                _inFlight.TryRemove(key, out Lazy<Task<object?>>? _);
+            }
+        }, LazyThreadSafetyMode.ExecutionAndPublication);
+        var lazy = _inFlight.GetOrAdd(key, candidate);
+        var isJoin = !ReferenceEquals(candidate, lazy);
+        var timer = isJoin ? Stopwatch.StartNew() : null;
+        var isArtistFlight = key.StartsWith("yt:artist-profile:", StringComparison.Ordinal)
+            || key.StartsWith("yt:artist-albums:", StringComparison.Ordinal);
+        var category = string.Join(':', key.Split(':').Take(3));
 
-        object? completed = await lazy.Value;
-        return (T)completed!;
+        if (isJoin && isArtistFlight)
+        {
+            _logger?.LogInformation("Perf.SingleFlight correlation_id={CorrelationId} category={Category} outcome=joined",
+                PerformanceCorrelation.CurrentId, category);
+        }
+
+        try
+        {
+            object? completed = await lazy.Value;
+            if (timer is not null && isArtistFlight)
+            {
+                _logger?.LogInformation("Perf.SingleFlight correlation_id={CorrelationId} category={Category} outcome=completed wait_ms={WaitMs:F1}",
+                    PerformanceCorrelation.CurrentId, category, timer.Elapsed.TotalMilliseconds);
+            }
+            return (T)completed!;
+        }
+        catch
+        {
+            if (timer is not null && isArtistFlight)
+            {
+                _logger?.LogWarning("Perf.SingleFlight correlation_id={CorrelationId} category={Category} outcome=failed wait_ms={WaitMs:F1}",
+                    PerformanceCorrelation.CurrentId, category, timer.Elapsed.TotalMilliseconds);
+            }
+            throw;
+        }
     }
 
     private HttpClient CreateClient(string name)
@@ -659,8 +686,9 @@ public sealed partial class YouTubeProvider : IDisposable
             {
                 throw;
             }
-            catch
+            catch (Exception ex)
             {
+                _logger?.LogWarning("Perf.ArtistChannels outcome=failed artist={Artist} error={ErrorType}", clean, ex.GetType().Name);
             }
 
             var result = new OfficialArtistChannels(mainChannelId, topicChannelId, mainChannelTitle);
@@ -801,9 +829,14 @@ public sealed partial class YouTubeProvider : IDisposable
 
                 return finalDiscography;
             }
-            catch
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
-                return [];
+                throw;
+            }
+            catch (Exception ex)
+            {
+                _logger?.LogWarning("Perf.ArtistDiscography source=deezer outcome=failed error={ErrorType}", ex.GetType().Name);
+                throw;
             }
             finally
             {
@@ -1456,14 +1489,19 @@ public sealed partial class YouTubeProvider : IDisposable
                 && doubleChecked is not null) return doubleChecked;
 
             var totalTimer = Stopwatch.StartNew();
-            var officialChannelsTask = ResolveOfficialArtistChannelsAsync(cleanName, ct);
-            var discographyTask = FetchOfficialDiscographyFromDeezerAsync(cleanName, ct);
+            var officialChannelsTask = RunArtistProfileStageAsync(
+                cleanName, "album_official_channels", token => ResolveOfficialArtistChannelsAsync(cleanName, token),
+                new OfficialArtistChannels(null, null, null), TimeSpan.FromSeconds(10), ct);
+            var discographyTask = RunArtistProfileStageAsync(
+                cleanName, "album_metadata", token => FetchOfficialDiscographyFromDeezerAsync(cleanName, token),
+                (IReadOnlyList<DeezerAlbumInfo>)[], TimeSpan.FromSeconds(6), ct, failOnError: true);
             await Task.WhenAll(officialChannelsTask, discographyTask);
 
             var officialChannels = await officialChannelsTask;
             var officialDiscography = await discographyTask;
             var albums = new List<RecommendedAlbumResponse>();
             var seenArtistAlbums = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var albumResolutionFailures = 0;
 
             var resolvedDiscography = await Task.WhenAll(
                 officialDiscography.Take(24).Select(async (dzAlbum, idx) =>
@@ -1498,6 +1536,7 @@ public sealed partial class YouTubeProvider : IDisposable
                         _logger?.LogWarning(
                             "Perf.AlbumResolution correlation_id={CorrelationId} source=deezer_discography outcome=failed duration_ms={DurationMs:F1} error={ErrorType}",
                             PerformanceCorrelation.CurrentId, albumTimer.Elapsed.TotalMilliseconds, ex.GetType().Name);
+                        Interlocked.Increment(ref albumResolutionFailures);
                         return null;
                     }
                     finally
@@ -1547,6 +1586,7 @@ public sealed partial class YouTubeProvider : IDisposable
                 catch (Exception ex)
                 {
                     fallbackTimer.Stop();
+                    Interlocked.Increment(ref albumResolutionFailures);
                     _logger?.LogWarning(
                         "Perf.artist_discography_fallback_completed correlation_id={CorrelationId} source=youtube outcome=failed duration_ms={DurationMs:F1} error={ErrorType}",
                         PerformanceCorrelation.CurrentId, fallbackTimer.Elapsed.TotalMilliseconds, ex.GetType().Name);
@@ -1554,6 +1594,13 @@ public sealed partial class YouTubeProvider : IDisposable
             }
 
             totalTimer.Stop();
+            if (albums.Count == 0 && albumResolutionFailures > 0)
+            {
+                _logger?.LogError(
+                    "Perf.artist_discography_resolved correlation_id={CorrelationId} outcome=failed failures={FailureCount} duration_ms={DurationMs:F1}",
+                    PerformanceCorrelation.CurrentId, albumResolutionFailures, totalTimer.Elapsed.TotalMilliseconds);
+                throw new InvalidOperationException("Não foi possível resolver a discografia do artista nos provedores disponíveis.");
+            }
             _logger?.LogInformation(
                 "Perf.artist_discography_resolved correlation_id={CorrelationId} duration_ms={DurationMs:F1} albums={AlbumCount}",
                 PerformanceCorrelation.CurrentId, totalTimer.Elapsed.TotalMilliseconds, albums.Count);
@@ -1572,7 +1619,7 @@ public sealed partial class YouTubeProvider : IDisposable
     {
         var profileTimer = Stopwatch.StartNew();
         var cleanName = CleanArtist(artistName).Trim();
-        var cacheKey = $"yt:artist-profile:v35:{NormalizeCacheKey(cleanName)}:{baseUrl}";
+        var cacheKey = $"yt:artist-profile:v36:{NormalizeCacheKey(cleanName)}:{baseUrl}";
 
         if (TryGetCacheItem<ArtistProfileResponse>(cacheKey, out var cached) && cached is not null)
         {
@@ -1597,12 +1644,25 @@ public sealed partial class YouTubeProvider : IDisposable
                 .ToList();
             Task<IReadOnlyList<YouTubeCatalogTrack>> artistSearchTask = trustedSeeds.Count >= 18
                 ? Task.FromResult<IReadOnlyList<YouTubeCatalogTrack>>(trustedSeeds)
-                : SearchAsync(cleanName, baseUrl, limit: 35, officialOnly: true, ct);
+                : RunArtistProfileStageAsync(
+                    cleanName,
+                    "track_search",
+                    token => SearchAsync(cleanName, baseUrl, limit: 35, officialOnly: true, token),
+                    (IReadOnlyList<YouTubeCatalogTrack>)[],
+                    TimeSpan.FromSeconds(15),
+                    ct,
+                    failOnError: true);
             // The profile response must not wait for album track resolution. The client
             // loads albums independently through /artist/{name}/albums.
-            var discographyTask = FetchOfficialDiscographyFromDeezerAsync(cleanName, ct);
-            var mediaTask = ResolveArtistMediaAsync(cleanName, ct);
-            var popularityTask = ResolveDeezerTopTracksPopularityAsync(cleanName, ct);
+            var discographyTask = RunArtistProfileStageAsync(
+                cleanName, "album_metadata", token => FetchOfficialDiscographyFromDeezerAsync(cleanName, token),
+                (IReadOnlyList<DeezerAlbumInfo>)[], TimeSpan.FromSeconds(6), ct);
+            var mediaTask = RunArtistProfileStageAsync(
+                cleanName, "artist_media", token => ResolveArtistMediaAsync(cleanName, token),
+                new ArtistVisualMedia(null, null), TimeSpan.FromSeconds(6), ct);
+            var popularityTask = RunArtistProfileStageAsync(
+                cleanName, "popularity", token => ResolveDeezerTopTracksPopularityAsync(cleanName, token),
+                new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase), TimeSpan.FromSeconds(6), ct);
 
             await Task.WhenAll(artistSearchTask, discographyTask, mediaTask, popularityTask);
 
@@ -1612,6 +1672,7 @@ public sealed partial class YouTubeProvider : IDisposable
             var media = await mediaTask;
             var popularityMap = await popularityTask;
 
+            var trackBuildTimer = Stopwatch.StartNew();
             var mergedOwnTracks = MergeAndDeduplicateTracks(
                 generalQueryTracks.Where(t => IsSameArtist(t.Artist, cleanName)));
 
@@ -1642,8 +1703,15 @@ public sealed partial class YouTubeProvider : IDisposable
                     popularityMap)
                 .Take(8)
                 .ToList();
+            trackBuildTimer.Stop();
+            _logger?.LogInformation(
+                "Perf.ArtistProfileTracks correlation_id={CorrelationId} artist={Artist} search_tracks={SearchTrackCount} matched_tracks={MatchedTrackCount} top_tracks={TopTrackCount} singles={SingleCount} album_metadata={AlbumMetadataCount} filter_ms={FilterDurationMs:F1}",
+                PerformanceCorrelation.CurrentId, cleanName, generalQueryTracks.Count, mergedOwnTracks.Count,
+                orderedTopTracks.Count, singles.Count, albumMetadata.Count, trackBuildTimer.Elapsed.TotalMilliseconds);
 
-            var resolvedRelated = await ResolveRelatedArtistsAsync(cleanName, mergedOwnTracks, ct);
+            var resolvedRelated = await RunArtistProfileStageAsync(
+                cleanName, "related_artists", token => ResolveRelatedArtistsAsync(cleanName, mergedOwnTracks, token),
+                (IReadOnlyList<ArtistCardDto>)[], TimeSpan.FromSeconds(6), ct);
 
             var avatarFallback = orderedTopTracks.FirstOrDefault()?.ArtworkUrl
                 ?? albums.FirstOrDefault()?.ArtworkUrl
@@ -1673,6 +1741,55 @@ public sealed partial class YouTubeProvider : IDisposable
             PerformanceCorrelation.CurrentId, cleanName, baseProfile.TopTracks.Count, baseProfile.Singles.Count,
             baseProfile.Albums.Count, profileTimer.Elapsed.TotalMilliseconds);
         return baseProfile with { LibraryTracks = libraryTracks };
+    }
+
+    private async Task<T> RunArtistProfileStageAsync<T>(
+        string artistName,
+        string stage,
+        Func<CancellationToken, Task<T>> operation,
+        T fallback,
+        TimeSpan timeout,
+        CancellationToken requestToken,
+        bool failOnError = false)
+    {
+        using var stageCts = CancellationTokenSource.CreateLinkedTokenSource(requestToken);
+        stageCts.CancelAfter(timeout);
+        var timer = Stopwatch.StartNew();
+        try
+        {
+            var result = await operation(stageCts.Token).WaitAsync(stageCts.Token);
+            timer.Stop();
+            _logger?.LogInformation(
+                "Perf.ArtistProfileStage correlation_id={CorrelationId} artist={Artist} stage={Stage} outcome=completed duration_ms={DurationMs:F1}",
+                PerformanceCorrelation.CurrentId, artistName, stage, timer.Elapsed.TotalMilliseconds);
+            return result;
+        }
+        catch (OperationCanceledException) when (requestToken.IsCancellationRequested)
+        {
+            timer.Stop();
+            _logger?.LogInformation(
+                "Perf.ArtistProfileStage correlation_id={CorrelationId} artist={Artist} stage={Stage} outcome=request_cancelled duration_ms={DurationMs:F1}",
+                PerformanceCorrelation.CurrentId, artistName, stage, timer.Elapsed.TotalMilliseconds);
+            throw;
+        }
+        catch (OperationCanceledException ex)
+        {
+            timer.Stop();
+            _logger?.LogWarning(
+                "Perf.ArtistProfileStage correlation_id={CorrelationId} artist={Artist} stage={Stage} outcome=timeout duration_ms={DurationMs:F1} error={ErrorType}",
+                PerformanceCorrelation.CurrentId, artistName, stage, timer.Elapsed.TotalMilliseconds, ex.GetType().Name);
+            if (failOnError) throw new TimeoutException($"Artist profile stage '{stage}' timed out.", ex);
+            return fallback;
+        }
+        catch (Exception ex)
+        {
+            timer.Stop();
+            _logger?.LogWarning(
+                "Perf.ArtistProfileStage correlation_id={CorrelationId} artist={Artist} stage={Stage} outcome=failed duration_ms={DurationMs:F1} error={ErrorType}",
+                PerformanceCorrelation.CurrentId, artistName, stage, timer.Elapsed.TotalMilliseconds, ex.GetType().Name);
+            if (failOnError) throw;
+            return fallback;
+        }
     }
 
     private async Task<Dictionary<string, long>> ResolveDeezerTopTracksPopularityAsync(
@@ -1752,8 +1869,13 @@ public sealed partial class YouTubeProvider : IDisposable
 
                 return result;
             }
-            catch
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                _logger?.LogWarning("Perf.ArtistPopularity outcome=failed error={ErrorType}", ex.GetType().Name);
                 return result;
             }
             finally
@@ -1981,8 +2103,13 @@ public sealed partial class YouTubeProvider : IDisposable
                 }
             }
         }
-        catch
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            _logger?.LogWarning("Perf.ArtistRelated outcome=failed error={ErrorType}", ex.GetType().Name);
         }
 
         var collabCandidates = new List<(string Name, string Norm, string FallbackArt)>();
@@ -2335,6 +2462,7 @@ public sealed partial class YouTubeProvider : IDisposable
             }
             catch (OperationCanceledException) when (!ct.IsCancellationRequested)
             {
+                _logger?.LogWarning("Perf.ArtistMedia outcome=provider_timeout artist={Artist}", clean);
                 var fallback = new ArtistVisualMedia(null, null);
                 SetCacheItem(cacheKey, fallback, TimeSpan.FromMinutes(10));
                 return fallback;

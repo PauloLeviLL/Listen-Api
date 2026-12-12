@@ -314,23 +314,31 @@ public static class CatalogEndpoints
         });
 
         group.MapGet("/artist/{name}", async (
-            string name, HttpContext http, ListenDbContext db, YouTubeProvider youtube, CancellationToken ct) =>
-            await HandleArtistProfileAsync(name, [], http, db, youtube, ct));
+            string name, HttpContext http, ListenDbContext db, YouTubeProvider youtube,
+            ILogger<YouTubeProvider> logger, CancellationToken ct) =>
+            await HandleArtistProfileAsync(name, [], http, db, youtube, logger, ct));
 
         group.MapPost("/artist/{name}", async (
             string name, ArtistProfileSeedRequest request, HttpContext http, ListenDbContext db,
-            YouTubeProvider youtube, CancellationToken ct) =>
-            await HandleArtistProfileAsync(name, request.Tracks ?? [], http, db, youtube, ct));
+            YouTubeProvider youtube, ILogger<YouTubeProvider> logger, CancellationToken ct) =>
+            await HandleArtistProfileAsync(name, request.Tracks ?? [], http, db, youtube, logger, ct));
 
         group.MapGet("/artist/{name}/albums", async (
-            string name, HttpContext http, YouTubeProvider youtube, CancellationToken ct) =>
+            string name, HttpContext http, YouTubeProvider youtube, ILogger<YouTubeProvider> logger, CancellationToken ct) =>
         {
+            var timer = Stopwatch.StartNew();
             var cleanName = Uri.UnescapeDataString(name ?? string.Empty).Trim();
             if (string.IsNullOrWhiteSpace(cleanName))
                 return Results.BadRequest(new { message = "Nome do artista obrigatório." });
 
+            logger.LogInformation("Perf.ArtistAlbumsEndpoint correlation_id={CorrelationId} outcome=request_started artist={Artist}",
+                PerformanceCorrelation.CurrentId, cleanName);
             var baseUrl = $"{http.Request.Scheme}://{http.Request.Host}";
             var albums = await youtube.GetArtistAlbumsAsync(cleanName, baseUrl, ct);
+            timer.Stop();
+            logger.LogInformation("Perf.ArtistAlbumsEndpoint correlation_id={CorrelationId} outcome=completed artist={Artist} albums={AlbumCount} tracks={TrackCount} duration_ms={DurationMs:F1}",
+                PerformanceCorrelation.CurrentId, cleanName, albums.Count,
+                albums.Sum(album => album.Tracks.Count), timer.Elapsed.TotalMilliseconds);
             return Results.Ok(albums);
         });
 
@@ -457,34 +465,59 @@ public static class CatalogEndpoints
         HttpContext http,
         ListenDbContext db,
         YouTubeProvider youtube,
+        ILogger<YouTubeProvider> logger,
         CancellationToken ct)
     {
+        var timer = Stopwatch.StartNew();
         var decodedName = Uri.UnescapeDataString(name ?? string.Empty).Trim();
         if (string.IsNullOrWhiteSpace(decodedName))
             return Results.BadRequest(new { message = "Nome do artista obrigatório." });
 
         var baseUrl = $"{http.Request.Scheme}://{http.Request.Host}";
-        var libraryTracks = new List<YouTubeCatalogTrack>();
         var sub = http.User.FindFirstValue(ClaimTypes.NameIdentifier)
                   ?? http.User.FindFirstValue("sub");
 
-        if (Guid.TryParse(sub, out var userId))
+        async Task<List<YouTubeCatalogTrack>> LoadLibraryTracksAsync()
         {
-            var signals = await db.UserTrackSignals
-                .AsNoTracking()
-                .Where(s => s.UserId == userId
-                            && (s.IsLiked || s.PlayCount > 0)
-                            && EF.Functions.ILike(s.Artist, $"%{decodedName}%"))
-                .OrderByDescending(s => s.IsLiked)
-                .ThenByDescending(s => s.PlayCount)
-                .Take(8)
-                .ToListAsync(ct);
-
-            libraryTracks = signals.Select(s => new YouTubeCatalogTrack(
-                s.Provider, s.ExternalId, s.Title, s.Artist, s.Album, s.DurationSeconds,
-                s.ArtworkUrl ?? string.Empty, $"{baseUrl}/api/catalog/stream/{s.ExternalId}"
-            )).ToList();
+            if (!Guid.TryParse(sub, out var userId)) return [];
+            using var dbCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            dbCts.CancelAfter(TimeSpan.FromSeconds(2));
+            var dbTimer = Stopwatch.StartNew();
+            try
+            {
+                var signals = await db.UserTrackSignals
+                    .AsNoTracking()
+                    .Where(s => s.UserId == userId
+                                && (s.IsLiked || s.PlayCount > 0)
+                                && EF.Functions.ILike(s.Artist, $"%{decodedName}%"))
+                    .OrderByDescending(s => s.IsLiked)
+                    .ThenByDescending(s => s.PlayCount)
+                    .Take(8)
+                    .ToListAsync(dbCts.Token);
+                dbTimer.Stop();
+                logger.LogInformation("Perf.ArtistProfileEndpoint correlation_id={CorrelationId} stage=library_db outcome=completed artist={Artist} tracks={TrackCount} duration_ms={DurationMs:F1}",
+                    PerformanceCorrelation.CurrentId, decodedName, signals.Count, dbTimer.Elapsed.TotalMilliseconds);
+                return signals.Select(s => new YouTubeCatalogTrack(
+                    s.Provider, s.ExternalId, s.Title, s.Artist, s.Album, s.DurationSeconds,
+                    s.ArtworkUrl ?? string.Empty, $"{baseUrl}/api/catalog/stream/{s.ExternalId}"
+                )).ToList();
+            }
+            catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+            {
+                dbTimer.Stop();
+                logger.LogWarning("Perf.ArtistProfileEndpoint correlation_id={CorrelationId} stage=library_db outcome=timeout artist={Artist} duration_ms={DurationMs:F1}",
+                    PerformanceCorrelation.CurrentId, decodedName, dbTimer.Elapsed.TotalMilliseconds);
+                return [];
+            }
+            catch (Exception ex)
+            {
+                dbTimer.Stop();
+                logger.LogWarning("Perf.ArtistProfileEndpoint correlation_id={CorrelationId} stage=library_db outcome=failed artist={Artist} error={ErrorType} duration_ms={DurationMs:F1}",
+                    PerformanceCorrelation.CurrentId, decodedName, ex.GetType().Name, dbTimer.Elapsed.TotalMilliseconds);
+                return [];
+            }
         }
+        var libraryTask = LoadLibraryTracksAsync();
 
         var trustedSeedTracks = seedTracks
             .Where(track => string.Equals(track.Provider, "youtube", StringComparison.OrdinalIgnoreCase)
@@ -497,7 +530,16 @@ public static class CatalogEndpoints
             .Select(track => track with { StreamUrl = $"{baseUrl}/api/catalog/stream/{track.ExternalId}" })
             .ToList();
 
-        var profile = await youtube.GetArtistProfileAsync(decodedName, libraryTracks, baseUrl, ct, trustedSeedTracks);
+        logger.LogInformation("Perf.ArtistProfileEndpoint correlation_id={CorrelationId} outcome=provider_started artist={Artist} seeds={SeedCount}",
+            PerformanceCorrelation.CurrentId, decodedName, trustedSeedTracks.Count);
+        var profileTask = youtube.GetArtistProfileAsync(decodedName, [], baseUrl, ct, trustedSeedTracks);
+        await Task.WhenAll(profileTask, libraryTask);
+        var libraryTracks = await libraryTask;
+        var profile = (await profileTask) with { LibraryTracks = libraryTracks };
+        timer.Stop();
+        logger.LogInformation("Perf.ArtistProfileEndpoint correlation_id={CorrelationId} outcome=completed artist={Artist} tracks={TrackCount} singles={SingleCount} albums={AlbumCount} duration_ms={DurationMs:F1}",
+            PerformanceCorrelation.CurrentId, decodedName, profile.TopTracks.Count, profile.Singles.Count,
+            profile.Albums.Count, timer.Elapsed.TotalMilliseconds);
         return Results.Ok(profile);
     }
 }
