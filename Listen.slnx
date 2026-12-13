@@ -1,3 +1,4 @@
 <Solution>
   <Project Path="Listen.Api/Listen.Api.csproj" />
+  <Project Path="Listen.Api.Tests/Listen.Api.Tests.csproj" />
 </Solution>
