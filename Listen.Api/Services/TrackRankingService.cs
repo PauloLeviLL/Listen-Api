@@ -241,11 +241,27 @@ public sealed partial class TrackRankingService
 
             if (queryTokens.Length > 0)
             {
-                var matchedCount = queryTokens.Count(tok =>
-                    ContainsTerm(normTitle, tok) || ContainsTerm(normArtist, tok));
+                var matchedCount = 0;
+                var fuzzyBonus = 0;
+                foreach (var tok in queryTokens)
+                {
+                    if (ContainsTerm(normTitle, tok) || ContainsTerm(normArtist, tok))
+                    {
+                        matchedCount++;
+                        authScore += 15;
+                    }
+                    else if (tok.Length >= 3 &&
+                             (FuzzyTokenMatch(normTitle, tok) || FuzzyTokenMatch(normArtist, tok)))
+                    {
+                        matchedCount++;
+                        if (fuzzyBonus < 12) { authScore += 4; fuzzyBonus += 4; }
+                    }
+                }
                 matchesQuery = matchedCount > 0;
-                authScore += matchedCount * 15;
             }
+
+            if (queryTokens.Length == 0)
+                matchesQuery = false;
         }
 
         if (!matchesQuery)
@@ -262,6 +278,58 @@ public sealed partial class TrackRankingService
             return (OfficialTrustLevel.HighConfidence, authScore, popularityScore);
 
         return (OfficialTrustLevel.Rejected, authScore, popularityScore);
+    }
+
+    private static bool FuzzyTokenMatch(string haystack, string token)
+    {
+        if (string.IsNullOrWhiteSpace(haystack) || string.IsNullOrWhiteSpace(token))
+            return false;
+
+        if (token.Length < 3)
+            return false;
+
+        var threshold = token.Length <= 4 ? 1 : 2;
+
+        foreach (var word in haystack.Split(' ', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            if (word.Length == 0)
+                continue;
+
+            if (LevenshteinDistance(word, token) <= threshold)
+                return true;
+        }
+
+        return false;
+    }
+
+    private static int LevenshteinDistance(string a, string b)
+    {
+        if (string.IsNullOrEmpty(a))
+            return b?.Length ?? 0;
+        if (string.IsNullOrEmpty(b))
+            return a.Length;
+
+        var previous = new int[b.Length + 1];
+        var current = new int[b.Length + 1];
+
+        for (var j = 0; j <= b.Length; j++)
+            previous[j] = j;
+
+        for (var i = 1; i <= a.Length; i++)
+        {
+            current[0] = i;
+            for (var j = 1; j <= b.Length; j++)
+            {
+                var cost = a[i - 1] == b[j - 1] ? 0 : 1;
+                current[j] = Math.Min(
+                    Math.Min(current[j - 1] + 1, previous[j] + 1),
+                    previous[j - 1] + cost);
+            }
+
+            (previous, current) = (current, previous);
+        }
+
+        return previous[b.Length];
     }
 
     private static bool ContainsTerm(string haystack, string needle)
