@@ -15,9 +15,13 @@ FROM mcr.microsoft.com/dotnet/aspnet:11.0 AS final
 WORKDIR /app
 EXPOSE 8080
 
-# yt-dlp (fallback de resolução de stream) e ffmpeg (pós-processamento do yt-dlp)
+# ffmpeg (conversão para MP3 192 kbps) + yt-dlp oficial pinado com checksum
+# (o pacote apt do Debian fica defasado e é recusado pelo YouTube rapidamente).
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends yt-dlp ffmpeg \
+    && apt-get install -y --no-install-recommends ffmpeg curl ca-certificates \
+    && curl -fsSL -o /usr/local/bin/yt-dlp "https://github.com/yt-dlp/yt-dlp/releases/download/2026.12.12/yt-dlp_linux" \
+    && echo "57fb976d662123be366065e364f0f4a8924007c2988c7b1ca3b309201333cc7a  /usr/local/bin/yt-dlp" | sha256sum -c - \
+    && chmod +x /usr/local/bin/yt-dlp \
     && rm -rf /var/lib/apt/lists/*
 
 ENV ASPNETCORE_URLS=http://+:8080

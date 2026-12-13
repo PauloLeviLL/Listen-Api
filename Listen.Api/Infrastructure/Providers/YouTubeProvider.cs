@@ -2429,8 +2429,13 @@ public sealed partial class YouTubeProvider : IDisposable
         }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested)
         {
-            try { proc?.Kill(entireProcessTree: true); } catch { /* processo já encerrado */ }
+            KillProcessQuietly(proc);
             Console.Error.WriteLine($"[YtDlpStreamTimeout:{videoId}]");
+        }
+        catch (OperationCanceledException)
+        {
+            KillProcessQuietly(proc);
+            Console.Error.WriteLine($"[YtDlpStreamCancelled:{videoId}]");
         }
         catch (Exception ex) when (ex is Win32Exception or FileNotFoundException)
         {
@@ -2439,6 +2444,7 @@ public sealed partial class YouTubeProvider : IDisposable
         }
         catch (Exception ex)
         {
+            KillProcessQuietly(proc);
             Console.Error.WriteLine($"[YtDlpStreamError:{videoId}] {ex.Message}");
         }
         finally
@@ -2447,6 +2453,248 @@ public sealed partial class YouTubeProvider : IDisposable
         }
 
         return null;
+    }
+
+    private static readonly Regex PlayerClientPattern = new("^[A-Za-z0-9_,-]+$", RegexOptions.Compiled);
+
+    private static void KillProcessQuietly(Process? proc)
+    {
+        try
+        {
+            if (proc is { HasExited: false })
+                proc.Kill(entireProcessTree: true);
+        }
+        catch
+        {
+            // Processo já encerrado ou sem permissão: nada a fazer.
+        }
+    }
+
+    // Aceita apenas clientes conhecidos (letras, dígitos, '_' ',' '-'), sem
+    // espaços ou caracteres de shell. Valor inválido é ignorado (retorna null).
+    internal static string? SanitizePlayerClient(string? raw)
+    {
+        var trimmed = raw?.Trim();
+        return !string.IsNullOrWhiteSpace(trimmed) && PlayerClientPattern.IsMatch(trimmed)
+            ? trimmed
+            : null;
+    }
+
+    // MP3 válido começa com tag ID3 ou frame sync MPEG (0xFF seguido de 3 bits 1).
+    // Qualquer outra coisa (HTML, JSON de erro, página de bloqueio) é rejeitada.
+    internal static bool IsMp3Header(ReadOnlySpan<byte> header)
+    {
+        if (header.Length >= 3 && header[0] == (byte)'I' && header[1] == (byte)'D' && header[2] == (byte)'3')
+            return true;
+
+        return header.Length >= 2 && header[0] == 0xFF && (header[1] & 0xE0) == 0xE0;
+    }
+
+    private static async Task<bool> IsValidMp3FileAsync(string path, CancellationToken ct)
+    {
+        try
+        {
+            var info = new FileInfo(path);
+            if (!info.Exists || info.Length < 1024)
+                return false;
+
+            var buffer = new byte[3];
+            await using var stream = File.OpenRead(path);
+            var read = await stream.ReadAsync(buffer.AsMemory(0, 3), ct);
+            return IsMp3Header(buffer.AsSpan(0, read));
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static string? SanitizeFileStem(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value))
+            return null;
+
+        var chars = value.Trim().Where(c =>
+            (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-').ToArray();
+        return chars.Length == 0 ? null : new string(chars);
+    }
+
+    private string ResolveYtDlpBinaryPath()
+    {
+        var configured = _configuration?["YtDlp:BinaryPath"];
+        if (!string.IsNullOrWhiteSpace(configured))
+            return configured;
+
+        var fromEnv = Environment.GetEnvironmentVariable("YTDLP_BINARY");
+        return !string.IsNullOrWhiteSpace(fromEnv) ? fromEnv : "yt-dlp";
+    }
+
+    private string? ResolveYtDlpCookiesFilePath()
+    {
+        var configured = _configuration?["YtDlp:CookiesFilePath"];
+        if (string.IsNullOrWhiteSpace(configured))
+            configured = Environment.GetEnvironmentVariable("YTDLP_COOKIES_FILE");
+
+        if (string.IsNullOrWhiteSpace(configured))
+            return null;
+
+        // Cookies só são usados se o arquivo existir no ambiente (segredo nunca
+        // versionado); caminho configurado mas ausente apenas desabilita o recurso.
+        if (!File.Exists(configured))
+        {
+            Console.Error.WriteLine("[YtDlpCookiesMissing] Arquivo de cookies configurado não encontrado; seguindo sem cookies.");
+            return null;
+        }
+
+        return configured;
+    }
+
+    private int ResolveYtDlpDownloadTimeoutSeconds()
+    {
+        if (int.TryParse(_configuration?["YtDlp:DownloadTimeoutSeconds"], out var parsed))
+            return Math.Clamp(parsed, 10, 600);
+
+        return 90;
+    }
+
+    // Extrai o áudio (bestaudio/best) e converte para MP3 192 kbps via FFmpeg
+    // (yt-dlp -x), para downloads offline. O arquivo fica em cache em disco por
+    // videoId no diretório de trabalho. Retorna null quando o binário não existe
+    // ou a conversão falha — o chamador faz fallback para o proxy de stream.
+    //
+    // Configuração opcional (sem segredos no código):
+    //   YtDlp:BinaryPath           (default: env YTDLP_BINARY ou "yt-dlp")
+    //   YtDlp:CookiesFilePath      (default: env YTDLP_COOKIES_FILE)
+    //   YtDlp:PlayerClient         (ex.: "android,web")
+    //   YtDlp:DownloadTimeoutSeconds (default 90)
+    //   YtDlp:WorkDirectory        (default: <temp>/listen-audio)
+    public async Task<string?> TryExtractConvertedMp3Async(string videoId, CancellationToken ct)
+    {
+        var cleanId = SanitizeFileStem(videoId);
+        if (string.IsNullOrWhiteSpace(cleanId))
+            return null;
+
+        var workDir = _configuration?["YtDlp:WorkDirectory"];
+        if (string.IsNullOrWhiteSpace(workDir))
+            workDir = Path.Combine(Path.GetTempPath(), "listen-audio");
+        Directory.CreateDirectory(workDir);
+
+        var targetPath = Path.Combine(workDir, $"{cleanId}.mp3");
+        if (await IsValidMp3FileAsync(targetPath, ct))
+            return targetPath;
+
+        return await RunSingleFlightAsync<string?>($"yt:mp3:{cleanId}", async () =>
+        {
+            if (await IsValidMp3FileAsync(targetPath, ct))
+                return targetPath;
+
+            Process? proc = null;
+            try
+            {
+                using var procCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                procCts.CancelAfter(TimeSpan.FromSeconds(ResolveYtDlpDownloadTimeoutSeconds()));
+
+                var psi = new ProcessStartInfo
+                {
+                    FileName = ResolveYtDlpBinaryPath(),
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                    UseShellExecute = false,
+                    CreateNoWindow = true
+                };
+                psi.ArgumentList.Add("--no-warnings");
+                psi.ArgumentList.Add("--no-playlist");
+                psi.ArgumentList.Add("--no-progress");
+                psi.ArgumentList.Add("-f");
+                psi.ArgumentList.Add("bestaudio/best");
+                psi.ArgumentList.Add("-x");
+                psi.ArgumentList.Add("--audio-format");
+                psi.ArgumentList.Add("mp3");
+                psi.ArgumentList.Add("--audio-quality");
+                psi.ArgumentList.Add("192K");
+                psi.ArgumentList.Add("--retries");
+                psi.ArgumentList.Add("2");
+                psi.ArgumentList.Add("--socket-timeout");
+                psi.ArgumentList.Add("15");
+                psi.ArgumentList.Add("-o");
+                psi.ArgumentList.Add(Path.Combine(workDir, $"{cleanId}.%(ext)s"));
+
+                var cookiesPath = ResolveYtDlpCookiesFilePath();
+                if (!string.IsNullOrWhiteSpace(cookiesPath))
+                {
+                    psi.ArgumentList.Add("--cookies");
+                    psi.ArgumentList.Add(cookiesPath);
+                }
+
+                var playerClient = SanitizePlayerClient(_configuration?["YtDlp:PlayerClient"]);
+                if (!string.IsNullOrWhiteSpace(playerClient))
+                {
+                    psi.ArgumentList.Add("--extractor-args");
+                    psi.ArgumentList.Add($"youtube:player_client={playerClient}");
+                }
+
+                psi.ArgumentList.Add($"https://www.youtube.com/watch?v={Uri.EscapeDataString(videoId)}");
+
+                proc = Process.Start(psi);
+                if (proc is null)
+                    return null;
+
+                var stdoutTask = proc.StandardOutput.ReadToEndAsync(procCts.Token);
+                var stderrTask = proc.StandardError.ReadToEndAsync(procCts.Token);
+
+                await proc.WaitForExitAsync(procCts.Token);
+                var stdout = (await stdoutTask).Trim();
+                var stderr = (await stderrTask).Trim();
+
+                if (proc.ExitCode == 0 && await IsValidMp3FileAsync(targetPath, ct))
+                {
+                    _logger?.LogInformation("YtDlpMp3Converted video_id={VideoId} bytes={Bytes}", cleanId, new FileInfo(targetPath).Length);
+                    return targetPath;
+                }
+
+                // stdout drenado acima apenas para evitar deadlock de pipe (--no-progress).
+                _ = stdout;
+
+                var stderrExcerpt = stderr.Length > 2000 ? stderr[..2000] : stderr;
+                Console.Error.WriteLine($"[YtDlpMp3Error:{cleanId}] exit={proc.ExitCode} {stderrExcerpt}");
+            }
+            catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+            {
+                KillProcessQuietly(proc);
+                Console.Error.WriteLine($"[YtDlpMp3Timeout:{cleanId}]");
+            }
+            catch (OperationCanceledException)
+            {
+                KillProcessQuietly(proc);
+                Console.Error.WriteLine($"[YtDlpMp3Cancelled:{cleanId}]");
+            }
+            catch (Exception ex) when (ex is Win32Exception or FileNotFoundException)
+            {
+                Console.Error.WriteLine($"[YtDlpUnavailable:{cleanId}] {ex.Message}");
+            }
+            catch (Exception ex)
+            {
+                KillProcessQuietly(proc);
+                Console.Error.WriteLine($"[YtDlpMp3Error:{cleanId}] {ex.Message}");
+            }
+            finally
+            {
+                proc?.Dispose();
+            }
+
+            // Não deixar arquivo parcial/inválido no cache em disco.
+            try
+            {
+                if (File.Exists(targetPath) && !await IsValidMp3FileAsync(targetPath, CancellationToken.None))
+                    File.Delete(targetPath);
+            }
+            catch
+            {
+                // Limpeza best-effort.
+            }
+
+            return null;
+        });
     }
 
     public async Task<string?> GetAudioStreamUrlAsync(string videoId, CancellationToken ct = default)

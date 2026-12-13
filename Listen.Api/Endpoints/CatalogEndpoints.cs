@@ -429,6 +429,19 @@ public static class CatalogEndpoints
                     || string.Equals(download, "true", StringComparison.OrdinalIgnoreCase)
                     || string.Equals(download, "yes", StringComparison.OrdinalIgnoreCase));
 
+            // Download offline: prefere MP3 192 kbps convertido (yt-dlp + FFmpeg).
+            // Qualquer falha aqui cai para o fluxo atual de proxy/redirect abaixo,
+            // sem afetar a reprodução (sem download=1 o comportamento é o mesmo).
+            if (isDownload)
+            {
+                var mp3Path = await youtube.TryExtractConvertedMp3Async(cleanId, ct);
+                if (!string.IsNullOrWhiteSpace(mp3Path) && File.Exists(mp3Path))
+                {
+                    http.Response.Headers.AccessControlExposeHeaders = "Content-Disposition, Content-Length, Content-Type";
+                    return Results.File(mp3Path, contentType: "audio/mpeg", fileDownloadName: $"{cleanId}.mp3", enableRangeProcessing: false);
+                }
+            }
+
             var streamUrl = await youtube.GetAudioStreamUrlAsync(cleanId, ct);
             if (string.IsNullOrWhiteSpace(streamUrl))
             {
