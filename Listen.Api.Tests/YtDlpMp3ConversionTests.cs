@@ -52,6 +52,39 @@ public class YtDlpMp3ConversionTests
         Assert.Equal(expected, YouTubeProvider.SanitizePlayerClient(raw));
     }
 
+    [Theory]
+    [InlineData(null, "default,android,ios")]
+    [InlineData("", "default,android,ios")]
+    [InlineData("android,web", "android,web,ios")]
+    [InlineData("android", "android,ios")]
+    [InlineData("ios,android,ios", "ios,android")]
+    [InlineData("web; rm -rf /", "default,android,ios")]
+    public void ResolvePlayerClientAttempts_BuildsSafeSequence(string? configured, string expected)
+    {
+        var attempts = YouTubeProvider.ResolvePlayerClientAttempts(configured);
+        var joined = string.Join(",", attempts.Select(a => a ?? "default"));
+        Assert.Equal(expected, joined);
+    }
+
+    [Theory]
+    [InlineData("ERROR: [youtube] P1-yeTNVZ1s: Failed to extract any player response")]
+    [InlineData("ERROR: [youtube] P1-yeTNVZ1s: Sign in to confirm you're not a bot. Use --cookies.")]
+    [InlineData("failed to extract any player response")]
+    public void IsPlayerResponseFailure_PlayerResponseErrors_ReturnTrue(string stderr)
+    {
+        Assert.True(YouTubeProvider.IsPlayerResponseFailure(stderr));
+    }
+
+    [Theory]
+    [InlineData("ERROR: [youtube] P1-yeTNVZ1s: Video unavailable")]
+    [InlineData("ERROR: unable to download video data: HTTP Error 403")]
+    [InlineData("")]
+    [InlineData(null)]
+    public void IsPlayerResponseFailure_OtherErrors_ReturnFalse(string? stderr)
+    {
+        Assert.False(YouTubeProvider.IsPlayerResponseFailure(stderr));
+    }
+
     [Fact]
     public async Task TryExtractConvertedMp3_MissingBinary_ReturnsNullWithoutThrowing()
     {

@@ -2376,17 +2376,25 @@ public sealed partial class YouTubeProvider : IDisposable
     // Fallback quando o YoutubeExplode não resolve a URL (ex.: bloqueio 403 em
     // datacenter). Retorna null de forma segura quando o binário yt-dlp não
     // existe no ambiente (ex.: desenvolvimento local no Windows).
-    private static async Task<string?> TryExtractStreamUrlViaYtDlpAsync(string videoId, CancellationToken ct)
+    private async Task<string?> TryExtractStreamUrlViaYtDlpAsync(string videoId, CancellationToken ct)
     {
-        Process? proc = null;
-        try
+        var attempts = ResolvePlayerClientAttempts(_configuration?["YtDlp:PlayerClient"]);
+        var totalTimeout = TimeSpan.FromSeconds(20);
+        var stopwatch = Stopwatch.StartNew();
+        var lastStderr = string.Empty;
+
+        for (var i = 0; i < attempts.Count; i++)
         {
-            using var procCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            procCts.CancelAfter(TimeSpan.FromSeconds(20));
+            var remaining = totalTimeout - stopwatch.Elapsed;
+            if (remaining < TimeSpan.FromSeconds(5))
+            {
+                Console.Error.WriteLine($"[YtDlpStreamTimeout:{videoId}]");
+                return null;
+            }
 
             var psi = new ProcessStartInfo
             {
-                FileName = "yt-dlp",
+                FileName = ResolveYtDlpBinaryPath(),
                 RedirectStandardOutput = true,
                 RedirectStandardError = true,
                 UseShellExecute = false,
@@ -2397,22 +2405,34 @@ public sealed partial class YouTubeProvider : IDisposable
             psi.ArgumentList.Add("-f");
             psi.ArgumentList.Add("bestaudio[ext=m4a]/bestaudio[ext=webm]/bestaudio");
             psi.ArgumentList.Add("-g");
+            AddPlayerClientArg(psi, attempts[i]);
             psi.ArgumentList.Add($"https://www.youtube.com/watch?v={Uri.EscapeDataString(videoId)}");
 
-            proc = Process.Start(psi);
-            if (proc is null)
-                return null;
-
-            var stdoutTask = proc.StandardOutput.ReadToEndAsync(procCts.Token);
-            var stderrTask = proc.StandardError.ReadToEndAsync(procCts.Token);
-
-            await proc.WaitForExitAsync(procCts.Token);
-            var stdout = (await stdoutTask).Trim();
-            var stderr = (await stderrTask).Trim();
-
-            if (proc.ExitCode == 0 && !string.IsNullOrWhiteSpace(stdout))
+            var run = await RunYtDlpProcessAsync(psi, remaining, ct);
+            if (run.Cancelled)
             {
-                var firstUrl = stdout
+                Console.Error.WriteLine($"[YtDlpStreamCancelled:{videoId}]");
+                return null;
+            }
+            if (run.Unavailable)
+            {
+                Console.Error.WriteLine($"[YtDlpUnavailable:{videoId}] {run.ErrorMessage}");
+                return null;
+            }
+            if (run.TimedOut)
+            {
+                Console.Error.WriteLine($"[YtDlpStreamTimeout:{videoId}]");
+                return null;
+            }
+            if (run.ErrorMessage is not null)
+            {
+                Console.Error.WriteLine($"[YtDlpStreamError:{videoId}] {run.ErrorMessage}");
+                return null;
+            }
+
+            if (run.ExitCode == 0 && !string.IsNullOrWhiteSpace(run.Stdout))
+            {
+                var firstUrl = run.Stdout
                     .Split(["\r\n", "\n"], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
                     .FirstOrDefault(u =>
                         Uri.TryCreate(u, UriKind.Absolute, out var uri)
@@ -2422,34 +2442,20 @@ public sealed partial class YouTubeProvider : IDisposable
                     return firstUrl;
             }
 
-            if (!string.IsNullOrWhiteSpace(stderr))
+            lastStderr = run.Stderr;
+            var isLastAttempt = i == attempts.Count - 1;
+            if (!isLastAttempt && IsPlayerResponseFailure(run.Stderr))
             {
-                Console.Error.WriteLine($"[YtDlpStreamError:{videoId}] {stderr}");
+                Console.Error.WriteLine($"[YtDlpPlayerClientRetry:{videoId}] client={attempts[i] ?? "default"} next={attempts[i + 1] ?? "default"}");
+                continue;
             }
+
+            break;
         }
-        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+
+        if (!string.IsNullOrWhiteSpace(lastStderr))
         {
-            KillProcessQuietly(proc);
-            Console.Error.WriteLine($"[YtDlpStreamTimeout:{videoId}]");
-        }
-        catch (OperationCanceledException)
-        {
-            KillProcessQuietly(proc);
-            Console.Error.WriteLine($"[YtDlpStreamCancelled:{videoId}]");
-        }
-        catch (Exception ex) when (ex is Win32Exception or FileNotFoundException)
-        {
-            // yt-dlp ausente neste ambiente: fallback indisponível, sem erro fatal.
-            Console.Error.WriteLine($"[YtDlpUnavailable:{videoId}] {ex.Message}");
-        }
-        catch (Exception ex)
-        {
-            KillProcessQuietly(proc);
-            Console.Error.WriteLine($"[YtDlpStreamError:{videoId}] {ex.Message}");
-        }
-        finally
-        {
-            proc?.Dispose();
+            Console.Error.WriteLine($"[YtDlpStreamError:{videoId}] {lastStderr}");
         }
 
         return null;
@@ -2478,6 +2484,118 @@ public sealed partial class YouTubeProvider : IDisposable
         return !string.IsNullOrWhiteSpace(trimmed) && PlayerClientPattern.IsMatch(trimmed)
             ? trimmed
             : null;
+    }
+
+    // Sequência de tentativas de player_client para o yt-dlp. Sem configuração,
+    // a primeira tentativa é o comportamento padrão atual do yt-dlp (null = sem
+    // --extractor-args); clientes alternativos só entram quando a tentativa
+    // anterior falha com erro de player response (ver IsPlayerResponseFailure).
+    // Com configuração explícita ("android,web"), ela lidera a sequência e os
+    // fallbacks android/ios são acrescentados sem duplicar.
+    internal static IReadOnlyList<string?> ResolvePlayerClientAttempts(string? configured)
+    {
+        var attempts = new List<string?>();
+        var tokens = (configured ?? string.Empty)
+            .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            .Select(token => SanitizePlayerClient(token))
+            .Where(token => token is not null)
+            .Select(token => token!);
+
+        foreach (var token in tokens)
+        {
+            if (!attempts.Contains(token))
+                attempts.Add(token);
+        }
+
+        if (attempts.Count == 0)
+            attempts.Add(null);
+
+        foreach (var fallback in new string?[] { "android", "ios" })
+        {
+            if (!attempts.Contains(fallback))
+                attempts.Add(fallback);
+        }
+
+        return attempts;
+    }
+
+    // Erros de extração em que trocar o player_client pode ajudar: o YouTube
+    // não devolveu player response utilizável ou exigiu login (bot-check),
+    // comum em IPs de datacenter com o cliente web padrão.
+    internal static bool IsPlayerResponseFailure(string? stderr)
+    {
+        if (string.IsNullOrWhiteSpace(stderr))
+            return false;
+
+        return stderr.Contains("Failed to extract any player response", StringComparison.OrdinalIgnoreCase)
+            || stderr.Contains("Sign in to confirm", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static void AddPlayerClientArg(ProcessStartInfo psi, string? playerClient)
+    {
+        if (string.IsNullOrWhiteSpace(playerClient))
+            return;
+
+        psi.ArgumentList.Add("--extractor-args");
+        psi.ArgumentList.Add($"youtube:player_client={playerClient}");
+    }
+
+    private sealed record YtDlpRunResult(
+        int? ExitCode,
+        string Stdout,
+        string Stderr,
+        bool TimedOut,
+        bool Cancelled,
+        bool Unavailable,
+        string? ErrorMessage);
+
+    // Executa o yt-dlp drenando stdout/stderr concorrentemente (sem deadlock de
+    // pipe), com timeout próprio e kill da árvore em timeout/cancelamento.
+    private static async Task<YtDlpRunResult> RunYtDlpProcessAsync(
+        ProcessStartInfo psi, TimeSpan timeout, CancellationToken ct)
+    {
+        Process? proc = null;
+        try
+        {
+            using var procCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            procCts.CancelAfter(timeout);
+
+            proc = Process.Start(psi);
+            if (proc is null)
+                return new YtDlpRunResult(null, string.Empty, string.Empty, false, false, false, "Process.Start retornou null.");
+
+            var stdoutTask = proc.StandardOutput.ReadToEndAsync(procCts.Token);
+            var stderrTask = proc.StandardError.ReadToEndAsync(procCts.Token);
+
+            await proc.WaitForExitAsync(procCts.Token);
+            var stdout = (await stdoutTask).Trim();
+            var stderr = (await stderrTask).Trim();
+
+            return new YtDlpRunResult(proc.ExitCode, stdout, stderr, false, false, false, null);
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            KillProcessQuietly(proc);
+            return new YtDlpRunResult(null, string.Empty, string.Empty, true, false, false, null);
+        }
+        catch (OperationCanceledException)
+        {
+            KillProcessQuietly(proc);
+            return new YtDlpRunResult(null, string.Empty, string.Empty, false, true, false, null);
+        }
+        catch (Exception ex) when (ex is Win32Exception or FileNotFoundException)
+        {
+            return new YtDlpRunResult(null, string.Empty, string.Empty, false, false, true, ex.Message);
+        }
+        catch (Exception ex)
+        {
+            KillProcessQuietly(proc);
+            return new YtDlpRunResult(null, string.Empty, string.Empty, false, false, false, ex.Message);
+        }
+        finally
+        {
+            proc?.Dispose();
+        }
     }
 
     // MP3 válido começa com tag ID3 ou frame sync MPEG (0xFF seguido de 3 bits 1).
@@ -2565,7 +2683,8 @@ public sealed partial class YouTubeProvider : IDisposable
     // Configuração opcional (sem segredos no código):
     //   YtDlp:BinaryPath           (default: env YTDLP_BINARY ou "yt-dlp")
     //   YtDlp:CookiesFilePath      (default: env YTDLP_COOKIES_FILE)
-    //   YtDlp:PlayerClient         (ex.: "android,web")
+    //   YtDlp:PlayerClient         (ex.: "android,web"; em falha de player
+    //                                response a sequência android/ios é tentada)
     //   YtDlp:DownloadTimeoutSeconds (default 90)
     //   YtDlp:WorkDirectory        (default: <temp>/listen-audio)
     public async Task<string?> TryExtractConvertedMp3Async(string videoId, CancellationToken ct)
@@ -2588,11 +2707,22 @@ public sealed partial class YouTubeProvider : IDisposable
             if (await IsValidMp3FileAsync(targetPath, ct))
                 return targetPath;
 
-            Process? proc = null;
-            try
+            var cookiesPath = ResolveYtDlpCookiesFilePath();
+            var attempts = ResolvePlayerClientAttempts(_configuration?["YtDlp:PlayerClient"]);
+            var totalTimeout = TimeSpan.FromSeconds(ResolveYtDlpDownloadTimeoutSeconds());
+            var stopwatch = Stopwatch.StartNew();
+            string? lastStderr = null;
+            int? lastExitCode = null;
+            string? lastErrorMessage = null;
+
+            for (var i = 0; i < attempts.Count; i++)
             {
-                using var procCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-                procCts.CancelAfter(TimeSpan.FromSeconds(ResolveYtDlpDownloadTimeoutSeconds()));
+                var remaining = totalTimeout - stopwatch.Elapsed;
+                if (remaining < TimeSpan.FromSeconds(5))
+                {
+                    Console.Error.WriteLine($"[YtDlpMp3Timeout:{cleanId}]");
+                    break;
+                }
 
                 var psi = new ProcessStartInfo
                 {
@@ -2619,67 +2749,63 @@ public sealed partial class YouTubeProvider : IDisposable
                 psi.ArgumentList.Add("-o");
                 psi.ArgumentList.Add(Path.Combine(workDir, $"{cleanId}.%(ext)s"));
 
-                var cookiesPath = ResolveYtDlpCookiesFilePath();
                 if (!string.IsNullOrWhiteSpace(cookiesPath))
                 {
                     psi.ArgumentList.Add("--cookies");
                     psi.ArgumentList.Add(cookiesPath);
                 }
 
-                var playerClient = SanitizePlayerClient(_configuration?["YtDlp:PlayerClient"]);
-                if (!string.IsNullOrWhiteSpace(playerClient))
-                {
-                    psi.ArgumentList.Add("--extractor-args");
-                    psi.ArgumentList.Add($"youtube:player_client={playerClient}");
-                }
-
+                AddPlayerClientArg(psi, attempts[i]);
                 psi.ArgumentList.Add($"https://www.youtube.com/watch?v={Uri.EscapeDataString(videoId)}");
 
-                proc = Process.Start(psi);
-                if (proc is null)
-                    return null;
+                var run = await RunYtDlpProcessAsync(psi, remaining, ct);
+                if (run.Cancelled)
+                {
+                    Console.Error.WriteLine($"[YtDlpMp3Cancelled:{cleanId}]");
+                    break;
+                }
+                if (run.Unavailable)
+                {
+                    Console.Error.WriteLine($"[YtDlpUnavailable:{cleanId}] {run.ErrorMessage}");
+                    break;
+                }
+                if (run.TimedOut)
+                {
+                    Console.Error.WriteLine($"[YtDlpMp3Timeout:{cleanId}]");
+                    break;
+                }
+                if (run.ErrorMessage is not null)
+                {
+                    lastErrorMessage = run.ErrorMessage;
+                    break;
+                }
 
-                var stdoutTask = proc.StandardOutput.ReadToEndAsync(procCts.Token);
-                var stderrTask = proc.StandardError.ReadToEndAsync(procCts.Token);
-
-                await proc.WaitForExitAsync(procCts.Token);
-                var stdout = (await stdoutTask).Trim();
-                var stderr = (await stderrTask).Trim();
-
-                if (proc.ExitCode == 0 && await IsValidMp3FileAsync(targetPath, ct))
+                if (run.ExitCode == 0 && await IsValidMp3FileAsync(targetPath, ct))
                 {
                     _logger?.LogInformation("YtDlpMp3Converted video_id={VideoId} bytes={Bytes}", cleanId, new FileInfo(targetPath).Length);
                     return targetPath;
                 }
 
-                // stdout drenado acima apenas para evitar deadlock de pipe (--no-progress).
-                _ = stdout;
+                lastStderr = run.Stderr;
+                lastExitCode = run.ExitCode;
+                var isLastAttempt = i == attempts.Count - 1;
+                if (!isLastAttempt && IsPlayerResponseFailure(run.Stderr))
+                {
+                    Console.Error.WriteLine($"[YtDlpPlayerClientRetry:{cleanId}] client={attempts[i] ?? "default"} next={attempts[i + 1] ?? "default"}");
+                    continue;
+                }
 
-                var stderrExcerpt = stderr.Length > 2000 ? stderr[..2000] : stderr;
-                Console.Error.WriteLine($"[YtDlpMp3Error:{cleanId}] exit={proc.ExitCode} {stderrExcerpt}");
+                break;
             }
-            catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+
+            if (lastErrorMessage is not null)
             {
-                KillProcessQuietly(proc);
-                Console.Error.WriteLine($"[YtDlpMp3Timeout:{cleanId}]");
+                Console.Error.WriteLine($"[YtDlpMp3Error:{cleanId}] {lastErrorMessage}");
             }
-            catch (OperationCanceledException)
+            else if (lastExitCode is not null || !string.IsNullOrWhiteSpace(lastStderr))
             {
-                KillProcessQuietly(proc);
-                Console.Error.WriteLine($"[YtDlpMp3Cancelled:{cleanId}]");
-            }
-            catch (Exception ex) when (ex is Win32Exception or FileNotFoundException)
-            {
-                Console.Error.WriteLine($"[YtDlpUnavailable:{cleanId}] {ex.Message}");
-            }
-            catch (Exception ex)
-            {
-                KillProcessQuietly(proc);
-                Console.Error.WriteLine($"[YtDlpMp3Error:{cleanId}] {ex.Message}");
-            }
-            finally
-            {
-                proc?.Dispose();
+                var stderrExcerpt = lastStderr is { Length: > 2000 } ? lastStderr[..2000] : lastStderr ?? string.Empty;
+                Console.Error.WriteLine($"[YtDlpMp3Error:{cleanId}] exit={lastExitCode} {stderrExcerpt}");
             }
 
             // Não deixar arquivo parcial/inválido no cache em disco.
