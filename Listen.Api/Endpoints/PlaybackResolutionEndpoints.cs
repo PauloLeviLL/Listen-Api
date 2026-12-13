@@ -25,7 +25,7 @@ public static partial class PlaybackResolutionEndpoints
         return app;
     }
 
-    private static IResult ResolvePlayback(PlaybackResolveRequest request)
+    internal static IResult ResolvePlayback(PlaybackResolveRequest request)
     {
         var provider = (request.Provider ?? string.Empty).Trim();
         var externalId = (request.ExternalId ?? string.Empty).Trim();
@@ -40,7 +40,9 @@ public static partial class PlaybackResolutionEndpoints
                 StreamUrl: null,
                 EmbedVideoId: null,
                 ExpiresAtUtc: null,
-                Reason: "Identificador da faixa ausente."
+                Reason: "Identificador da faixa ausente.",
+                DownloadAvailable: false,
+                DownloadReason: "Identificador da faixa ausente."
             ));
         }
 
@@ -56,7 +58,9 @@ public static partial class PlaybackResolutionEndpoints
                 StreamUrl: directStream,
                 EmbedVideoId: null,
                 ExpiresAtUtc: null,
-                Reason: null
+                Reason: null,
+                DownloadAvailable: true,
+                DownloadReason: null
             ));
         }
 
@@ -72,7 +76,9 @@ public static partial class PlaybackResolutionEndpoints
                 StreamUrl: null,
                 EmbedVideoId: videoId,
                 ExpiresAtUtc: null,
-                Reason: null
+                Reason: null,
+                DownloadAvailable: true,
+                DownloadReason: null
             ));
         }
 
@@ -85,11 +91,13 @@ public static partial class PlaybackResolutionEndpoints
             StreamUrl: null,
             EmbedVideoId: null,
             ExpiresAtUtc: null,
-            Reason: "Nenhuma fonte reproduzível autorizada ou vídeo incorporado disponível para esta faixa."
+            Reason: "Nenhuma fonte reproduzível autorizada ou vídeo incorporado disponível para esta faixa.",
+            DownloadAvailable: false,
+            DownloadReason: "Nenhuma fonte reproduzível autorizada ou vídeo incorporado disponível para esta faixa."
         ));
     }
 
-    private static IResult CheckAvailability(PlaybackResolveRequest request)
+    internal static IResult CheckAvailability(PlaybackResolveRequest request)
     {
         var provider = (request.Provider ?? string.Empty).Trim();
         var externalId = (request.ExternalId ?? string.Empty).Trim();
@@ -103,7 +111,9 @@ public static partial class PlaybackResolutionEndpoints
                 Available: true,
                 Modality: "YOUTUBE EMBED",
                 FromLocalDisk: false,
-                Reason: null
+                Reason: null,
+                DownloadAvailable: true,
+                DownloadReason: null
             ));
         }
 
@@ -113,7 +123,9 @@ public static partial class PlaybackResolutionEndpoints
             Available: false,
             Modality: "UNAVAILABLE",
             FromLocalDisk: false,
-            Reason: "A fonte atual não possui autorização offline confirmada."
+            Reason: "A fonte atual não possui autorização offline confirmada.",
+            DownloadAvailable: false,
+            DownloadReason: "A fonte atual não possui autorização offline confirmada."
         ));
     }
 
@@ -241,7 +253,9 @@ public sealed record PlaybackResolutionDto(
     string? StreamUrl,
     string? EmbedVideoId,
     DateTimeOffset? ExpiresAtUtc,
-    string? Reason
+    string? Reason,
+    bool DownloadAvailable = false,
+    string? DownloadReason = null
 );
 
 public sealed record TrackAvailabilityDto(
@@ -250,5 +264,7 @@ public sealed record TrackAvailabilityDto(
     bool Available,
     string Modality,
     bool FromLocalDisk,
-    string? Reason
+    string? Reason,
+    bool DownloadAvailable = false,
+    string? DownloadReason = null
 );

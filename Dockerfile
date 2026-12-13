@@ -15,6 +15,11 @@ FROM mcr.microsoft.com/dotnet/aspnet:11.0 AS final
 WORKDIR /app
 EXPOSE 8080
 
+# yt-dlp (fallback de resolução de stream) e ffmpeg (pós-processamento do yt-dlp)
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends yt-dlp ffmpeg \
+    && rm -rf /var/lib/apt/lists/*
+
 ENV ASPNETCORE_URLS=http://+:8080
 ENV DOTNET_RUNNING_IN_CONTAINER=true
 

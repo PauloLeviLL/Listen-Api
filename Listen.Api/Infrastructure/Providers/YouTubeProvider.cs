@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.ComponentModel;
 using System.Diagnostics;
 using System.Net;
 using System.Net.Http.Json;
@@ -2372,6 +2373,82 @@ public sealed partial class YouTubeProvider : IDisposable
         return Uri.IsWellFormedUriString(candidate, UriKind.Absolute) ? candidate : null;
     }
 
+    // Fallback quando o YoutubeExplode não resolve a URL (ex.: bloqueio 403 em
+    // datacenter). Retorna null de forma segura quando o binário yt-dlp não
+    // existe no ambiente (ex.: desenvolvimento local no Windows).
+    private static async Task<string?> TryExtractStreamUrlViaYtDlpAsync(string videoId, CancellationToken ct)
+    {
+        Process? proc = null;
+        try
+        {
+            using var procCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            procCts.CancelAfter(TimeSpan.FromSeconds(20));
+
+            var psi = new ProcessStartInfo
+            {
+                FileName = "yt-dlp",
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                UseShellExecute = false,
+                CreateNoWindow = true
+            };
+            psi.ArgumentList.Add("--no-warnings");
+            psi.ArgumentList.Add("--no-playlist");
+            psi.ArgumentList.Add("-f");
+            psi.ArgumentList.Add("bestaudio[ext=m4a]/bestaudio[ext=webm]/bestaudio");
+            psi.ArgumentList.Add("-g");
+            psi.ArgumentList.Add($"https://www.youtube.com/watch?v={Uri.EscapeDataString(videoId)}");
+
+            proc = Process.Start(psi);
+            if (proc is null)
+                return null;
+
+            var stdoutTask = proc.StandardOutput.ReadToEndAsync(procCts.Token);
+            var stderrTask = proc.StandardError.ReadToEndAsync(procCts.Token);
+
+            await proc.WaitForExitAsync(procCts.Token);
+            var stdout = (await stdoutTask).Trim();
+            var stderr = (await stderrTask).Trim();
+
+            if (proc.ExitCode == 0 && !string.IsNullOrWhiteSpace(stdout))
+            {
+                var firstUrl = stdout
+                    .Split(["\r\n", "\n"], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+                    .FirstOrDefault(u =>
+                        Uri.TryCreate(u, UriKind.Absolute, out var uri)
+                        && (uri.Scheme == Uri.UriSchemeHttp || uri.Scheme == Uri.UriSchemeHttps));
+
+                if (!string.IsNullOrWhiteSpace(firstUrl))
+                    return firstUrl;
+            }
+
+            if (!string.IsNullOrWhiteSpace(stderr))
+            {
+                Console.Error.WriteLine($"[YtDlpStreamError:{videoId}] {stderr}");
+            }
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            try { proc?.Kill(entireProcessTree: true); } catch { /* processo já encerrado */ }
+            Console.Error.WriteLine($"[YtDlpStreamTimeout:{videoId}]");
+        }
+        catch (Exception ex) when (ex is Win32Exception or FileNotFoundException)
+        {
+            // yt-dlp ausente neste ambiente: fallback indisponível, sem erro fatal.
+            Console.Error.WriteLine($"[YtDlpUnavailable:{videoId}] {ex.Message}");
+        }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine($"[YtDlpStreamError:{videoId}] {ex.Message}");
+        }
+        finally
+        {
+            proc?.Dispose();
+        }
+
+        return null;
+    }
+
     public async Task<string?> GetAudioStreamUrlAsync(string videoId, CancellationToken ct = default)
     {
         if (string.IsNullOrWhiteSpace(videoId))
@@ -2402,6 +2479,11 @@ public sealed partial class YouTubeProvider : IDisposable
             catch (Exception ex)
             {
                 Console.Error.WriteLine($"[YouTubeStreamError:{videoId}] {ex.Message}");
+            }
+
+            if (string.IsNullOrWhiteSpace(resolvedUrl))
+            {
+                resolvedUrl = await TryExtractStreamUrlViaYtDlpAsync(videoId, ct);
             }
 
             if (string.IsNullOrWhiteSpace(resolvedUrl))
