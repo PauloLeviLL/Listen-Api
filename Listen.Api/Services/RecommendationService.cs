@@ -306,7 +306,7 @@ public sealed class RecommendationService(
 
         var topArtists = artistScores
             .OrderByDescending(kv => kv.Value)
-            .Take(5)
+            .Take(8)
             .Select(kv => kv.Key)
             .ToList();
 
@@ -784,7 +784,7 @@ public sealed class RecommendationService(
 
             var cTokens = (c.Title ?? string.Empty).ToLowerInvariant().Split(' ', StringSplitOptions.RemoveEmptyEntries);
             var overlap = seedTokens.Count(t => cTokens.Contains(t));
-            score += overlap * 5;
+            score += overlap * 2;
 
             if (seed.DurationSeconds > 0 && c.DurationSeconds > 0 && Math.Abs(seed.DurationSeconds - c.DurationSeconds) <= 5)
                 score += 10;
