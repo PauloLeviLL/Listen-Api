@@ -11,7 +11,7 @@ namespace Listen.Api.Services;
 
 public sealed class RecommendationService(
     ListenDbContext db,
-    YouTubeProvider youtube,
+    IYouTubeProvider youtube,
     IMemoryCache cache,
     ILogger<RecommendationService> logger)
 {
@@ -28,6 +28,53 @@ public sealed class RecommendationService(
 
     private long GetUserCacheVersion(Guid userId) =>
         cache.TryGetValue(UserVersionCacheKey(userId), out long ver) ? ver : 1L;
+
+    public async Task<IReadOnlyList<YouTubeCatalogTrack>> FilterPlayableTrackRadioCandidatesAsync(
+        IEnumerable<YouTubeCatalogTrack> rankedCandidates,
+        Func<YouTubeCatalogTrack, CancellationToken, Task<bool>> isPlayableAsync,
+        int maxConcurrency = 4,
+        CancellationToken ct = default)
+    {
+        var candidates = rankedCandidates.ToList();
+        if (candidates.Count == 0) return Array.Empty<YouTubeCatalogTrack>();
+
+        using var semaphore = new SemaphoreSlim(Math.Clamp(maxConcurrency, 1, 8));
+        var results = new (YouTubeCatalogTrack Track, bool Playable)[candidates.Count];
+
+        var tasks = candidates.Select(async (track, index) =>
+        {
+            await semaphore.WaitAsync(ct);
+            try
+            {
+                if (ct.IsCancellationRequested) return;
+                var playable = false;
+                try
+                {
+                    playable = await isPlayableAsync(track, ct);
+                }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    logger.LogWarning(ex, "TrackRadio: availability check failed for {Artist} - {Title}", track.Artist, track.Title);
+                    playable = false;
+                }
+                results[index] = (track, playable);
+            }
+            finally
+            {
+                semaphore.Release();
+            }
+        }).ToArray();
+
+        await Task.WhenAll(tasks);
+
+        if (ct.IsCancellationRequested) throw new OperationCanceledException(ct);
+
+        return results.Where(r => r.Playable).Select(r => r.Track).ToList();
+    }
 
     public void InvalidateUserRecommendations(Guid userId)
     {
@@ -54,13 +101,6 @@ public sealed class RecommendationService(
 
         var nowUtc = DateTime.UtcNow;
 
-        var trendingTask = youtube.SearchAsync(
-            "top hits brasil oficial topic",
-            baseUrl,
-            limit: 30,
-            officialOnly: true,
-            ct);
-
         var signals = await db.UserTrackSignals
             .AsNoTracking()
             .Where(s => s.UserId == userId)
@@ -83,7 +123,36 @@ public sealed class RecommendationService(
             .Take(120)
             .ToListAsync(ct);
 
-        var trendingRaw = await trendingTask;
+        Task<IReadOnlyList<YouTubeCatalogTrack>> trendingTask;
+        try
+        {
+            trendingTask = youtube.SearchAsync(
+                "top hits brasil oficial topic",
+                baseUrl,
+                limit: 30,
+                officialOnly: true,
+                ct);
+        }
+        catch (Exception ex)
+        {
+            logger.LogWarning(ex, "Perf.Recommendations trending source failed");
+            trendingTask = Task.FromResult<IReadOnlyList<YouTubeCatalogTrack>>(Array.Empty<YouTubeCatalogTrack>());
+        }
+
+        IReadOnlyList<YouTubeCatalogTrack> trendingRaw;
+        try
+        {
+            trendingRaw = await trendingTask;
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            logger.LogWarning(ex, "Perf.Recommendations trending source failed");
+            trendingRaw = Array.Empty<YouTubeCatalogTrack>();
+        }
         var officialTrending = SanitizeTracks(trendingRaw);
 
         if (signals.Count == 0 && playlistTracks.Count == 0)
@@ -646,6 +715,107 @@ public sealed class RecommendationService(
             .Take(limit)
             .Select(x => x.Album)
             .ToList();
+    }
+
+    public async Task<IReadOnlyList<YouTubeCatalogTrack>> DiscoverTrackRadioCandidatesAsync(
+        YouTubeCatalogTrack seed,
+        string baseUrl,
+        int limit = 40,
+        CancellationToken ct = default)
+    {
+        if (seed is null || string.IsNullOrWhiteSpace(seed.Title) || string.IsNullOrWhiteSpace(seed.Artist))
+            return Array.Empty<YouTubeCatalogTrack>();
+
+        var collected = new List<YouTubeCatalogTrack>();
+        var seedKey = YouTubeProvider.BuildCanonicalTrackKey(seed.Artist, seed.Title);
+
+        try
+        {
+            var albums = await youtube.GetArtistAlbumsAsync(seed.Artist, baseUrl, ct);
+            foreach (var album in albums.Take(6))
+            {
+                if (album.Tracks is not null)
+                    foreach (var t in album.Tracks)
+                        if (t is not null && !string.IsNullOrWhiteSpace(t.ExternalId))
+                            collected.Add(t);
+            }
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+        catch (Exception ex) { logger.LogWarning(ex, "TrackRadio: artist albums source failed for {Artist}", seed.Artist); }
+
+        try
+        {
+            var searchResults = await youtube.SearchAsync($"{seed.Artist} {seed.Title}", baseUrl, limit: 12, officialOnly: true, ct);
+            collected.AddRange(searchResults);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+        catch (Exception ex) { logger.LogWarning(ex, "TrackRadio: complementary search failed for {Artist} - {Title}", seed.Artist, seed.Title); }
+
+        var deduped = MergeAndDeduplicate(collected)
+            .Where(t => YouTubeProvider.BuildCanonicalTrackKey(t.Artist, t.Title) != seedKey)
+            .Where(t => !IsNoiseTrack(t))
+            .Take(Math.Clamp(limit, 1, 100))
+            .ToList();
+
+        return deduped;
+    }
+
+    public IReadOnlyList<YouTubeCatalogTrack> RankTrackRadioCandidates(
+        YouTubeCatalogTrack seed,
+        IEnumerable<YouTubeCatalogTrack> candidates,
+        IReadOnlyDictionary<string, UserTrackSignal>? signals = null)
+    {
+        var seedKey = YouTubeProvider.BuildCanonicalTrackKey(seed.Artist, seed.Title);
+        var seedTokens = (seed.Title ?? string.Empty).ToLowerInvariant().Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        var scored = new List<(YouTubeCatalogTrack Track, double Score)>();
+
+        foreach (var c in candidates)
+        {
+            if (c is null || string.IsNullOrWhiteSpace(c.ExternalId) || string.IsNullOrWhiteSpace(c.Title))
+                continue;
+            if (YouTubeProvider.BuildCanonicalTrackKey(c.Artist, c.Title) == seedKey)
+                continue;
+
+            double score = 0;
+            if (string.Equals(c.Artist, seed.Artist, StringComparison.OrdinalIgnoreCase))
+                score += 30;
+            if (!string.IsNullOrWhiteSpace(seed.Album) && string.Equals(c.Album, seed.Album, StringComparison.OrdinalIgnoreCase))
+                score += 20;
+
+            var cTokens = (c.Title ?? string.Empty).ToLowerInvariant().Split(' ', StringSplitOptions.RemoveEmptyEntries);
+            var overlap = seedTokens.Count(t => cTokens.Contains(t));
+            score += overlap * 5;
+
+            if (seed.DurationSeconds > 0 && c.DurationSeconds > 0 && Math.Abs(seed.DurationSeconds - c.DurationSeconds) <= 5)
+                score += 10;
+
+            if (signals is not null)
+            {
+                var key = $"{c.Provider}:{c.ExternalId}";
+                if (signals.TryGetValue(key, out var sig))
+                {
+                    if (sig.IsLiked) score += 6.5;
+                    score += sig.PlayCount * 1.2;
+                    score += sig.CompletedCount * 2.4;
+                    if (sig.EarlySkipCount > 0 && sig.PlayCount > 0 && (double)sig.EarlySkipCount / sig.PlayCount >= 0.65 && !sig.IsLiked) score -= 4.5;
+                }
+            }
+
+            scored.Add((c, score));
+        }
+
+        var artistCounts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        var result = new List<YouTubeCatalogTrack>();
+        foreach (var (track, _) in scored.OrderByDescending(s => s.Score).ThenBy(s => s.Track.Title))
+        {
+            var a = track.Artist ?? string.Empty;
+            artistCounts.TryGetValue(a, out var cnt);
+            if (cnt >= 2) continue;
+            artistCounts[a] = cnt + 1;
+            result.Add(track);
+        }
+
+        return result;
     }
 
     private static List<YouTubeCatalogTrack> SanitizeTracks(IEnumerable<YouTubeCatalogTrack> raw) =>

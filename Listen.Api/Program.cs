@@ -1,4 +1,4 @@
-﻿using System.Net;
+using System.Net;
 using System.Threading.RateLimiting;
 using System.Diagnostics;
 using Listen.Api.Endpoints;
@@ -57,6 +57,7 @@ builder.Services.AddHttpClient("YoutubeExplode", client =>
 }).ConfigurePrimaryHttpMessageHandler(CreatePooledHandler).AddHttpMessageHandler<ExternalHttpMetricsHandler>();
 
 builder.Services.AddSingleton<YouTubeProvider>();
+builder.Services.AddSingleton<IYouTubeProvider>(sp => sp.GetRequiredService<YouTubeProvider>());
 builder.Services.AddScoped<TrackRankingService>();
 builder.Services.AddScoped<CatalogRepositoryService>();
 builder.Services.AddScoped<RecommendationService>();

@@ -48,7 +48,7 @@ public sealed record YouTubeAlbumSearchResult(
     string? SourceAlbumId = null
 );
 
-public sealed partial class YouTubeProvider : IDisposable
+public sealed partial class YouTubeProvider : IDisposable, Listen.Api.Services.IYouTubeProvider
 {
     private sealed record ArtistVisualMedia(string? AvatarUrl, string? BannerUrl);
 
