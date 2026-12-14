@@ -3,6 +3,7 @@ using Listen.Api.Contracts;
 using Listen.Api.Domain;
 using Listen.Api.Infrastructure.Persistence;
 using Listen.Api.Infrastructure.Providers;
+using Listen.Api.Infrastructure.ListenBrainz;
 using Listen.Api.Services;
 using Microsoft.EntityFrameworkCore;
 
@@ -35,6 +36,8 @@ public static class RecommendationEndpoints
             string? exclude,
             ClaimsPrincipal principal,
             RecommendationService recommender,
+            TrackRadioDiscoveryPipeline trackRadioPipeline,
+            TrackRadioBatchSelector trackRadioBatchSelector,
             ListenDbContext db,
             IYouTubeProvider youtube,
             HttpContext http,
@@ -81,22 +84,23 @@ public static class RecommendationEndpoints
                 .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
                 .ToHashSet(StringComparer.OrdinalIgnoreCase);
 
-            var candidates = await recommender.DiscoverTrackRadioCandidatesAsync(seed, $"{http.Request.Scheme}://{http.Request.Host}", normalizedLimit * 3, ct);
-            var ranked = recommender.RankTrackRadioCandidates(seed, candidates);
-
-            // filter excluded
-            ranked = ranked.Where(t => !excluded.Contains($"{t.Provider}::{t.ExternalId}")).ToList();
-
-            // filter playable via resolver delegate (metadata-based: licensed stream or youtube embed id)
-            var playable = await recommender.FilterPlayableTrackRadioCandidatesAsync(
-                ranked,
-                (t, ctk) => Task.FromResult(!string.IsNullOrWhiteSpace(t.ExternalId) && t.ExternalId.Length == 11),
-                4,
+            var baseUrl = $"{http.Request.Scheme}://{http.Request.Host}";
+            var seedArtistMbid = source?.Track.Artist.MusicBrainzArtistMbid;
+            var seedArtistName = source?.Track.Artist.Name ?? seed.Artist;
+            var candidates = await trackRadioPipeline.DiscoverAsync(
+                seed,
+                seedArtistName,
+                seedArtistMbid,
+                baseUrl,
+                normalizedLimit,
+                excluded,
+                (legacyLimit, token) => recommender.DiscoverTrackRadioCandidatesAsync(seed, baseUrl, legacyLimit, token),
                 ct);
+            var ranked = recommender.RankTrackRadioCandidates(seed, candidates.Candidates);
+            var batch = trackRadioBatchSelector.Select(ranked, normalizedLimit, excluded);
+            var tracks = batch.Candidates.Select(candidate => candidate.Track).ToArray();
 
-            var result = playable.Take(normalizedLimit).ToList();
-
-            return Results.Ok(new TrackRadioResponse(seed, result, result.Count, result.Count >= normalizedLimit));
+            return Results.Ok(new TrackRadioResponse(seed, tracks, tracks.Length, batch.HasMore));
         });
 
         group.MapPost("/events", async (

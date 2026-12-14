@@ -4,6 +4,7 @@ using Listen.Api.Domain;
 using Listen.Api.Infrastructure.Persistence;
 using Listen.Api.Infrastructure.Performance;
 using Listen.Api.Infrastructure.Providers;
+using Listen.Api.Infrastructure.ListenBrainz;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Caching.Memory;
 
@@ -765,56 +766,46 @@ public sealed class RecommendationService(
         IEnumerable<YouTubeCatalogTrack> candidates,
         IReadOnlyDictionary<string, UserTrackSignal>? signals = null)
     {
+        var sourced = candidates.Select(track => new TrackRadioDiscoveryCandidate(
+            track, TrackRadioCandidateSource.LegacyDiscovery));
+        return RankTrackRadioCandidates(seed, sourced).Select(candidate => candidate.Track).ToArray();
+    }
+
+    /// <summary>
+    /// Uses discovery provenance as an ordering tier, not a numeric similarity score. ListenBrainz
+    /// related-artist membership is a useful discovery signal, but does not claim track-level similarity.
+    /// Candidates retain provider order within each tier; repeated artists are capped for diversity.
+    /// </summary>
+    public IReadOnlyList<TrackRadioDiscoveryCandidate> RankTrackRadioCandidates(
+        YouTubeCatalogTrack seed,
+        IEnumerable<TrackRadioDiscoveryCandidate> candidates)
+    {
         var seedKey = YouTubeProvider.BuildCanonicalTrackKey(seed.Artist, seed.Title);
-        var seedTokens = (seed.Title ?? string.Empty).ToLowerInvariant().Split(' ', StringSplitOptions.RemoveEmptyEntries);
-        var scored = new List<(YouTubeCatalogTrack Track, double Score)>();
-
-        foreach (var c in candidates)
-        {
-            if (c is null || string.IsNullOrWhiteSpace(c.ExternalId) || string.IsNullOrWhiteSpace(c.Title))
-                continue;
-            if (YouTubeProvider.BuildCanonicalTrackKey(c.Artist, c.Title) == seedKey)
-                continue;
-
-            double score = 0;
-            if (string.Equals(c.Artist, seed.Artist, StringComparison.OrdinalIgnoreCase))
-                score += 30;
-            if (!string.IsNullOrWhiteSpace(seed.Album) && string.Equals(c.Album, seed.Album, StringComparison.OrdinalIgnoreCase))
-                score += 20;
-
-            var cTokens = (c.Title ?? string.Empty).ToLowerInvariant().Split(' ', StringSplitOptions.RemoveEmptyEntries);
-            var overlap = seedTokens.Count(t => cTokens.Contains(t));
-            score += overlap * 2;
-
-            if (seed.DurationSeconds > 0 && c.DurationSeconds > 0 && Math.Abs(seed.DurationSeconds - c.DurationSeconds) <= 5)
-                score += 10;
-
-            if (signals is not null)
-            {
-                var key = $"{c.Provider}:{c.ExternalId}";
-                if (signals.TryGetValue(key, out var sig))
-                {
-                    if (sig.IsLiked) score += 6.5;
-                    score += sig.PlayCount * 1.2;
-                    score += sig.CompletedCount * 2.4;
-                    if (sig.EarlySkipCount > 0 && sig.PlayCount > 0 && (double)sig.EarlySkipCount / sig.PlayCount >= 0.65 && !sig.IsLiked) score -= 4.5;
-                }
-            }
-
-            scored.Add((c, score));
-        }
-
+        var inputCandidates = candidates.ToArray();
+        var validCandidates = inputCandidates
+            .Where(candidate => candidate.Track is not null
+                && !string.IsNullOrWhiteSpace(candidate.Track.ExternalId)
+                && !string.IsNullOrWhiteSpace(candidate.Track.Title)
+                && YouTubeProvider.BuildCanonicalTrackKey(candidate.Track.Artist, candidate.Track.Title) != seedKey)
+            .ToArray();
         var artistCounts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
-        var result = new List<YouTubeCatalogTrack>();
-        foreach (var (track, _) in scored.OrderByDescending(s => s.Score).ThenBy(s => s.Track.Title))
+        var result = new List<TrackRadioDiscoveryCandidate>();
+        foreach (var candidate in validCandidates.OrderByDescending(candidate => candidate.Source))
         {
-            var a = track.Artist ?? string.Empty;
-            artistCounts.TryGetValue(a, out var cnt);
-            if (cnt >= 2) continue;
-            artistCounts[a] = cnt + 1;
-            result.Add(track);
+            var artistKey = YouTubeProvider.BuildCanonicalTrackKey(candidate.Track.Artist, string.Empty);
+            artistCounts.TryGetValue(artistKey, out var count);
+            if (count >= 2) continue;
+            artistCounts[artistKey] = count + 1;
+            result.Add(candidate);
         }
 
+        logger.LogInformation(
+            "TrackRadio ranking input={InputCandidates} valid={ValidCandidates} removedByArtistDiversity={RemovedByArtistDiversity} listenBrainz={ListenBrainzCandidates} legacy={LegacyCandidates}",
+            inputCandidates.Length,
+            validCandidates.Length,
+            validCandidates.Length - result.Count,
+            result.Count(candidate => candidate.Source == TrackRadioCandidateSource.ListenBrainz),
+            result.Count(candidate => candidate.Source == TrackRadioCandidateSource.LegacyDiscovery));
         return result;
     }
 

@@ -6,6 +6,7 @@ using Listen.Api.Infrastructure.Persistence;
 using Listen.Api.Infrastructure.Providers;
 using Listen.Api.Infrastructure.Security;
 using Listen.Api.Infrastructure.Performance;
+using Listen.Api.Infrastructure.ListenBrainz;
 using Listen.Api.Services;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.AspNetCore.RateLimiting;
@@ -55,6 +56,48 @@ builder.Services.AddHttpClient("YoutubeExplode", client =>
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36");
     client.DefaultRequestHeaders.AcceptLanguage.ParseAdd("pt-BR,pt;q=0.9,en;q=0.8");
 }).ConfigurePrimaryHttpMessageHandler(CreatePooledHandler).AddHttpMessageHandler<ExternalHttpMetricsHandler>();
+
+builder.Services.AddOptions<ListenBrainzOptions>()
+    .BindConfiguration(ListenBrainzOptions.SectionName)
+    .Validate(options =>
+    {
+        try
+        {
+            options.Validate();
+            return true;
+        }
+        catch (InvalidOperationException)
+        {
+            return false;
+        }
+        catch (ArgumentException)
+        {
+            return false;
+        }
+    }, "ListenBrainz configuration is invalid.")
+    .ValidateOnStart();
+builder.Services.AddSingleton<ListenBrainzRequestGate>(services =>
+    new ListenBrainzRequestGate(
+        services.GetRequiredService<Microsoft.Extensions.Options.IOptions<ListenBrainzOptions>>().Value.MinimumRequestInterval));
+builder.Services.AddHttpClient<ListenBrainzClient>((services, client) =>
+{
+    var options = services.GetRequiredService<Microsoft.Extensions.Options.IOptions<ListenBrainzOptions>>().Value;
+    client.BaseAddress = new Uri(options.BaseUrl, UriKind.Absolute);
+    client.Timeout = TimeSpan.FromSeconds(options.TimeoutSeconds);
+    var version = typeof(ListenBrainzClient).Assembly.GetName().Version?.ToString(3) ?? "1.0.0";
+    var userAgentVersion = string.IsNullOrWhiteSpace(options.ApplicationVersion)
+        ? version
+        : options.ApplicationVersion.Trim();
+    client.DefaultRequestHeaders.UserAgent.ParseAdd($"Listen/{userAgentVersion} ({options.UserAgentContact})");
+    client.DefaultRequestHeaders.Accept.ParseAdd("application/json");
+})
+    .ConfigurePrimaryHttpMessageHandler(CreatePooledHandler)
+    .AddHttpMessageHandler<ExternalHttpMetricsHandler>();
+builder.Services.AddTransient<IListenBrainzClient>(sp => sp.GetRequiredService<ListenBrainzClient>());
+builder.Services.AddScoped<ListenBrainzTrackRadioDiscovery>();
+builder.Services.AddScoped<IListenBrainzTrackRadioSource>(sp => sp.GetRequiredService<ListenBrainzTrackRadioDiscovery>());
+builder.Services.AddScoped<TrackRadioDiscoveryPipeline>();
+builder.Services.AddScoped<TrackRadioBatchSelector>();
 
 builder.Services.AddSingleton<YouTubeProvider>();
 builder.Services.AddSingleton<IYouTubeProvider>(sp => sp.GetRequiredService<YouTubeProvider>());

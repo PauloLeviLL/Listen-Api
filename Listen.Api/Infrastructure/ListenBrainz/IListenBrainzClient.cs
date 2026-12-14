@@ -1,0 +1,13 @@
+namespace Listen.Api.Infrastructure.ListenBrainz;
+
+public interface IListenBrainzClient
+{
+    Task<IReadOnlyList<ListenBrainzRadioCandidate>> GetArtistRadioAsync(
+        string seedArtistMbid,
+        ListenBrainzRadioQuery? query = null,
+        CancellationToken cancellationToken = default);
+
+    Task<IReadOnlyDictionary<string, ListenBrainzRecordingMetadataDto>> GetRecordingMetadataAsync(
+        IReadOnlyCollection<string> recordingMbids,
+        CancellationToken cancellationToken = default);
+}

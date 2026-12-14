@@ -80,6 +80,10 @@ partial class ListenDbContextModelSnapshot : ModelSnapshot
                     .HasMaxLength(200)
                     .HasColumnType("character varying(200)");
 
+                b.Property<string>("MusicBrainzArtistMbid")
+                    .HasMaxLength(36)
+                    .HasColumnType("character varying(36)");
+
                 b.Property<string>("NormalizedName")
                     .IsRequired()
                     .HasMaxLength(200)

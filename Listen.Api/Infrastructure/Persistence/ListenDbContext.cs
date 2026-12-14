@@ -149,6 +149,7 @@ public class ListenDbContext(DbContextOptions<ListenDbContext> options) : DbCont
             entity.HasKey(a => a.Id);
             entity.Property(a => a.Name).HasMaxLength(200).IsRequired();
             entity.Property(a => a.NormalizedName).HasMaxLength(200).IsRequired();
+            entity.Property(a => a.MusicBrainzArtistMbid).HasMaxLength(36);
             entity.Property(a => a.OfficialChannelId).HasMaxLength(128);
             entity.Property(a => a.AvatarUrl).HasMaxLength(512);
             entity.Property(a => a.BannerUrl).HasMaxLength(512);

@@ -15,14 +15,14 @@ public class TrackRadioRankingTests
         new("youtube", id, title, artist, "Album", dur, "", "");
 
     [Fact]
-    public void SameArtist_RankedHigher()
+    public void SameArtistDoesNotReceiveAnArtificialRankingBoost()
     {
         var svc = new RecommendationService(new ListenDbContext(new DbContextOptionsBuilder<ListenDbContext>().UseInMemoryDatabase(Guid.NewGuid().ToString()).Options), new FakeYouTubeProvider(), new MemoryCache(new MemoryCacheOptions()), LoggerFactory.Create(b => { }).CreateLogger<RecommendationService>());
         var seed = T("Song", "ArtistA");
         var c1 = T("Other", "ArtistA", "id1");
         var c2 = T("Other", "ArtistB", "id2");
-        var res = svc.RankTrackRadioCandidates(seed, new[] { c1, c2 });
-        Assert.Equal("id1", res[0].ExternalId);
+        var res = svc.RankTrackRadioCandidates(seed, new[] { c2, c1 });
+        Assert.Equal("id2", res[0].ExternalId);
     }
 
     [Fact]
