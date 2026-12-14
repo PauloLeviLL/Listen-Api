@@ -5,7 +5,7 @@ public sealed class ListenBrainzOptions
     public const string SectionName = "ListenBrainz";
 
     public bool TrackRadioEnabled { get; set; }
-    public int MaxTrackRadioCandidatesToResolve { get; set; } = 20;
+    public int MaxTrackRadioCandidatesToResolve { get; set; } = 30;
     public string BaseUrl { get; set; } = "https://api.listenbrainz.org";
     public string UserAgentContact { get; set; } = "https://github.com/PauloLeviLL/Listen-Api";
     public string? ApplicationVersion { get; set; }
@@ -13,7 +13,7 @@ public sealed class ListenBrainzOptions
     public int CacheMinutes { get; set; } = 30;
     public TimeSpan MinimumRequestInterval { get; set; } = TimeSpan.FromSeconds(1);
     public string Mode { get; set; } = "easy";
-    public int MaxSimilarArtists { get; set; } = 10;
+    public int MaxSimilarArtists { get; set; } = 15;
     public int MaxRecordingsPerArtist { get; set; } = 5;
     public int PopularityBegin { get; set; } = 0;
     public int PopularityEnd { get; set; } = 100;

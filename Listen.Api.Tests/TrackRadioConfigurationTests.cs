@@ -22,5 +22,7 @@ public sealed class TrackRadioConfigurationTests
 
         Assert.NotNull(options);
         Assert.True(options!.TrackRadioEnabled);
+        Assert.True(options.MaxSimilarArtists >= 15);
+        Assert.True(options.MaxTrackRadioCandidatesToResolve >= 30);
     }
 }

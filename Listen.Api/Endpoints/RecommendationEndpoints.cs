@@ -4,6 +4,7 @@ using Listen.Api.Domain;
 using Listen.Api.Infrastructure.Persistence;
 using Listen.Api.Infrastructure.Providers;
 using Listen.Api.Infrastructure.ListenBrainz;
+using Listen.Api.Infrastructure.Performance;
 using Listen.Api.Services;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Options;
@@ -41,11 +42,13 @@ public static class RecommendationEndpoints
             MusicBrainzSeedArtistResolver seedArtistResolver,
             TrackRadioBatchSelector trackRadioBatchSelector,
             IOptions<ListenBrainzOptions> listenBrainzOptions,
+            ILoggerFactory loggerFactory,
             ListenDbContext db,
             IYouTubeProvider youtube,
             HttpContext http,
             CancellationToken ct) =>
         {
+            var logger = loggerFactory.CreateLogger("TrackRadio");
             if (!TryGetUserId(principal, out var userId))
                 return Results.Unauthorized();
 
@@ -53,6 +56,12 @@ public static class RecommendationEndpoints
                 return Results.BadRequest(new { message = "provider e externalId são obrigatórios." });
 
             var normalizedLimit = Math.Clamp(limit ?? 20, 1, 50);
+            logger.LogInformation(
+                "TrackRadio endpoint started correlation_id={CorrelationId} provider={Provider} externalId={ExternalId} requestedLimit={RequestedLimit} enabled={Enabled} maxResolvedCandidates={MaxResolvedCandidates} maxSimilarArtists={MaxSimilarArtists}",
+                PerformanceCorrelation.CurrentId, provider, externalId, normalizedLimit,
+                listenBrainzOptions.Value.TrackRadioEnabled,
+                listenBrainzOptions.Value.MaxTrackRadioCandidatesToResolve,
+                listenBrainzOptions.Value.MaxSimilarArtists);
 
             // Resolve seed track metadata from catalog
             var source = await db.CatalogTrackSources
@@ -111,6 +120,9 @@ public static class RecommendationEndpoints
             var reason = seedArtistMbid is null && candidates.Candidates.Count == 0
                 ? seedResolution.Reason
                 : candidates.Reason;
+            logger.LogInformation(
+                "TrackRadio endpoint completed correlation_id={CorrelationId} source={Source} reason={Reason} discovered={Discovered} ranked={Ranked} returned={Returned} hasMore={HasMore}",
+                PerformanceCorrelation.CurrentId, sourceName, reason, candidates.Candidates.Count, ranked.Count, tracks.Length, batch.HasMore);
             return Results.Ok(new TrackRadioResponse(seed, tracks, tracks.Length, batch.HasMore, sourceName, reason));
         });
 

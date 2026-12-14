@@ -65,7 +65,7 @@ public sealed class TrackRadioDiscoveryPipeline(
                     if (count >= 2) return false;
                     artistCounts[artist] = count + 1;
                     return true;
-                }).Take(desired).ToArray();
+                }).ToArray();
                 reason = candidates.Length == 0 ? "no-valid-listenbrainz-candidates" : "listenbrainz-lb-radio";
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }

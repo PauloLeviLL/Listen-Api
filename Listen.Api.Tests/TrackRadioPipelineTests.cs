@@ -78,6 +78,35 @@ public sealed class TrackRadioPipelineTests
     }
 
     [Fact]
+    public async Task DiscoveryRetainsPoolBeyondRequestedBatchSoSelectorCanSignalRefill()
+    {
+        var sourceCandidates = Enumerable.Range(1, 15)
+            .SelectMany(artist => Enumerable.Range(1, 2)
+                .Select(track => Resolved($"a{artist:D2}t{track:D2}", $"Related Artist {artist:D2}")))
+            .ToArray();
+        var result = await Create(new FakeSource(sourceCandidates), true).DiscoverAsync(
+            Seed(), "Seed Artist", SeedMbid, "https://api", 20, new HashSet<string>());
+        var batch = new TrackRadioBatchSelector(Microsoft.Extensions.Logging.Abstractions.NullLogger<TrackRadioBatchSelector>.Instance)
+            .Select(result.Candidates, 20, new HashSet<string>());
+
+        Assert.Equal(30, result.Candidates.Count);
+        Assert.Equal(20, batch.Candidates.Count);
+        Assert.True(batch.HasMore);
+
+        var excluded = batch.Candidates
+            .Select(candidate => $"{candidate.Track.Provider}::{candidate.Track.ExternalId}")
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var refill = await Create(new FakeSource(sourceCandidates), true).DiscoverAsync(
+            Seed(), "Seed Artist", SeedMbid, "https://api", 20, excluded);
+        var refillBatch = new TrackRadioBatchSelector(Microsoft.Extensions.Logging.Abstractions.NullLogger<TrackRadioBatchSelector>.Instance)
+            .Select(refill.Candidates, 20, excluded);
+
+        Assert.Equal(10, refillBatch.Candidates.Count);
+        Assert.False(refillBatch.HasMore);
+        Assert.DoesNotContain(refillBatch.Candidates, candidate => excluded.Contains($"{candidate.Track.Provider}::{candidate.Track.ExternalId}"));
+    }
+
+    [Fact]
     public async Task DisabledFeature_ReturnsEmptyWithReason()
     {
         var source = new FakeSource(Resolved("candidate001", "Related Artist"));
