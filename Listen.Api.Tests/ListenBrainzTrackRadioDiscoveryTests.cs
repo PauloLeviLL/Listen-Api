@@ -100,6 +100,37 @@ public sealed class ListenBrainzTrackRadioDiscoveryTests
             Create(new FakeClient(), new FakeYouTube()).DiscoverAsync(Seed, "http://localhost", cancellation.Token));
     }
 
+    [Fact]
+    public async Task MatchesVevoChannelAndLabelChannelArtistDashTitle()
+    {
+        const string recordingTwo = "44444444-4444-4444-4444-444444444444";
+        const string relatedTwo = "55555555-5555-5555-5555-555555555555";
+        var client = new FakeClient
+        {
+            Candidates = [Candidate(Recording, Related), Candidate(recordingTwo, relatedTwo)],
+            Metadata = new Dictionary<string, ListenBrainzRecordingMetadataDto>
+            {
+                [Recording] = MetadataFor("Signal Fire", "North Star", Related, 210_000),
+                [recordingTwo] = MetadataFor("Echoes", "Silver Wave", relatedTwo, 200_000)
+            }
+        };
+        var youtube = new FakeYouTube
+        {
+            Results =
+            [
+                Track("North StarVEVO", "Signal Fire", 210),
+                Track("Label Records", "Silver Wave - Echoes", 200)
+            ]
+        };
+
+        var result = await Create(client, youtube).DiscoverAsync(Seed, "http://localhost");
+
+        Assert.Equal(2, result.Count);
+        Assert.Equal("North Star", result[0].Track.Artist);
+        Assert.Equal("Silver Wave", result[1].Track.Artist);
+        Assert.Equal("Echoes", result[1].Track.Title);
+    }
+
     private static ListenBrainzTrackRadioDiscovery Create(FakeClient client, FakeYouTube youtube) => new(
         client, youtube,
         Options.Create(new ListenBrainzOptions { TrackRadioEnabled = true, MaxTrackRadioCandidatesToResolve = 20 }),

@@ -55,6 +55,7 @@ public sealed class ListenBrainzTrackRadioDiscovery(
                 unique.Select(c => c.RecordingMbid!).ToArray(), cancellationToken);
             var resolved = new List<ListenBrainzResolvedTrackCandidate>();
             var searchedEquivalentRecordings = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var toResolve = new List<(ListenBrainzRadioCandidate Candidate, ListenBrainzRecordingMetadataDto Details, string RelatedArtist)>();
             foreach (var candidate in unique)
             {
                 cancellationToken.ThrowIfCancellationRequested();
@@ -87,41 +88,57 @@ public sealed class ListenBrainzTrackRadioDiscovery(
                     continue;
                 }
 
-                IReadOnlyList<YouTubeCatalogTrack> matches;
-                try
-                {
-                    var query = $"{relatedCredit.Name} \"{details.Recording.Name}\"";
-                    matches = await youtube.SearchAsync(query, baseUrl, limit: 8, officialOnly: true, cancellationToken);
-                }
-                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
-                catch (Exception ex)
-                {
-                    diagnostics.YouTubeSearchFailed++;
-                    logger.LogDebug(ex, "ListenBrainz playback resolution failed for recording {RecordingMbid}", candidate.RecordingMbid);
-                    continue;
-                }
+                toResolve.Add((candidate, details, relatedCredit.Name));
+            }
 
-                var exact = matches.FirstOrDefault(track =>
-                    string.Equals(track.Provider, "youtube", StringComparison.OrdinalIgnoreCase)
-                    && SameIdentity(track.Artist, relatedCredit.Name)
-                    && SameIdentity(track.Title, details.Recording.Name)
-                    && !YouTubeProvider.IsOfficialOrVariantNoise(track.Title, track.Artist, track.DurationSeconds, string.Empty)
-                    && (details.Recording.LengthMilliseconds is not > 0
-                        || track.DurationSeconds > 0 && Math.Abs(track.DurationSeconds - details.Recording.LengthMilliseconds.Value / 1000d) <= 12));
-                if (exact is not null)
+            foreach (var batch in toResolve.Chunk(5))
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                var batchResults = await Task.WhenAll(batch.Select(async item =>
                 {
-                    resolved.Add(new ListenBrainzResolvedTrackCandidate(
-                        exact,
-                        candidate.RecordingMbid!,
-                        candidate.SimilarArtistMbid!,
-                        relatedCredit.Name,
+                    IReadOnlyList<YouTubeCatalogTrack> matches;
+                    try
+                    {
+                        var query = $"{item.RelatedArtist} {item.Details.Recording!.Name}";
+                        matches = await youtube.SearchAsync(query, baseUrl, limit: 8, officialOnly: true, cancellationToken);
+                    }
+                    catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
+                    catch (Exception ex)
+                    {
+                        logger.LogDebug(ex, "ListenBrainz playback resolution failed for recording {RecordingMbid}", item.Candidate.RecordingMbid);
+                        return (Status: "failed", Candidate: (ListenBrainzResolvedTrackCandidate?)null);
+                    }
+
+                    var exact = matches.FirstOrDefault(track =>
+                        string.Equals(track.Provider, "youtube", StringComparison.OrdinalIgnoreCase)
+                        && MatchesStrictIdentity(track, item.RelatedArtist, item.Details.Recording!.Name!)
+                        && !YouTubeProvider.IsOfficialOrVariantNoise(track.Title, track.Artist, track.DurationSeconds, string.Empty)
+                        && (item.Details.Recording.LengthMilliseconds is not > 0
+                            || track.DurationSeconds > 0 && Math.Abs(track.DurationSeconds - item.Details.Recording.LengthMilliseconds.Value / 1000d) <= 12));
+
+                    if (exact is null)
+                        return (Status: "no-match", Candidate: (ListenBrainzResolvedTrackCandidate?)null);
+
+                    var normalizedTrack = exact with
+                    {
+                        Artist = item.RelatedArtist,
+                        Title = item.Details.Recording!.Name!
+                    };
+                    return (Status: "matched", Candidate: (ListenBrainzResolvedTrackCandidate?)new ListenBrainzResolvedTrackCandidate(
+                        normalizedTrack,
+                        item.Candidate.RecordingMbid!,
+                        item.Candidate.SimilarArtistMbid!,
+                        item.RelatedArtist,
                         seed,
-                        candidate.TotalListenCount,
-                        candidate.DiscoverySource));
-                }
-                else
+                        item.Candidate.TotalListenCount,
+                        item.Candidate.DiscoverySource));
+                }));
+
+                foreach (var outcome in batchResults)
                 {
-                    diagnostics.NoStrictYouTubeMatch++;
+                    if (outcome.Status == "failed") diagnostics.YouTubeSearchFailed++;
+                    else if (outcome.Status == "no-match") diagnostics.NoStrictYouTubeMatch++;
+                    else if (outcome.Candidate is not null) resolved.Add(outcome.Candidate);
                 }
             }
 
@@ -170,6 +187,39 @@ public sealed class ListenBrainzTrackRadioDiscovery(
         public int EquivalentSearchSuppressed { get; set; }
         public int YouTubeSearchFailed { get; set; }
         public int NoStrictYouTubeMatch { get; set; }
+    }
+
+    private static bool MatchesStrictIdentity(YouTubeCatalogTrack track, string expectedArtist, string expectedTitle)
+    {
+        if (SameArtistIdentity(track.Artist, expectedArtist) && SameIdentity(track.Title, expectedTitle))
+            return true;
+
+        var separators = new[] { " - ", " – ", " — " };
+        foreach (var sep in separators)
+        {
+            var idx = track.Title.IndexOf(sep, StringComparison.Ordinal);
+            if (idx <= 0) continue;
+            var left = track.Title[..idx];
+            var right = track.Title[(idx + sep.Length)..];
+            if (SameArtistIdentity(left, expectedArtist) && SameIdentity(right, expectedTitle))
+                return true;
+        }
+
+        return false;
+    }
+
+    private static bool SameArtistIdentity(string? left, string? right) =>
+        NormalizeArtistSuffix(left) == NormalizeArtistSuffix(right);
+
+    private static string NormalizeArtistSuffix(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value)) return string.Empty;
+        var trimmed = value.Trim();
+        if (trimmed.EndsWith(" - Topic", StringComparison.OrdinalIgnoreCase))
+            trimmed = trimmed[..^" - Topic".Length].Trim();
+        if (trimmed.EndsWith("VEVO", StringComparison.OrdinalIgnoreCase) && trimmed.Length > 4)
+            trimmed = trimmed[..^4].Trim();
+        return Normalize(trimmed);
     }
 
     private static bool SameIdentity(string? left, string? right) => Normalize(left) == Normalize(right);
