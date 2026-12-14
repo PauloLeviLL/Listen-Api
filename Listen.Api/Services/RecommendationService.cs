@@ -718,59 +718,6 @@ public sealed class RecommendationService(
             .ToList();
     }
 
-    public async Task<IReadOnlyList<YouTubeCatalogTrack>> DiscoverTrackRadioCandidatesAsync(
-        YouTubeCatalogTrack seed,
-        string baseUrl,
-        int limit = 40,
-        CancellationToken ct = default)
-    {
-        if (seed is null || string.IsNullOrWhiteSpace(seed.Title) || string.IsNullOrWhiteSpace(seed.Artist))
-            return Array.Empty<YouTubeCatalogTrack>();
-
-        var collected = new List<YouTubeCatalogTrack>();
-        var seedKey = YouTubeProvider.BuildCanonicalTrackKey(seed.Artist, seed.Title);
-
-        try
-        {
-            var albums = await youtube.GetArtistAlbumsAsync(seed.Artist, baseUrl, ct);
-            foreach (var album in albums.Take(6))
-            {
-                if (album.Tracks is not null)
-                    foreach (var t in album.Tracks)
-                        if (t is not null && !string.IsNullOrWhiteSpace(t.ExternalId))
-                            collected.Add(t);
-            }
-        }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
-        catch (Exception ex) { logger.LogWarning(ex, "TrackRadio: artist albums source failed for {Artist}", seed.Artist); }
-
-        try
-        {
-            var searchResults = await youtube.SearchAsync($"{seed.Artist} {seed.Title}", baseUrl, limit: 12, officialOnly: true, ct);
-            collected.AddRange(searchResults);
-        }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
-        catch (Exception ex) { logger.LogWarning(ex, "TrackRadio: complementary search failed for {Artist} - {Title}", seed.Artist, seed.Title); }
-
-        var deduped = MergeAndDeduplicate(collected)
-            .Where(t => YouTubeProvider.BuildCanonicalTrackKey(t.Artist, t.Title) != seedKey)
-            .Where(t => !IsNoiseTrack(t))
-            .Take(Math.Clamp(limit, 1, 100))
-            .ToList();
-
-        return deduped;
-    }
-
-    public IReadOnlyList<YouTubeCatalogTrack> RankTrackRadioCandidates(
-        YouTubeCatalogTrack seed,
-        IEnumerable<YouTubeCatalogTrack> candidates,
-        IReadOnlyDictionary<string, UserTrackSignal>? signals = null)
-    {
-        var sourced = candidates.Select(track => new TrackRadioDiscoveryCandidate(
-            track, TrackRadioCandidateSource.LegacyDiscovery));
-        return RankTrackRadioCandidates(seed, sourced).Select(candidate => candidate.Track).ToArray();
-    }
-
     /// <summary>
     /// Uses discovery provenance as an ordering tier, not a numeric similarity score. ListenBrainz
     /// related-artist membership is a useful discovery signal, but does not claim track-level similarity.
@@ -800,12 +747,11 @@ public sealed class RecommendationService(
         }
 
         logger.LogInformation(
-            "TrackRadio ranking input={InputCandidates} valid={ValidCandidates} removedByArtistDiversity={RemovedByArtistDiversity} listenBrainz={ListenBrainzCandidates} legacy={LegacyCandidates}",
+            "TrackRadio ranking input={InputCandidates} valid={ValidCandidates} removedByArtistDiversity={RemovedByArtistDiversity} listenBrainz={ListenBrainzCandidates}",
             inputCandidates.Length,
             validCandidates.Length,
             validCandidates.Length - result.Count,
-            result.Count(candidate => candidate.Source == TrackRadioCandidateSource.ListenBrainz),
-            result.Count(candidate => candidate.Source == TrackRadioCandidateSource.LegacyDiscovery));
+            result.Count(candidate => candidate.Source == TrackRadioCandidateSource.ListenBrainz));
         return result;
     }
 

@@ -6,7 +6,6 @@ public sealed class ListenBrainzOptions
 
     public bool TrackRadioEnabled { get; set; }
     public int MaxTrackRadioCandidatesToResolve { get; set; } = 20;
-    public int MinimumValidTrackRadioCandidates { get; set; } = 20;
     public string BaseUrl { get; set; } = "https://api.listenbrainz.org";
     public string UserAgentContact { get; set; } = "https://github.com/PauloLeviLL/Listen-Api";
     public string? ApplicationVersion { get; set; }
@@ -42,11 +41,6 @@ public sealed class ListenBrainzOptions
             throw new InvalidOperationException("ListenBrainz:MinimumRequestInterval must be at least one second.");
         if (MaxTrackRadioCandidatesToResolve is < 1 or > 100)
             throw new InvalidOperationException("ListenBrainz:MaxTrackRadioCandidatesToResolve must be between 1 and 100.");
-        if (MinimumValidTrackRadioCandidates is < 1 or > 100)
-            throw new InvalidOperationException("ListenBrainz:MinimumValidTrackRadioCandidates must be between 1 and 100.");
-        if (MinimumValidTrackRadioCandidates > MaxTrackRadioCandidatesToResolve)
-            throw new InvalidOperationException("ListenBrainz:MinimumValidTrackRadioCandidates cannot exceed MaxTrackRadioCandidatesToResolve.");
-
         GetDefaultQuery().Validate();
     }
 }

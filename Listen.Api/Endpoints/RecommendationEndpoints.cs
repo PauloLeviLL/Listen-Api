@@ -6,6 +6,7 @@ using Listen.Api.Infrastructure.Providers;
 using Listen.Api.Infrastructure.ListenBrainz;
 using Listen.Api.Services;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Options;
 
 namespace Listen.Api.Endpoints;
 
@@ -37,7 +38,9 @@ public static class RecommendationEndpoints
             ClaimsPrincipal principal,
             RecommendationService recommender,
             TrackRadioDiscoveryPipeline trackRadioPipeline,
+            MusicBrainzSeedArtistResolver seedArtistResolver,
             TrackRadioBatchSelector trackRadioBatchSelector,
+            IOptions<ListenBrainzOptions> listenBrainzOptions,
             ListenDbContext db,
             IYouTubeProvider youtube,
             HttpContext http,
@@ -86,7 +89,12 @@ public static class RecommendationEndpoints
 
             var baseUrl = $"{http.Request.Scheme}://{http.Request.Host}";
             var seedArtistMbid = source?.Track.Artist.MusicBrainzArtistMbid;
-            var seedArtistName = source?.Track.Artist.Name ?? seed.Artist;
+            var seedResolution = listenBrainzOptions.Value.TrackRadioEnabled
+                ? await seedArtistResolver.ResolveAsync(seed, seedArtistMbid, ct)
+                : new MusicBrainzSeedResolution(seed, null, "feature-disabled");
+            seed = seedResolution.Seed;
+            seedArtistMbid = seedResolution.ArtistMbid;
+            var seedArtistName = seed.Artist;
             var candidates = await trackRadioPipeline.DiscoverAsync(
                 seed,
                 seedArtistName,
@@ -94,13 +102,16 @@ public static class RecommendationEndpoints
                 baseUrl,
                 normalizedLimit,
                 excluded,
-                (legacyLimit, token) => recommender.DiscoverTrackRadioCandidatesAsync(seed, baseUrl, legacyLimit, token),
                 ct);
             var ranked = recommender.RankTrackRadioCandidates(seed, candidates.Candidates);
             var batch = trackRadioBatchSelector.Select(ranked, normalizedLimit, excluded);
             var tracks = batch.Candidates.Select(candidate => candidate.Track).ToArray();
 
-            return Results.Ok(new TrackRadioResponse(seed, tracks, tracks.Length, batch.HasMore));
+            var sourceName = batch.Candidates.Count > 0 ? "listenbrainz-lb-radio" : "none";
+            var reason = seedArtistMbid is null && candidates.Candidates.Count == 0
+                ? seedResolution.Reason
+                : candidates.Reason;
+            return Results.Ok(new TrackRadioResponse(seed, tracks, tracks.Length, batch.HasMore, sourceName, reason));
         });
 
         group.MapPost("/events", async (
@@ -131,5 +142,7 @@ public sealed record TrackRadioResponse(
     YouTubeCatalogTrack Seed,
     IReadOnlyList<YouTubeCatalogTrack> Recommendations,
     int Count,
-    bool HasMore
+    bool HasMore,
+    string Source,
+    string Reason
 );

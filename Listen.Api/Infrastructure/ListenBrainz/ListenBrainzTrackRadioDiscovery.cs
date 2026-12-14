@@ -135,7 +135,7 @@ public sealed class ListenBrainzTrackRadioDiscovery(
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
         catch (Exception ex)
         {
-            logger.LogWarning(ex, "ListenBrainz Track Radio discovery failed; caller should use existing discovery.");
+            logger.LogWarning(ex, "ListenBrainz Track Radio discovery failed; no textual fallback will be used.");
             return Array.Empty<ListenBrainzResolvedTrackCandidate>();
         }
     }

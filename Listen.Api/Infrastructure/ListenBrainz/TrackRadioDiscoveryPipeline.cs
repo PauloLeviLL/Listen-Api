@@ -3,7 +3,7 @@ using Microsoft.Extensions.Options;
 
 namespace Listen.Api.Infrastructure.ListenBrainz;
 
-/// <summary>Runs ListenBrainz first and invokes legacy discovery only when LB is ineligible or below threshold.</summary>
+/// <summary>Uses ListenBrainz LB Radio as the only Track Radio discovery source.</summary>
 public sealed class TrackRadioDiscoveryPipeline(
     IListenBrainzTrackRadioSource listenBrainz,
     IOptions<ListenBrainzOptions> options,
@@ -16,139 +16,85 @@ public sealed class TrackRadioDiscoveryPipeline(
         string baseUrl,
         int desiredCount,
         IReadOnlySet<string> excludedIdentifiers,
-        Func<int, CancellationToken, Task<IReadOnlyList<YouTubeCatalogTrack>>> legacyDiscovery,
         CancellationToken cancellationToken = default)
     {
         var desired = Math.Clamp(desiredCount, 1, 100);
         var seedKey = YouTubeProvider.BuildCanonicalTrackKey(seed.Artist, seed.Title);
-        var seedArtistKey = NormalizeArtist(seedArtistName);
-        var excluded = new HashSet<string>(excludedIdentifiers, StringComparer.OrdinalIgnoreCase);
-        var fromListenBrainz = Array.Empty<TrackRadioDiscoveryCandidate>();
-        var lbResolved = 0;
-        var lbValidReferences = 0;
-        var lbAfterExclusions = 0;
-        var lbAfterDeduplication = 0;
-        var lbAfterDiversity = 0;
+        var candidates = Array.Empty<TrackRadioDiscoveryCandidate>();
+        var resolvedCount = 0;
+        var validCount = 0;
+        var excludedCount = 0;
+        var duplicateCount = 0;
+        var reason = !options.Value.TrackRadioEnabled ? "feature-disabled"
+            : !Guid.TryParse(seedArtistMbid, out _) ? "seed-artist-mbid-unavailable"
+            : "listenbrainz-empty";
 
         if (options.Value.TrackRadioEnabled && Guid.TryParse(seedArtistMbid, out _))
         {
-            IReadOnlyList<ListenBrainzResolvedTrackCandidate> resolved;
             try
             {
-                resolved = await listenBrainz.DiscoverAsync(seedArtistMbid, baseUrl, cancellationToken);
+                var resolved = await listenBrainz.DiscoverAsync(seedArtistMbid, baseUrl, cancellationToken);
+                resolvedCount = resolved.Count;
+                var valid = resolved
+                    .Select(candidate => new TrackRadioDiscoveryCandidate(
+                        candidate.Track,
+                        TrackRadioCandidateSource.ListenBrainz,
+                        candidate.RecordingMbid,
+                        candidate.SimilarArtistMbid,
+                        candidate.SimilarArtistName,
+                        candidate.SeedArtistMbid,
+                        candidate.TotalListenCount,
+                        candidate.DiscoverySource))
+                    .Where(candidate => TrackRadioProviderReference.HasValidShape(candidate.Track))
+                    .ToArray();
+                validCount = valid.Length;
+                var afterExclusions = valid.Where(candidate => !IsSeedOrExcluded(
+                    candidate.Track, candidate.RelatedArtistMbid, seedKey, seedArtistMbid, excludedIdentifiers)).ToArray();
+                excludedCount = valid.Length - afterExclusions.Length;
+                var unique = afterExclusions
+                    .GroupBy(candidate => YouTubeProvider.BuildCanonicalTrackKey(candidate.Track.Artist, candidate.Track.Title), StringComparer.OrdinalIgnoreCase)
+                    .Select(group => group.First())
+                    .ToArray();
+                duplicateCount = afterExclusions.Length - unique.Length;
+
+                var artistCounts = new Dictionary<string, int>(StringComparer.Ordinal);
+                candidates = unique.Where(candidate =>
+                {
+                    var artist = NormalizeArtist(candidate.Track.Artist);
+                    artistCounts.TryGetValue(artist, out var count);
+                    if (count >= 2) return false;
+                    artistCounts[artist] = count + 1;
+                    return true;
+                }).Take(desired).ToArray();
+                reason = candidates.Length == 0 ? "no-valid-listenbrainz-candidates" : "listenbrainz-lb-radio";
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
             catch (Exception ex)
             {
-                logger.LogWarning(ex, "ListenBrainz Track Radio source failed; continuing with legacy discovery.");
-                resolved = Array.Empty<ListenBrainzResolvedTrackCandidate>();
-            }
-            lbResolved = resolved.Count;
-            var withValidReferences = resolved
-                .Select(candidate => new TrackRadioDiscoveryCandidate(
-                    candidate.Track,
-                    TrackRadioCandidateSource.ListenBrainz,
-                    candidate.RecordingMbid,
-                    candidate.SimilarArtistMbid,
-                    candidate.SimilarArtistName,
-                    candidate.SeedArtistMbid,
-                    candidate.TotalListenCount,
-                    candidate.DiscoverySource))
-                .Where(candidate => TrackRadioProviderReference.HasValidShape(candidate.Track))
-                .ToArray();
-            lbValidReferences = withValidReferences.Length;
-            var afterExclusions = withValidReferences
-                .Where(candidate => !IsSeedOrExcluded(
-                    candidate.Track, candidate.RelatedArtistMbid, candidate.RelatedArtistName,
-                    seedKey, seedArtistMbid, seedArtistKey, excluded))
-                .ToArray();
-            lbAfterExclusions = afterExclusions.Length;
-            fromListenBrainz = afterExclusions
-                .GroupBy(candidate => YouTubeProvider.BuildCanonicalTrackKey(candidate.Track.Artist, candidate.Track.Title), StringComparer.OrdinalIgnoreCase)
-                .Select(group => group.First())
-                .ToArray();
-            lbAfterDeduplication = fromListenBrainz.Length;
-
-            var threshold = Math.Min(desired, options.Value.MinimumValidTrackRadioCandidates);
-            lbAfterDiversity = CountAfterArtistDiversityCap(fromListenBrainz);
-            if (lbAfterDiversity >= threshold)
-            {
-                var counts = new TrackRadioDiscoveryCounts(
-                    lbResolved, lbValidReferences, lbAfterExclusions, lbAfterDeduplication,
-                    lbAfterDiversity, 0, 0, 0, fromListenBrainz.Length);
-                LogSummary(seedArtistMbid, counts, fallbackUsed: false, legacyRequestedLimit: 0);
-                return new TrackRadioDiscoveryResult(fromListenBrainz, counts, false, 0);
+                reason = "listenbrainz-error";
+                logger.LogWarning(ex, "TrackRadio ListenBrainz discovery failed; no textual fallback will be used. seedArtistMbid={SeedArtistMbid}", seedArtistMbid);
             }
         }
 
         cancellationToken.ThrowIfCancellationRequested();
-        var remaining = Math.Max(1, desired - lbAfterDiversity);
-        var legacyRequestedLimit = Math.Clamp(remaining * 3, 1, 100);
-        var legacy = await legacyDiscovery(legacyRequestedLimit, cancellationToken);
-        var legacyReturned = legacy.Count;
-        var legacyValidReferences = legacy
-            .Where(TrackRadioProviderReference.HasValidShape)
-            .ToArray();
-        var legacyAfterExclusions = legacyValidReferences
-            .Select(track => new TrackRadioDiscoveryCandidate(track, TrackRadioCandidateSource.LegacyDiscovery))
-            .Where(candidate => !IsSeedOrExcluded(
-                candidate.Track, null, candidate.Track.Artist,
-                seedKey, seedArtistMbid, seedArtistKey, excluded))
-            .ToArray();
-
-        var combined = new List<TrackRadioDiscoveryCandidate>(fromListenBrainz);
-        combined.AddRange(legacyAfterExclusions);
-
-        var deduplicated = combined
-            .GroupBy(candidate => YouTubeProvider.BuildCanonicalTrackKey(candidate.Track.Artist, candidate.Track.Title), StringComparer.OrdinalIgnoreCase)
-            .Select(group => group.First())
-            .ToArray();
-        var finalCounts = new TrackRadioDiscoveryCounts(
-            lbResolved, lbValidReferences, lbAfterExclusions, lbAfterDeduplication,
-            lbAfterDiversity, legacyReturned, legacyValidReferences.Length,
-            legacyAfterExclusions.Length, deduplicated.Length);
-        LogSummary(seedArtistMbid, finalCounts, fallbackUsed: true, legacyRequestedLimit);
-        return new TrackRadioDiscoveryResult(deduplicated, finalCounts, true, legacyRequestedLimit);
-    }
-
-    private void LogSummary(
-        string? seedArtistMbid,
-        TrackRadioDiscoveryCounts counts,
-        bool fallbackUsed,
-        int legacyRequestedLimit) =>
+        var counts = new TrackRadioDiscoveryCounts(
+            resolvedCount, validCount, validCount - excludedCount, validCount - excludedCount - duplicateCount,
+            candidates.Length);
         logger.LogInformation(
-            "TrackRadio discovery seedArtistMbid={SeedArtistMbid} lbResolved={LbResolved} lbInvalidReferences={LbInvalidReferences} lbExcluded={LbExcluded} lbDuplicates={LbDuplicates} lbRemovedByArtistDiversity={LbRemovedByArtistDiversity} lbEffective={LbEffective} legacyFallbackUsed={LegacyFallbackUsed} legacyRequestedLimit={LegacyRequestedLimit} legacyReturned={LegacyReturned} legacyInvalidReferences={LegacyInvalidReferences} legacyExcluded={LegacyExcluded} combinedDuplicates={CombinedDuplicates} finalCandidates={FinalCandidates}",
-            seedArtistMbid,
-            counts.ListenBrainzResolved,
-            counts.ListenBrainzResolved - counts.ListenBrainzValidReferences,
-            counts.ListenBrainzValidReferences - counts.ListenBrainzAfterExclusions,
-            counts.ListenBrainzAfterExclusions - counts.ListenBrainzAfterDeduplication,
-            counts.ListenBrainzAfterDeduplication - counts.ListenBrainzAfterDiversity,
-            counts.ListenBrainzAfterDiversity,
-            fallbackUsed,
-            legacyRequestedLimit,
-            counts.LegacyReturned,
-            counts.LegacyReturned - counts.LegacyValidReferences,
-            counts.LegacyValidReferences - counts.LegacyAfterExclusions,
-            counts.ListenBrainzAfterDeduplication + counts.LegacyAfterExclusions - counts.CombinedAfterDeduplication,
-            counts.CombinedAfterDeduplication);
-
-    private static int CountAfterArtistDiversityCap(IEnumerable<TrackRadioDiscoveryCandidate> candidates) =>
-        candidates.GroupBy(candidate => NormalizeArtist(candidate.Track.Artist), StringComparer.Ordinal)
-            .Sum(group => Math.Min(2, group.Count()));
+            "TrackRadio discovery seedArtist={SeedArtist} seedArtistMbid={SeedArtistMbid} source={Source} resolved={Resolved} invalid={Invalid} excluded={Excluded} duplicates={Duplicates} afterArtistDiversity={AfterArtistDiversity} requested={Requested} finalCandidates={FinalCandidates}",
+            seedArtistName, seedArtistMbid, reason, resolvedCount, resolvedCount - validCount, excludedCount, duplicateCount, candidates.Length, desired, candidates.Length);
+        return new TrackRadioDiscoveryResult(candidates, counts, reason);
+    }
 
     private static bool IsSeedOrExcluded(
         YouTubeCatalogTrack track,
         string? candidateArtistMbid,
-        string? candidateArtistName,
         string seedKey,
         string? seedArtistMbid,
-        string seedArtistKey,
         IReadOnlySet<string> excluded) =>
         YouTubeProvider.BuildCanonicalTrackKey(track.Artist, track.Title) == seedKey
         || !string.IsNullOrWhiteSpace(seedArtistMbid)
             && string.Equals(candidateArtistMbid, seedArtistMbid, StringComparison.OrdinalIgnoreCase)
-        || string.Equals(NormalizeArtist(candidateArtistName), seedArtistKey, StringComparison.Ordinal)
         || excluded.Contains($"{track.Provider}::{track.ExternalId}");
 
     private static string NormalizeArtist(string? artist) =>

@@ -98,6 +98,19 @@ builder.Services.AddScoped<ListenBrainzTrackRadioDiscovery>();
 builder.Services.AddScoped<IListenBrainzTrackRadioSource>(sp => sp.GetRequiredService<ListenBrainzTrackRadioDiscovery>());
 builder.Services.AddScoped<TrackRadioDiscoveryPipeline>();
 builder.Services.AddScoped<TrackRadioBatchSelector>();
+builder.Services.AddSingleton<MusicBrainzRequestGate>();
+builder.Services.AddHttpClient<MusicBrainzSeedArtistResolver>((services, client) =>
+{
+    client.BaseAddress = new Uri("https://musicbrainz.org/ws/2/", UriKind.Absolute);
+    client.Timeout = TimeSpan.FromSeconds(12);
+    var options = services.GetRequiredService<Microsoft.Extensions.Options.IOptions<ListenBrainzOptions>>().Value;
+    var version = typeof(MusicBrainzSeedArtistResolver).Assembly.GetName().Version?.ToString(3) ?? "1.0.0";
+    var userAgentVersion = string.IsNullOrWhiteSpace(options.ApplicationVersion) ? version : options.ApplicationVersion.Trim();
+    client.DefaultRequestHeaders.UserAgent.ParseAdd($"Listen/{userAgentVersion} ({options.UserAgentContact})");
+    client.DefaultRequestHeaders.Accept.ParseAdd("application/json");
+})
+    .ConfigurePrimaryHttpMessageHandler(CreatePooledHandler)
+    .AddHttpMessageHandler<ExternalHttpMetricsHandler>();
 
 builder.Services.AddSingleton<YouTubeProvider>();
 builder.Services.AddSingleton<IYouTubeProvider>(sp => sp.GetRequiredService<YouTubeProvider>());

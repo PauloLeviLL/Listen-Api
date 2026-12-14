@@ -38,8 +38,7 @@ public sealed record ListenBrainzResolvedTrackCandidate(
 
 public enum TrackRadioCandidateSource
 {
-    LegacyDiscovery = 0,
-    ListenBrainz = 1
+    ListenBrainz = 0
 }
 
 public sealed record TrackRadioDiscoveryCandidate(
@@ -57,17 +56,12 @@ public sealed record TrackRadioDiscoveryCounts(
     int ListenBrainzValidReferences,
     int ListenBrainzAfterExclusions,
     int ListenBrainzAfterDeduplication,
-    int ListenBrainzAfterDiversity,
-    int LegacyReturned,
-    int LegacyValidReferences,
-    int LegacyAfterExclusions,
-    int CombinedAfterDeduplication);
+    int ListenBrainzAfterDiversity);
 
 public sealed record TrackRadioDiscoveryResult(
     IReadOnlyList<TrackRadioDiscoveryCandidate> Candidates,
     TrackRadioDiscoveryCounts Counts,
-    bool LegacyFallbackUsed,
-    int LegacyRequestedLimit);
+    string Reason = "unknown");
 
 public sealed record TrackRadioBatchSelection(
     IReadOnlyList<TrackRadioDiscoveryCandidate> Candidates,
