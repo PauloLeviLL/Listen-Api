@@ -8,7 +8,9 @@ namespace Listen.Api.Infrastructure.ListenBrainz;
 
 public interface IListenBrainzTrackRadioSource
 {
-    Task<IReadOnlyList<ListenBrainzResolvedTrackCandidate>> DiscoverAsync(
+    Task<ListenBrainzTrackRadioSourceResult> DiscoverAsync(
+        Guid userId,
+        string sessionId,
         string? seedArtistMbid,
         string baseUrl,
         CancellationToken cancellationToken = default);
@@ -18,59 +20,120 @@ public interface IListenBrainzTrackRadioSource
 public sealed class ListenBrainzTrackRadioDiscovery(
     IListenBrainzClient client,
     IYouTubeProvider youtube,
+    TrackRadioDiscoverySessionStore sessions,
     IOptions<ListenBrainzOptions> options,
     ILogger<ListenBrainzTrackRadioDiscovery> logger) : IListenBrainzTrackRadioSource
 {
-    public async Task<IReadOnlyList<ListenBrainzResolvedTrackCandidate>> DiscoverAsync(
+    public Task<ListenBrainzTrackRadioSourceResult> DiscoverAsync(
+        string? seedArtistMbid,
+        string baseUrl,
+        CancellationToken cancellationToken = default) =>
+        DiscoverAsync(Guid.Empty, "test-session", seedArtistMbid, baseUrl, cancellationToken);
+
+    public async Task<ListenBrainzTrackRadioSourceResult> DiscoverAsync(
+        Guid userId,
+        string sessionId,
         string? seedArtistMbid,
         string baseUrl,
         CancellationToken cancellationToken = default)
     {
         if (!options.Value.TrackRadioEnabled || !Guid.TryParse(seedArtistMbid, out var seedId))
-            return Array.Empty<ListenBrainzResolvedTrackCandidate>();
+            return new ListenBrainzTrackRadioSourceResult(Array.Empty<ListenBrainzResolvedTrackCandidate>());
 
+        var seed = seedId.ToString("D");
+        TrackRadioSessionSeedScope seedScope;
         try
         {
-            var seed = seedId.ToString("D");
-            var candidates = await client.GetArtistRadioAsync(seed, cancellationToken: cancellationToken);
-            var identityValid = candidates
-                .Where(c => Guid.TryParse(c.RecordingMbid, out _)
-                    && Guid.TryParse(c.SimilarArtistMbid, out _)
-                    && !string.Equals(c.SimilarArtistMbid, seed, StringComparison.OrdinalIgnoreCase))
-                .ToArray();
-            var uniqueRecordings = identityValid
-                .GroupBy(c => c.RecordingMbid!, StringComparer.OrdinalIgnoreCase)
-                .Select(g => g.First())
-                .ToArray();
-            var unique = InterleaveArtists(uniqueRecordings, options.Value.MaxTrackRadioCandidatesToResolve);
-            var diagnostics = new DiscoveryDiagnostics(candidates.Count, identityValid.Length,
-                uniqueRecordings.Length, unique.Length);
-            if (unique.Length == 0)
+            seedScope = await sessions.GetSeedScopeAsync(userId, sessionId, seed,
+                () => client.GetArtistRadioAsync(seed, cancellationToken: cancellationToken), cancellationToken);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
+        catch (Exception ex)
+        {
+            logger.LogWarning(ex, "TrackRadio ListenBrainz root seed lookup failed. sessionId={SessionId}", sessionId);
+            return new ListenBrainzTrackRadioSourceResult(Array.Empty<ListenBrainzResolvedTrackCandidate>(), true,
+                Reason: "listenbrainz-temporarily-unavailable");
+        }
+        if (!seedScope.IsAllowed)
+            return new ListenBrainzTrackRadioSourceResult(Array.Empty<ListenBrainzResolvedTrackCandidate>(),
+                Reason: seedScope.Reason ?? "seed-outside-root-neighborhood");
+
+        TrackRadioDiscoverySessionState? stateSnapshot = null;
+        try
+        {
+        return await sessions.ExecuteAsync(userId, sessionId, seed, async state =>
+        {
+            stateSnapshot = state;
+            var rawCandidates = state.SourceCandidates;
+            if (rawCandidates is null)
             {
-                LogDiagnostics(seed, diagnostics, 0, 0);
-                return Array.Empty<ListenBrainzResolvedTrackCandidate>();
+                try
+                {
+                    rawCandidates = seedScope.InitialCandidates
+                        ?? await client.GetArtistRadioAsync(seed, cancellationToken: cancellationToken);
+                }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
+                catch (Exception ex)
+                {
+                    logger.LogWarning(ex, "TrackRadio ListenBrainz source temporarily unavailable. sessionId={SessionId}", sessionId);
+                    return new ListenBrainzTrackRadioSourceResult(state.ResolvedCandidates.ToArray(), true,
+                        Reason: "listenbrainz-temporarily-unavailable");
+                }
+                var identityValid = rawCandidates
+                    .Where(c => Guid.TryParse(c.RecordingMbid, out _)
+                        && Guid.TryParse(c.SimilarArtistMbid, out _)
+                        && !string.Equals(c.SimilarArtistMbid, seed, StringComparison.OrdinalIgnoreCase))
+                    .Where(c => seedScope.RelatedArtistMbids.Contains(c.SimilarArtistMbid!))
+                    .GroupBy(c => c.RecordingMbid!, StringComparer.OrdinalIgnoreCase)
+                    .Select(g => g.First())
+                    .ToArray();
+                state.SourceCandidates = rawCandidates = InterleaveArtists(identityValid, identityValid.Length);
             }
 
-            var metadata = await client.GetRecordingMetadataAsync(
-                unique.Select(c => c.RecordingMbid!).ToArray(), cancellationToken);
-            var resolved = new List<ListenBrainzResolvedTrackCandidate>();
-            var searchedEquivalentRecordings = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            var toResolve = new List<(ListenBrainzRadioCandidate Candidate, ListenBrainzRecordingMetadataDto Details, string RelatedArtist)>();
-            foreach (var candidate in unique)
+            var start = state.NextCandidateIndex;
+            var batch = rawCandidates.Skip(start).Take(options.Value.MaxTrackRadioCandidatesToResolve).ToArray();
+            IReadOnlyDictionary<string, ListenBrainzRecordingMetadataDto> metadata;
+            try
+            {
+                metadata = batch.Length == 0
+                    ? new Dictionary<string, ListenBrainzRecordingMetadataDto>()
+                    : await client.GetRecordingMetadataAsync(batch.Select(c => c.RecordingMbid!).ToArray(), cancellationToken);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
+            catch (Exception ex)
+            {
+                logger.LogWarning(ex, "TrackRadio MusicBrainz metadata temporarily unavailable. sessionId={SessionId}", sessionId);
+                return new ListenBrainzTrackRadioSourceResult(state.ResolvedCandidates.ToArray(), true,
+                    state.NextCandidateIndex < rawCandidates.Count, Reason: "musicbrainz-temporarily-unavailable");
+            }
+            var diagnostics = new DiscoveryDiagnostics(rawCandidates.Count, rawCandidates.Count, rawCandidates.Count, batch.Length);
+            var temporarilyUnavailable = false;
+            string? temporaryReason = null;
+            TimeSpan? retryAfter = null;
+
+            for (var index = 0; index < batch.Length; index++)
             {
                 cancellationToken.ThrowIfCancellationRequested();
+                var candidate = batch[index];
+                if (state.ProcessedRecordingMbids.Contains(candidate.RecordingMbid!))
+                {
+                    state.NextCandidateIndex = start + index + 1;
+                    continue;
+                }
                 if (!metadata.TryGetValue(candidate.RecordingMbid!, out var details)
                     || string.IsNullOrWhiteSpace(details.Recording?.Name)
                     || details.Artist?.Artists is not { Count: > 0 } credits)
                 {
                     diagnostics.MetadataRejected++;
+                    MarkProcessed(state, candidate);
+                    state.NextCandidateIndex = start + index + 1;
                     continue;
                 }
-
-                // Require a MusicBrainz credit matching the radio bucket and reject any seed credit.
                 if (credits.Any(a => string.Equals(a.ArtistMbid, seed, StringComparison.OrdinalIgnoreCase)))
                 {
                     diagnostics.SeedRecordingRejected++;
+                    MarkProcessed(state, candidate);
+                    state.NextCandidateIndex = start + index + 1;
                     continue;
                 }
                 var relatedCredit = credits.FirstOrDefault(a =>
@@ -78,84 +141,107 @@ public sealed class ListenBrainzTrackRadioDiscovery(
                 if (relatedCredit is null || string.IsNullOrWhiteSpace(relatedCredit.Name))
                 {
                     diagnostics.RelatedArtistRejected++;
+                    MarkProcessed(state, candidate);
+                    state.NextCandidateIndex = start + index + 1;
                     continue;
                 }
 
-                var equivalentRecordingKey = YouTubeProvider.BuildCanonicalTrackKey(relatedCredit.Name, details.Recording.Name);
-                if (!searchedEquivalentRecordings.Add(equivalentRecordingKey))
+                var equivalentKey = YouTubeProvider.BuildCanonicalTrackKey(relatedCredit.Name, details.Recording.Name);
+                if (state.SearchedTrackKeys.Contains(equivalentKey))
                 {
                     diagnostics.EquivalentSearchSuppressed++;
+                    MarkProcessed(state, candidate);
+                    state.NextCandidateIndex = start + index + 1;
                     continue;
                 }
 
-                toResolve.Add((candidate, details, relatedCredit.Name));
-            }
-
-            foreach (var batch in toResolve.Chunk(5))
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                var batchResults = await Task.WhenAll(batch.Select(async item =>
+                IReadOnlyList<YouTubeCatalogTrack> matches;
+                try
                 {
-                    IReadOnlyList<YouTubeCatalogTrack> matches;
-                    try
-                    {
-                        var query = $"{item.RelatedArtist} {item.Details.Recording!.Name}";
-                        matches = await youtube.SearchAsync(query, baseUrl, limit: 8, officialOnly: true, cancellationToken);
-                    }
-                    catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
-                    catch (Exception ex)
-                    {
-                        logger.LogDebug(ex, "ListenBrainz playback resolution failed for recording {RecordingMbid}", item.Candidate.RecordingMbid);
-                        return (Status: "failed", Candidate: (ListenBrainzResolvedTrackCandidate?)null);
-                    }
-
-                    var exact = matches.FirstOrDefault(track =>
-                        string.Equals(track.Provider, "youtube", StringComparison.OrdinalIgnoreCase)
-                        && MatchesStrictIdentity(track, item.RelatedArtist, item.Details.Recording!.Name!)
-                        && !YouTubeProvider.IsOfficialOrVariantNoise(track.Title, track.Artist, track.DurationSeconds, string.Empty)
-                        && (item.Details.Recording.LengthMilliseconds is not > 0
-                            || track.DurationSeconds > 0 && Math.Abs(track.DurationSeconds - item.Details.Recording.LengthMilliseconds.Value / 1000d) <= 12));
-
-                    if (exact is null)
-                        return (Status: "no-match", Candidate: (ListenBrainzResolvedTrackCandidate?)null);
-
-                    var normalizedTrack = exact with
-                    {
-                        Artist = item.RelatedArtist,
-                        Title = item.Details.Recording!.Name!
-                    };
-                    return (Status: "matched", Candidate: (ListenBrainzResolvedTrackCandidate?)new ListenBrainzResolvedTrackCandidate(
-                        normalizedTrack,
-                        item.Candidate.RecordingMbid!,
-                        item.Candidate.SimilarArtistMbid!,
-                        item.RelatedArtist,
-                        seed,
-                        item.Candidate.TotalListenCount,
-                        item.Candidate.DiscoverySource));
-                }));
-
-                foreach (var outcome in batchResults)
-                {
-                    if (outcome.Status == "failed") diagnostics.YouTubeSearchFailed++;
-                    else if (outcome.Status == "no-match") diagnostics.NoStrictYouTubeMatch++;
-                    else if (outcome.Candidate is not null) resolved.Add(outcome.Candidate);
+                    matches = await youtube.SearchAsync($"{relatedCredit.Name} {details.Recording.Name}", baseUrl,
+                        limit: 8, officialOnly: true, cancellationToken);
                 }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
+                catch (YoutubeExplode.Exceptions.RequestLimitExceededException ex)
+                {
+                    temporarilyUnavailable = true;
+                    temporaryReason = "youtube-rate-limited";
+                    logger.LogWarning(ex, "TrackRadio YouTube candidate search was rate limited; remaining candidates were deferred. sessionId={SessionId}", sessionId);
+                    break;
+                }
+                catch (YouTubeTemporarilyUnavailableException ex)
+                {
+                    temporarilyUnavailable = true;
+                    temporaryReason = "youtube-rate-limited";
+                    retryAfter = ex.RetryAfter;
+                    logger.LogWarning(ex, "TrackRadio YouTube candidate search was temporarily unavailable; remaining candidates were deferred. sessionId={SessionId}", sessionId);
+                    break;
+                }
+                catch (YouTubeRateLimitCircuitOpenException ex)
+                {
+                    temporarilyUnavailable = true;
+                    temporaryReason = "youtube-rate-limited";
+                    retryAfter = ex.RetryAfter;
+                    logger.LogWarning(ex, "TrackRadio YouTube candidate search was deferred by the provider rate-limit circuit. sessionId={SessionId}", sessionId);
+                    break;
+                }
+                catch (Exception ex)
+                {
+                    diagnostics.YouTubeSearchFailed++;
+                    temporarilyUnavailable = true;
+                    logger.LogWarning(ex, "TrackRadio YouTube candidate search failed temporarily; remaining candidates were deferred. sessionId={SessionId}", sessionId);
+                    break;
+                }
+
+                state.SearchedTrackKeys.Add(equivalentKey);
+                MarkProcessed(state, candidate);
+                state.NextCandidateIndex = start + index + 1;
+                var exact = matches.FirstOrDefault(track =>
+                    string.Equals(track.Provider, "youtube", StringComparison.OrdinalIgnoreCase)
+                    && MatchesStrictIdentity(track, relatedCredit.Name, details.Recording.Name!)
+                    && !YouTubeProvider.IsOfficialOrVariantNoise(track.Title, track.Artist, track.DurationSeconds, string.Empty)
+                    && (details.Recording.LengthMilliseconds is not > 0
+                        || track.DurationSeconds > 0 && Math.Abs(track.DurationSeconds - details.Recording.LengthMilliseconds.Value / 1000d) <= 12));
+                if (exact is null)
+                {
+                    diagnostics.NoStrictYouTubeMatch++;
+                    continue;
+                }
+
+                var normalizedTrack = exact with { Artist = relatedCredit.Name, Title = details.Recording.Name! };
+                var resolved = new ListenBrainzResolvedTrackCandidate(normalizedTrack, candidate.RecordingMbid!,
+                    candidate.SimilarArtistMbid!, relatedCredit.Name, seed, candidate.TotalListenCount, candidate.DiscoverySource);
+                if (state.ResolvedCandidates.All(item => !string.Equals(
+                        YouTubeProvider.BuildCanonicalTrackKey(item.Track.Artist, item.Track.Title),
+                        YouTubeProvider.BuildCanonicalTrackKey(normalizedTrack.Artist, normalizedTrack.Title),
+                        StringComparison.OrdinalIgnoreCase)))
+                    state.ResolvedCandidates.Add(resolved);
             }
 
-            var deduplicated = resolved
-                .GroupBy(t => YouTubeProvider.BuildCanonicalTrackKey(t.Track.Artist, t.Track.Title), StringComparer.OrdinalIgnoreCase)
-                .Select(g => g.First())
-                .ToArray();
-            LogDiagnostics(seed, diagnostics, resolved.Count, deduplicated.Length);
-            return deduplicated;
+            var final = state.ResolvedCandidates.ToArray();
+            LogDiagnostics(seed, diagnostics, final.Length, final.Length);
+            logger.LogInformation("TrackRadio discovery session sessionId={SessionId} userId={UserId} seedArtistMbid={SeedArtistMbid} raw={Raw} processed={Processed} resolved={Resolved} nextCandidateIndex={NextCandidateIndex} hasMoreToProcess={HasMoreToProcess} temporarilyUnavailable={TemporarilyUnavailable}",
+                sessionId, userId, seed, rawCandidates.Count, state.NextCandidateIndex, final.Length,
+                state.NextCandidateIndex, state.NextCandidateIndex < rawCandidates.Count, temporarilyUnavailable);
+            var reason = temporarilyUnavailable ? temporaryReason ?? "youtube-temporarily-unavailable" : null;
+            return new ListenBrainzTrackRadioSourceResult(final, temporarilyUnavailable,
+                state.NextCandidateIndex < rawCandidates.Count, retryAfter, reason);
+        }, cancellationToken);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
         catch (Exception ex)
         {
-            logger.LogWarning(ex, "ListenBrainz Track Radio discovery failed; no textual fallback will be used.");
-            return Array.Empty<ListenBrainzResolvedTrackCandidate>();
+            logger.LogWarning(ex, "TrackRadio discovery session failed. sessionId={SessionId}", sessionId);
+            return new ListenBrainzTrackRadioSourceResult(stateSnapshot?.ResolvedCandidates.ToArray()
+                ?? Array.Empty<ListenBrainzResolvedTrackCandidate>(), true,
+                stateSnapshot?.SourceCandidates is { } candidates
+                    && stateSnapshot.NextCandidateIndex < candidates.Count,
+                Reason: "discovery-temporarily-unavailable");
         }
     }
+
+    private static void MarkProcessed(TrackRadioDiscoverySessionState state, ListenBrainzRadioCandidate candidate) =>
+        state.ProcessedRecordingMbids.Add(candidate.RecordingMbid!);
 
     private void LogDiagnostics(string seedArtistMbid, DiscoveryDiagnostics diagnostics, int resolved, int deduplicated) =>
         logger.LogInformation(

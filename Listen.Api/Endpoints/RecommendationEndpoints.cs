@@ -36,6 +36,7 @@ public static class RecommendationEndpoints
             string externalId,
             int? limit,
             string? exclude,
+            string? sessionId,
             ClaimsPrincipal principal,
             RecommendationService recommender,
             TrackRadioDiscoveryPipeline trackRadioPipeline,
@@ -51,6 +52,12 @@ public static class RecommendationEndpoints
             var logger = loggerFactory.CreateLogger("TrackRadio");
             if (!TryGetUserId(principal, out var userId))
                 return Results.Unauthorized();
+
+            if (sessionId is not null && !Guid.TryParse(sessionId, out _))
+                return Results.BadRequest(new { message = "sessionId deve ser um UUID válido." });
+            var discoverySessionId = Guid.TryParse(sessionId, out var parsedSessionId)
+                ? parsedSessionId.ToString("D")
+                : Guid.NewGuid().ToString("D");
 
             if (string.IsNullOrWhiteSpace(provider) || string.IsNullOrWhiteSpace(externalId))
                 return Results.BadRequest(new { message = "provider e externalId são obrigatórios." });
@@ -89,9 +96,33 @@ public static class RecommendationEndpoints
                 // directly so MusicBrainz receives the actual track identity for every UI source.
                 if (!string.Equals(provider, "youtube", StringComparison.OrdinalIgnoreCase))
                     return Results.NotFound(new { message = "A faixa inicial não está vinculada ao catálogo reproduzível." });
-                var found = await youtube.GetTrackByIdAsync(externalId, $"{http.Request.Scheme}://{http.Request.Host}", ct);
+                YouTubeCatalogTrack? found;
+                try
+                {
+                    found = await youtube.GetTrackByIdAsync(externalId, $"{http.Request.Scheme}://{http.Request.Host}", ct);
+                }
+                catch (YouTubeTemporarilyUnavailableException ex)
+                {
+                    logger.LogWarning(ex, "TrackRadio seed metadata temporarily unavailable correlation_id={CorrelationId}", PerformanceCorrelation.CurrentId);
+                    if (ex.RetryAfter is { } retryAfter && retryAfter > TimeSpan.Zero)
+                        http.Response.Headers.RetryAfter = Math.Ceiling(retryAfter.TotalSeconds).ToString(System.Globalization.CultureInfo.InvariantCulture);
+                    return Results.Problem(statusCode: StatusCodes.Status503ServiceUnavailable,
+                        title: "A descoberta está temporariamente indisponível.",
+                        detail: "O YouTube limitou temporariamente a consulta dos metadados da faixa inicial.");
+                }
+                catch (YouTubeMetadataResolutionException ex)
+                {
+                    logger.LogWarning(ex, "TrackRadio seed metadata resolution failed correlation_id={CorrelationId}", PerformanceCorrelation.CurrentId);
+                    return Results.Problem(statusCode: StatusCodes.Status503ServiceUnavailable,
+                        title: "Não foi possível consultar os metadados da faixa inicial.");
+                }
+                catch (YouTubeVideoUnavailableException ex)
+                {
+                    logger.LogInformation(ex, "TrackRadio seed video is missing or unavailable correlation_id={CorrelationId}", PerformanceCorrelation.CurrentId);
+                    return Results.NotFound(new { message = "A faixa inicial não foi encontrada ou está indisponível no YouTube." });
+                }
                 if (found is null)
-                    return Results.NotFound(new { message = "Faixa inicial não encontrada." });
+                    return Results.NotFound(new { message = "Identificador de faixa inválido ou vídeo não encontrado." });
                 seed = found;
             }
 
@@ -112,6 +143,8 @@ public static class RecommendationEndpoints
                 PerformanceCorrelation.CurrentId, provider, externalId, seed.Title, seed.Artist, source is not null,
                 seedArtistMbid is not null, seedResolution.Reason);
             var candidates = await trackRadioPipeline.DiscoverAsync(
+                userId,
+                discoverySessionId,
                 seed,
                 seedArtistName,
                 seedArtistMbid,
@@ -119,6 +152,18 @@ public static class RecommendationEndpoints
                 normalizedLimit,
                 excluded,
                 ct);
+            if (candidates.TemporarilyUnavailable && candidates.Candidates.Count == 0)
+            {
+                if (candidates.RetryAfter is { } retryAfter && retryAfter > TimeSpan.Zero)
+                    http.Response.Headers.RetryAfter = Math.Ceiling(retryAfter.TotalSeconds).ToString(System.Globalization.CultureInfo.InvariantCulture);
+                return Results.Problem(statusCode: StatusCodes.Status503ServiceUnavailable,
+                    title: "A descoberta está temporariamente indisponível.",
+                    detail: candidates.Reason == "youtube-rate-limited"
+                        ? "O YouTube limitou temporariamente a resolução de recomendações."
+                        : "Uma dependência externa da descoberta está temporariamente indisponível.");
+            }
+            if (candidates.TemporarilyUnavailable && candidates.RetryAfter is { } partialRetryAfter && partialRetryAfter > TimeSpan.Zero)
+                http.Response.Headers.RetryAfter = Math.Ceiling(partialRetryAfter.TotalSeconds).ToString(System.Globalization.CultureInfo.InvariantCulture);
             var ranked = recommender.RankTrackRadioCandidates(seed, candidates.Candidates);
             var batch = trackRadioBatchSelector.Select(ranked, normalizedLimit, excluded);
             var tracks = batch.Candidates.Select(candidate => candidate.Track).ToArray();
@@ -130,7 +175,8 @@ public static class RecommendationEndpoints
             logger.LogInformation(
                 "TrackRadio endpoint completed correlation_id={CorrelationId} source={Source} reason={Reason} discovered={Discovered} ranked={Ranked} returned={Returned} hasMore={HasMore}",
                 PerformanceCorrelation.CurrentId, sourceName, reason, candidates.Candidates.Count, ranked.Count, tracks.Length, batch.HasMore);
-            return Results.Ok(new TrackRadioResponse(seed, tracks, tracks.Length, batch.HasMore, sourceName, reason));
+            return Results.Ok(new TrackRadioResponse(seed, tracks, tracks.Length, batch.HasMore, sourceName, reason,
+                discoverySessionId, candidates.HasMoreToProcess, candidates.TemporarilyUnavailable));
         });
 
         group.MapPost("/events", async (
@@ -163,5 +209,8 @@ public sealed record TrackRadioResponse(
     int Count,
     bool HasMore,
     string Source,
-    string Reason
+    string Reason,
+    string SessionId,
+    bool HasCandidatesToProcess = false,
+    bool TemporarilyUnavailable = false
 );

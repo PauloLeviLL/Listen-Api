@@ -24,6 +24,9 @@ builder.Services.AddDbContext<ListenDbContext>((services, options) =>
     options.UseNpgsql(builder.Configuration.GetConnectionString("DefaultConnection"))
         .AddInterceptors(services.GetRequiredService<DatabaseCommandMetricsInterceptor>()));
 builder.Services.AddTransient<ExternalHttpMetricsHandler>();
+builder.Services.AddSingleton(TimeProvider.System);
+builder.Services.AddSingleton<YouTubeRateLimitCircuit>();
+builder.Services.AddTransient<YouTubeRateLimitCircuitHandler>();
 
 builder.Services.AddMemoryCache();
 
@@ -39,7 +42,8 @@ builder.Services.AddHttpClient("Deezer", client =>
 {
     client.Timeout = TimeSpan.FromSeconds(4);
     client.DefaultRequestHeaders.UserAgent.ParseAdd("ListenApi/1.0");
-}).ConfigurePrimaryHttpMessageHandler(CreatePooledHandler).AddHttpMessageHandler<ExternalHttpMetricsHandler>();
+}).ConfigurePrimaryHttpMessageHandler(CreatePooledHandler)
+    .AddHttpMessageHandler<ExternalHttpMetricsHandler>();
 
 builder.Services.AddHttpClient("MediaLookup", client =>
 {
@@ -47,7 +51,8 @@ builder.Services.AddHttpClient("MediaLookup", client =>
     client.DefaultRequestHeaders.UserAgent.ParseAdd(
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36");
     client.DefaultRequestHeaders.AcceptLanguage.ParseAdd("pt-BR,pt;q=0.9,en;q=0.8");
-}).ConfigurePrimaryHttpMessageHandler(CreatePooledHandler).AddHttpMessageHandler<ExternalHttpMetricsHandler>();
+}).ConfigurePrimaryHttpMessageHandler(CreatePooledHandler)
+    .AddHttpMessageHandler<ExternalHttpMetricsHandler>();
 
 builder.Services.AddHttpClient("YoutubeExplode", client =>
 {
@@ -55,7 +60,9 @@ builder.Services.AddHttpClient("YoutubeExplode", client =>
     client.DefaultRequestHeaders.UserAgent.ParseAdd(
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36");
     client.DefaultRequestHeaders.AcceptLanguage.ParseAdd("pt-BR,pt;q=0.9,en;q=0.8");
-}).ConfigurePrimaryHttpMessageHandler(CreatePooledHandler).AddHttpMessageHandler<ExternalHttpMetricsHandler>();
+}).ConfigurePrimaryHttpMessageHandler(CreatePooledHandler)
+    .AddHttpMessageHandler<ExternalHttpMetricsHandler>()
+    .AddHttpMessageHandler<YouTubeRateLimitCircuitHandler>();
 
 builder.Services.AddOptions<ListenBrainzOptions>()
     .BindConfiguration(ListenBrainzOptions.SectionName)
@@ -96,6 +103,7 @@ builder.Services.AddHttpClient<ListenBrainzClient>((services, client) =>
 builder.Services.AddTransient<IListenBrainzClient>(sp => sp.GetRequiredService<ListenBrainzClient>());
 builder.Services.AddScoped<ListenBrainzTrackRadioDiscovery>();
 builder.Services.AddScoped<IListenBrainzTrackRadioSource>(sp => sp.GetRequiredService<ListenBrainzTrackRadioDiscovery>());
+builder.Services.AddSingleton<TrackRadioDiscoverySessionStore>();
 builder.Services.AddScoped<TrackRadioDiscoveryPipeline>();
 builder.Services.AddScoped<TrackRadioBatchSelector>();
 builder.Services.AddSingleton<MusicBrainzRequestGate>();

@@ -139,12 +139,12 @@ public sealed class TrackRadioPipelineTests
     {
         public int Calls { get; private set; }
         public Exception? Failure { get; init; }
-        public Task<IReadOnlyList<ListenBrainzResolvedTrackCandidate>> DiscoverAsync(string? seedArtistMbid, string baseUrl, CancellationToken cancellationToken = default)
+        public Task<ListenBrainzTrackRadioSourceResult> DiscoverAsync(Guid userId, string sessionId, string? seedArtistMbid, string baseUrl, CancellationToken cancellationToken = default)
         {
             Calls++;
             cancellationToken.ThrowIfCancellationRequested();
             if (Failure is not null) throw Failure;
-            return Task.FromResult<IReadOnlyList<ListenBrainzResolvedTrackCandidate>>(candidates);
+            return Task.FromResult(new ListenBrainzTrackRadioSourceResult(candidates));
         }
     }
 }

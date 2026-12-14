@@ -9,7 +9,20 @@ public sealed class TrackRadioDiscoveryPipeline(
     IOptions<ListenBrainzOptions> options,
     ILogger<TrackRadioDiscoveryPipeline> logger)
 {
+    public Task<TrackRadioDiscoveryResult> DiscoverAsync(
+        YouTubeCatalogTrack seed,
+        string seedArtistName,
+        string? seedArtistMbid,
+        string baseUrl,
+        int desiredCount,
+        IReadOnlySet<string> excludedIdentifiers,
+        CancellationToken cancellationToken = default) =>
+        DiscoverAsync(Guid.Empty, "test-session", seed, seedArtistName, seedArtistMbid, baseUrl,
+            desiredCount, excludedIdentifiers, cancellationToken);
+
     public async Task<TrackRadioDiscoveryResult> DiscoverAsync(
+        Guid userId,
+        string sessionId,
         YouTubeCatalogTrack seed,
         string seedArtistName,
         string? seedArtistMbid,
@@ -25,6 +38,9 @@ public sealed class TrackRadioDiscoveryPipeline(
         var validCount = 0;
         var excludedCount = 0;
         var duplicateCount = 0;
+        var temporarilyUnavailable = false;
+        var hasMoreToProcess = false;
+        TimeSpan? retryAfter = null;
         var reason = !options.Value.TrackRadioEnabled ? "feature-disabled"
             : !Guid.TryParse(seedArtistMbid, out _) ? "seed-artist-mbid-unavailable"
             : "listenbrainz-empty";
@@ -33,7 +49,13 @@ public sealed class TrackRadioDiscoveryPipeline(
         {
             try
             {
-                var resolved = await listenBrainz.DiscoverAsync(seedArtistMbid, baseUrl, cancellationToken);
+                var discovery = await listenBrainz.DiscoverAsync(userId, sessionId, seedArtistMbid, baseUrl, cancellationToken);
+                var resolved = discovery.Candidates;
+                temporarilyUnavailable = discovery.TemporarilyUnavailable;
+                hasMoreToProcess = discovery.HasMoreToProcess;
+                retryAfter = discovery.RetryAfter;
+                if (temporarilyUnavailable && !string.IsNullOrWhiteSpace(discovery.Reason))
+                    reason = discovery.Reason;
                 resolvedCount = resolved.Count;
                 var valid = resolved
                     .Select(candidate => new TrackRadioDiscoveryCandidate(
@@ -66,7 +88,8 @@ public sealed class TrackRadioDiscoveryPipeline(
                     artistCounts[artist] = count + 1;
                     return true;
                 }).ToArray();
-                reason = candidates.Length == 0 ? "no-valid-listenbrainz-candidates" : "listenbrainz-lb-radio";
+                reason = temporarilyUnavailable ? discovery.Reason ?? "youtube-temporarily-unavailable"
+                    : candidates.Length == 0 ? "no-valid-listenbrainz-candidates" : "listenbrainz-lb-radio";
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
             catch (Exception ex)
@@ -83,7 +106,7 @@ public sealed class TrackRadioDiscoveryPipeline(
         logger.LogInformation(
             "TrackRadio discovery seedArtist={SeedArtist} seedArtistMbid={SeedArtistMbid} source={Source} resolved={Resolved} invalid={Invalid} excluded={Excluded} duplicates={Duplicates} afterArtistDiversity={AfterArtistDiversity} requested={Requested} finalCandidates={FinalCandidates}",
             seedArtistName, seedArtistMbid, reason, resolvedCount, resolvedCount - validCount, excludedCount, duplicateCount, candidates.Length, desired, candidates.Length);
-        return new TrackRadioDiscoveryResult(candidates, counts, reason);
+        return new TrackRadioDiscoveryResult(candidates, counts, reason, temporarilyUnavailable, hasMoreToProcess, retryAfter);
     }
 
     private static bool IsSeedOrExcluded(

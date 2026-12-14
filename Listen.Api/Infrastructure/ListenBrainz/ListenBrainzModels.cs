@@ -61,7 +61,17 @@ public sealed record TrackRadioDiscoveryCounts(
 public sealed record TrackRadioDiscoveryResult(
     IReadOnlyList<TrackRadioDiscoveryCandidate> Candidates,
     TrackRadioDiscoveryCounts Counts,
-    string Reason = "unknown");
+    string Reason = "unknown",
+    bool TemporarilyUnavailable = false,
+    bool HasMoreToProcess = false,
+    TimeSpan? RetryAfter = null);
+
+public sealed record ListenBrainzTrackRadioSourceResult(
+    IReadOnlyList<ListenBrainzResolvedTrackCandidate> Candidates,
+    bool TemporarilyUnavailable = false,
+    bool HasMoreToProcess = false,
+    TimeSpan? RetryAfter = null,
+    string? Reason = null);
 
 public sealed record TrackRadioBatchSelection(
     IReadOnlyList<TrackRadioDiscoveryCandidate> Candidates,

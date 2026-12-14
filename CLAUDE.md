@@ -76,13 +76,15 @@ PERFORMANCE_LOG.md              # Telemetria Perf.* e achados confirmados — le
 
 ## Sistema de recomendações (Track Radio)
 
-Pipeline (`/api/recommendations/track`): seed → `MusicBrainzSeedArtistResolver`/MBID curado em `CatalogArtists.MusicBrainzArtistMbid` → `TrackRadioDiscoveryPipeline` (ListenBrainz LB Radio) → filtragem de forma válida e exclusões (seed, já tocados, dedupe por chave canônica) → `TrackRankingService` → `TrackRadioBatchSelector` → `RecommendationService.FilterPlayableTrackRadioCandidatesAsync` (verificação de jogabilidade com concorrência limitada).
+Pipeline (`/api/recommendations/track`): seed de catálogo ou resolução exata pelo ID do YouTube → `MusicBrainzSeedArtistResolver`/MBID curado → sessão de candidatos LB Radio → validação MusicBrainz e resolução oficial estrita no YouTube → exclusões/diversidade → ranking e seleção HTTP. `FilterPlayableTrackRadioCandidatesAsync` não faz parte do caminho atual deste endpoint.
 
 Regras críticas (detalhadas em `docs/track-radio.md` — leia antes de alterar):
 
 - **Proveniência preservada**: cada candidato carrega sua fonte (`TrackRadioCandidateSource.ListenBrainz`) e MBIDs relacionados. Testes verificam isso explicitamente.
 - Sem MBID válido do artista seed (UUID), o pipeline retorna vazio com reason (`seed-artist-mbid-unavailable`) e **não** faz descoberta textual.
-- `HasMore` da resposta descreve candidatos adicionais **naquele resultado em memória**, não paginação upstream. O Desktop para o reabastecimento quando a resposta não traz candidatos novos.
+- A sessão da aplicação conserva o pool recebido e processa no máximo `MaxTrackRadioCandidatesToResolve` itens por lote; seu cursor local não é paginação upstream. A sessão é isolada por usuário, `sessionId` e MBID-semente e expira após duas horas em memória.
+- `HasMore` descreve recomendações já resolvidas ainda presentes no buffer; `HasCandidatesToProcess` sinaliza itens ainda não validados do pool recebido e não promete recomendações. `TemporarilyUnavailable` separa falhas externas de uma sessão sem candidatos utilizáveis.
+- YouTube 429 é indisponibilidade temporária, nunca “vídeo inexistente”. O API retorna 503 para falha da semente, observa `Retry-After` quando fornecido e interrompe as buscas restantes do lote.
 - Resolução de playback passa pelas checagens estritas oficiais de título/artista/duração do YouTube.
 
 ## Tratamento de erros

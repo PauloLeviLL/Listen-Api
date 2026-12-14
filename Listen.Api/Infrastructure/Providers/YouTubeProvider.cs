@@ -175,6 +175,7 @@ public sealed partial class YouTubeProvider : IDisposable, Listen.Api.Services.I
     private readonly IHttpClientFactory? _httpClientFactory;
     private readonly IConfiguration? _configuration;
     private readonly ILogger<YouTubeProvider>? _logger;
+    private readonly YouTubeRateLimitCircuit? _rateLimitCircuit;
     private static long _mediaLookupWaiters;
     private static long _albumResolutionWaiters;
     private readonly YoutubeClient _youtube;
@@ -185,12 +186,14 @@ public sealed partial class YouTubeProvider : IDisposable, Listen.Api.Services.I
         IMemoryCache cache,
         IHttpClientFactory? httpClientFactory = null,
         IConfiguration? configuration = null,
-        ILogger<YouTubeProvider>? logger = null)
+        ILogger<YouTubeProvider>? logger = null,
+        YouTubeRateLimitCircuit? rateLimitCircuit = null)
     {
         _cache = cache;
         _httpClientFactory = httpClientFactory;
         _configuration = configuration;
         _logger = logger;
+        _rateLimitCircuit = rateLimitCircuit;
         _youtube = new YoutubeClient(CreateClient("YoutubeExplode"));
     }
 
@@ -521,8 +524,16 @@ public sealed partial class YouTubeProvider : IDisposable, Listen.Api.Services.I
         bool officialOnly = true,
         CancellationToken ct = default)
     {
-        var detailed = await SearchDetailedAsync(query, baseUrl, limit, officialOnly, ct);
-        return detailed.Select(d => d.Track).ToList();
+        try
+        {
+            var detailed = await SearchDetailedAsync(query, baseUrl, limit, officialOnly, ct);
+            return detailed.Select(d => d.Track).ToList();
+        }
+        catch (YoutubeExplode.Exceptions.RequestLimitExceededException ex)
+        {
+            TimeSpan? retryAfter = _rateLimitCircuit?.TryGetRemaining(out var remaining) == true ? remaining : null;
+            throw new YouTubeTemporarilyUnavailableException("YouTube rate limit was exceeded during candidate search.", ex, retryAfter);
+        }
     }
 
     public async Task<YouTubeCatalogTrack?> GetTrackByIdAsync(
@@ -532,32 +543,67 @@ public sealed partial class YouTubeProvider : IDisposable, Listen.Api.Services.I
     {
         var parsedId = VideoId.TryParse(videoId);
         if (parsedId is null) return null;
+        var cacheKey = $"yt:video-metadata:v1:{parsedId.Value.Value}:{baseUrl}";
+        if (TryGetCacheItem<YouTubeCatalogTrack>(cacheKey, out var cached) && cached is not null)
+            return cached;
+
         try
         {
-            var video = await _youtube.Videos.GetAsync(parsedId.Value, ct);
-            var rawCleanTitle = StripVariantSuffixes(CleanTitle(video.Title));
-            var rawCleanArtist = CleanArtist(video.Author.ChannelTitle);
-            var (artist, title) = SplitArtistAndTitle(rawCleanTitle, rawCleanArtist);
-            var thumbnail = PickBestThumbnailUrl(video.Thumbnails, video.Id.Value, preferSquare: true)
-                ?? $"https://i.ytimg.com/vi/{video.Id.Value}/sddefault.jpg";
-            return new YouTubeCatalogTrack(
-                "youtube",
-                video.Id.Value,
-                title,
-                artist,
-                string.Empty,
-                (int)(video.Duration?.TotalSeconds ?? 0),
-                thumbnail,
-                $"{baseUrl}/api/catalog/stream/{video.Id.Value}");
+            return await RunSingleFlightAsync(cacheKey, async () =>
+            {
+                if (TryGetCacheItem<YouTubeCatalogTrack>(cacheKey, out var doubleChecked) && doubleChecked is not null)
+                    return doubleChecked;
+
+                try
+                {
+                    var video = await _youtube.Videos.GetAsync(parsedId.Value, ct);
+                    var rawCleanTitle = StripVariantSuffixes(CleanTitle(video.Title));
+                    var rawCleanArtist = CleanArtist(video.Author.ChannelTitle);
+                    var (artist, title) = SplitArtistAndTitle(rawCleanTitle, rawCleanArtist);
+                    if (string.IsNullOrWhiteSpace(title) || string.IsNullOrWhiteSpace(artist))
+                        throw new YouTubeMetadataResolutionException("YouTube returned incomplete seed metadata.");
+                    var thumbnail = PickBestThumbnailUrl(video.Thumbnails, video.Id.Value, preferSquare: true)
+                        ?? $"https://i.ytimg.com/vi/{video.Id.Value}/sddefault.jpg";
+                    var track = new YouTubeCatalogTrack(
+                        "youtube",
+                        video.Id.Value,
+                        title,
+                        artist,
+                        string.Empty,
+                        (int)(video.Duration?.TotalSeconds ?? 0),
+                        thumbnail,
+                        $"{baseUrl}/api/catalog/stream/{video.Id.Value}");
+                    SetCacheItem(cacheKey, track, TimeSpan.FromHours(6));
+                    return track;
+                }
+                catch (YoutubeExplode.Exceptions.RequestLimitExceededException ex)
+                {
+                    TimeSpan? retryAfter = _rateLimitCircuit?.TryGetRemaining(out var remaining) == true ? remaining : null;
+                    throw new YouTubeTemporarilyUnavailableException("YouTube rate limit was exceeded while resolving seed metadata.", ex, retryAfter);
+                }
+                catch (YouTubeRateLimitCircuitOpenException ex)
+                {
+                    throw new YouTubeTemporarilyUnavailableException("YouTube remains temporarily rate limited.", ex, ex.RetryAfter);
+                }
+                catch (YoutubeExplode.Exceptions.VideoUnavailableException ex)
+                {
+                    throw new YouTubeVideoUnavailableException("The requested YouTube video was not found or is unavailable.", ex);
+                }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    if (ex is not null && ex.GetBaseException() is YouTubeRateLimitCircuitOpenException circuitOpen)
+                        throw new YouTubeTemporarilyUnavailableException("YouTube remains temporarily rate limited.", ex, circuitOpen.RetryAfter);
+                    throw new YouTubeMetadataResolutionException("YouTube seed metadata could not be resolved.", ex);
+                }
+            });
         }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        catch (YouTubeTemporarilyUnavailableException)
         {
             throw;
-        }
-        catch (Exception ex)
-        {
-            _logger?.LogInformation(ex, "Track Radio seed video metadata could not be resolved by exact YouTube ID.");
-            return null;
         }
     }
 

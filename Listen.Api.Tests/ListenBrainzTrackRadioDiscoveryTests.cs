@@ -40,12 +40,12 @@ public sealed class ListenBrainzTrackRadioDiscoveryTests
 
         var result = await discovery.DiscoverAsync(Seed, "http://localhost");
 
-        Assert.Single(result);
-        Assert.Equal("Signal Fire", result[0].Track.Title);
-        Assert.Equal(Recording, result[0].RecordingMbid);
-        Assert.Equal(Related, result[0].SimilarArtistMbid);
-        Assert.Equal(Seed, result[0].SeedArtistMbid);
-        Assert.Equal(500, result[0].TotalListenCount); // provenance only; never passed to ranking.
+        Assert.Single(result.Candidates);
+        Assert.Equal("Signal Fire", result.Candidates[0].Track.Title);
+        Assert.Equal(Recording, result.Candidates[0].RecordingMbid);
+        Assert.Equal(Related, result.Candidates[0].SimilarArtistMbid);
+        Assert.Equal(Seed, result.Candidates[0].SeedArtistMbid);
+        Assert.Equal(500, result.Candidates[0].TotalListenCount); // provenance only; never passed to ranking.
         Assert.Equal(new[] { Recording }, client.MetadataRequests.Single());
         Assert.Equal(1, youtube.SearchCalls);
     }
@@ -55,7 +55,7 @@ public sealed class ListenBrainzTrackRadioDiscoveryTests
     {
         var client = new FakeClient();
         var result = await Create(client, new FakeYouTube()).DiscoverAsync(null, "http://localhost");
-        Assert.Empty(result);
+        Assert.Empty(result.Candidates);
         Assert.Equal(0, client.RadioCalls);
     }
 
@@ -77,7 +77,7 @@ public sealed class ListenBrainzTrackRadioDiscoveryTests
 
         var result = await Create(client, youtube).DiscoverAsync(Seed, "http://localhost");
 
-        Assert.Single(result);
+        Assert.Single(result.Candidates);
         Assert.Equal(1, youtube.SearchCalls);
     }
 
@@ -85,10 +85,10 @@ public sealed class ListenBrainzTrackRadioDiscoveryTests
     public async Task EmptyAndProviderFailureReturnEmptyForExistingDiscoveryFallback()
     {
         var emptyClient = new FakeClient();
-        Assert.Empty(await Create(emptyClient, new FakeYouTube()).DiscoverAsync(Seed, "http://localhost"));
+        Assert.Empty((await Create(emptyClient, new FakeYouTube()).DiscoverAsync(Seed, "http://localhost")).Candidates);
 
         var failingClient = new FakeClient { Failure = new InvalidOperationException("offline") };
-        Assert.Empty(await Create(failingClient, new FakeYouTube()).DiscoverAsync(Seed, "http://localhost"));
+        Assert.Empty((await Create(failingClient, new FakeYouTube()).DiscoverAsync(Seed, "http://localhost")).Candidates);
     }
 
     [Fact]
@@ -125,14 +125,84 @@ public sealed class ListenBrainzTrackRadioDiscoveryTests
 
         var result = await Create(client, youtube).DiscoverAsync(Seed, "http://localhost");
 
-        Assert.Equal(2, result.Count);
-        Assert.Equal("North Star", result[0].Track.Artist);
-        Assert.Equal("Silver Wave", result[1].Track.Artist);
-        Assert.Equal("Echoes", result[1].Track.Title);
+        Assert.Equal(2, result.Candidates.Count);
+        Assert.Equal("North Star", result.Candidates[0].Track.Artist);
+        Assert.Equal("Silver Wave", result.Candidates[1].Track.Artist);
+        Assert.Equal("Echoes", result.Candidates[1].Track.Title);
+    }
+
+    [Fact]
+    public async Task YoutubeRateLimitStopsRemainingCandidateSearchesAndKeepsValidMatches()
+    {
+        const string recordingTwo = "44444444-4444-4444-4444-444444444444";
+        var client = new FakeClient
+        {
+            Candidates = [Candidate(Recording, Related), Candidate(recordingTwo, "55555555-5555-5555-5555-555555555555")],
+            Metadata = new Dictionary<string, ListenBrainzRecordingMetadataDto>
+            {
+                [Recording] = MetadataFor("Signal Fire", "North Star", Related, 210_000),
+                [recordingTwo] = MetadataFor("Second Song", "Other Artist", "55555555-5555-5555-5555-555555555555", 200_000)
+            }
+        };
+        var youtube = new FakeYouTube { Results = [Track("North Star", "Signal Fire", 210)], FailAfterCalls = 2 };
+
+        var result = await Create(client, youtube).DiscoverAsync(Seed, "http://localhost");
+
+        Assert.Single(result.Candidates);
+        Assert.True(result.TemporarilyUnavailable);
+        Assert.Equal(2, youtube.SearchCalls);
+    }
+
+    [Fact]
+    public async Task SessionProcessesPoolInInternalBatchesWithoutRepeatingCompletedRecordings()
+    {
+        var artistOne = "55555555-5555-5555-5555-555555555555";
+        var artistTwo = "66666666-6666-6666-6666-666666666666";
+        var recordingTwo = "44444444-4444-4444-4444-444444444444";
+        var recordingThree = "77777777-7777-7777-7777-777777777777";
+        var client = new FakeClient
+        {
+            Candidates = [Candidate(Recording, Related), Candidate(recordingTwo, artistOne), Candidate(recordingThree, artistTwo)],
+            Metadata = new Dictionary<string, ListenBrainzRecordingMetadataDto>
+            {
+                [Recording] = MetadataFor("Signal Fire", "North Star", Related, 210_000),
+                [recordingTwo] = MetadataFor("Second Song", "Artist One", artistOne, 200_000),
+                [recordingThree] = MetadataFor("Third Song", "Artist Two", artistTwo, 190_000)
+            }
+        };
+        var youtube = new FakeYouTube
+        {
+            SearchHandler = query => query switch
+            {
+                "North Star Signal Fire" => [Track("North Star", "Signal Fire", 210)],
+                "Artist One Second Song" => [Track("Artist One", "Second Song", 200) with { ExternalId = "second00001" }],
+                "Artist Two Third Song" => [Track("Artist Two", "Third Song", 190) with { ExternalId = "third000001" }],
+                _ => []
+            }
+        };
+        var discovery = new ListenBrainzTrackRadioDiscovery(client, youtube,
+            new TrackRadioDiscoverySessionStore(TimeProvider.System),
+            Options.Create(new ListenBrainzOptions { TrackRadioEnabled = true, MaxTrackRadioCandidatesToResolve = 1 }),
+            NullLogger<ListenBrainzTrackRadioDiscovery>.Instance);
+        var sessionId = Guid.NewGuid().ToString("D");
+        var userId = Guid.NewGuid();
+
+        var first = await discovery.DiscoverAsync(userId, sessionId, Seed, "http://localhost");
+        var second = await discovery.DiscoverAsync(userId, sessionId, Seed, "http://localhost");
+        var third = await discovery.DiscoverAsync(userId, sessionId, Seed, "http://localhost");
+
+        Assert.Single(first.Candidates);
+        Assert.True(first.HasMoreToProcess);
+        Assert.Equal(2, second.Candidates.Count);
+        Assert.True(second.HasMoreToProcess);
+        Assert.Equal(3, third.Candidates.Count);
+        Assert.False(third.HasMoreToProcess);
+        Assert.Equal(1, client.RadioCalls);
+        Assert.Equal(3, youtube.SearchCalls);
     }
 
     private static ListenBrainzTrackRadioDiscovery Create(FakeClient client, FakeYouTube youtube) => new(
-        client, youtube,
+        client, youtube, new TrackRadioDiscoverySessionStore(TimeProvider.System),
         Options.Create(new ListenBrainzOptions { TrackRadioEnabled = true, MaxTrackRadioCandidatesToResolve = 20 }),
         NullLogger<ListenBrainzTrackRadioDiscovery>.Instance);
 
@@ -180,13 +250,17 @@ public sealed class ListenBrainzTrackRadioDiscoveryTests
     {
         public IReadOnlyList<YouTubeCatalogTrack> Results { get; init; } = Array.Empty<YouTubeCatalogTrack>();
         public int SearchCalls { get; private set; }
+        public int? FailAfterCalls { get; init; }
+        public Func<string, IReadOnlyList<YouTubeCatalogTrack>>? SearchHandler { get; init; }
         public Task<YouTubeCatalogTrack?> GetTrackByIdAsync(string videoId, string baseUrl, CancellationToken ct = default) =>
             Task.FromResult<YouTubeCatalogTrack?>(Results.FirstOrDefault());
         public Task<IReadOnlyList<YouTubeCatalogTrack>> SearchAsync(string query, string baseUrl, int limit = 25, bool officialOnly = true, CancellationToken ct = default)
         {
             SearchCalls++;
             Assert.True(officialOnly);
-            return Task.FromResult(Results);
+            if (FailAfterCalls is not null && SearchCalls >= FailAfterCalls)
+                throw new YoutubeExplode.Exceptions.RequestLimitExceededException("rate limited");
+            return Task.FromResult(SearchHandler?.Invoke(query) ?? Results);
         }
         public Task<IReadOnlyList<Listen.Api.Contracts.RecommendedAlbumResponse>> GetArtistAlbumsAsync(string artistName, string baseUrl, CancellationToken ct = default) =>
             Task.FromResult<IReadOnlyList<Listen.Api.Contracts.RecommendedAlbumResponse>>(Array.Empty<Listen.Api.Contracts.RecommendedAlbumResponse>());
