@@ -66,11 +66,48 @@ public sealed class CatalogRepositoryService(ListenDbContext db)
         IEnumerable<RankedCandidate> rankedCandidates,
         CancellationToken ct = default)
     {
-        var list = rankedCandidates.Take(30).ToList();
+        var seenSources = new HashSet<(string Provider, string ExternalId)>();
+        var list = rankedCandidates
+            .Take(30)
+            .Where(candidate => !string.IsNullOrWhiteSpace(candidate.Track.ExternalId)
+                && !string.IsNullOrWhiteSpace(candidate.Track.Title))
+            .Where(candidate => seenSources.Add((candidate.Track.Provider, candidate.Track.ExternalId)))
+            .ToList();
         if (list.Count == 0)
             return;
 
+        await PersistBatchAsync(list, allowUniqueConflictRetry: true, ct);
+    }
+
+    private async Task PersistBatchAsync(
+        IReadOnlyList<RankedCandidate> list,
+        bool allowUniqueConflictRetry,
+        CancellationToken ct)
+    {
+        try
+        {
+            await PersistBatchCoreAsync(list, ct);
+        }
+        catch (DbUpdateException ex) when (allowUniqueConflictRetry
+            && CatalogPersistenceDiagnostics.IsCatalogUniqueViolation(ex))
+        {
+            db.ChangeTracker.Clear();
+            await PersistBatchAsync(list, allowUniqueConflictRetry: false, ct);
+        }
+        catch
+        {
+            db.ChangeTracker.Clear();
+            throw;
+        }
+    }
+
+    private async Task PersistBatchCoreAsync(IReadOnlyList<RankedCandidate> list, CancellationToken ct)
+    {
         var nowUtc = DateTime.UtcNow;
+        var artistsByName = new Dictionary<string, CatalogArtist>(StringComparer.Ordinal);
+        var albumsByArtistAndTitle = new Dictionary<(Guid ArtistId, string NormalizedTitle), CatalogAlbum>();
+        var tracksByCanonicalKey = new Dictionary<string, CatalogTrackItem>(StringComparer.Ordinal);
+        var sourcesByProviderAndId = new Dictionary<(string Provider, string ExternalId), CatalogTrackSource>();
 
         foreach (var item in list)
         {
@@ -81,21 +118,26 @@ public sealed class CatalogRepositoryService(ListenDbContext db)
             var artistName = string.IsNullOrWhiteSpace(trackDto.Artist) ? "Artista" : trackDto.Artist.Trim();
             var normArtist = artistName.ToLowerInvariant();
 
-            var artist = await db.CatalogArtists
-                .FirstOrDefaultAsync(a => a.NormalizedName == normArtist, ct);
-
-            if (artist is null)
+            if (!artistsByName.TryGetValue(normArtist, out var artist))
             {
-                artist = new CatalogArtist
+                artist = await db.CatalogArtists
+                    .FirstOrDefaultAsync(a => a.NormalizedName == normArtist, ct);
+
+                if (artist is null)
                 {
-                    Name = artistName,
-                    NormalizedName = normArtist,
-                    OfficialChannelId = string.IsNullOrWhiteSpace(item.ChannelId) ? null : item.ChannelId,
-                    AvatarUrl = string.IsNullOrWhiteSpace(trackDto.ArtworkUrl) ? null : trackDto.ArtworkUrl,
-                    Verified = item.TrustLevel == OfficialTrustLevel.ConfirmedOfficial,
-                    UpdatedAtUtc = nowUtc
-                };
-                db.CatalogArtists.Add(artist);
+                    artist = new CatalogArtist
+                    {
+                        Name = artistName,
+                        NormalizedName = normArtist,
+                        OfficialChannelId = string.IsNullOrWhiteSpace(item.ChannelId) ? null : item.ChannelId,
+                        AvatarUrl = string.IsNullOrWhiteSpace(trackDto.ArtworkUrl) ? null : trackDto.ArtworkUrl,
+                        Verified = item.TrustLevel == OfficialTrustLevel.ConfirmedOfficial,
+                        UpdatedAtUtc = nowUtc
+                    };
+                    db.CatalogArtists.Add(artist);
+                }
+
+                artistsByName.Add(normArtist, artist);
             }
             else
             {
@@ -114,77 +156,95 @@ public sealed class CatalogRepositoryService(ListenDbContext db)
             {
                 var albumTitle = trackDto.Album.Trim();
                 var normAlbum = albumTitle.ToLowerInvariant();
+                var albumKey = (artist.Id, normAlbum);
 
-                album = await db.CatalogAlbums
-                    .FirstOrDefaultAsync(al => al.ArtistId == artist.Id && al.NormalizedTitle == normAlbum, ct);
-
-                if (album is null)
+                if (!albumsByArtistAndTitle.TryGetValue(albumKey, out album))
                 {
-                    album = new CatalogAlbum
+                    album = await db.CatalogAlbums
+                        .FirstOrDefaultAsync(al => al.ArtistId == artist.Id && al.NormalizedTitle == normAlbum, ct);
+
+                    if (album is null)
                     {
-                        Artist = artist,
-                        Title = albumTitle,
-                        NormalizedTitle = normAlbum,
-                        CoverUrl = string.IsNullOrWhiteSpace(trackDto.ArtworkUrl) ? null : trackDto.ArtworkUrl,
-                        UpdatedAtUtc = nowUtc
-                    };
-                    db.CatalogAlbums.Add(album);
+                        album = new CatalogAlbum
+                        {
+                            Artist = artist,
+                            Title = albumTitle,
+                            NormalizedTitle = normAlbum,
+                            CoverUrl = string.IsNullOrWhiteSpace(trackDto.ArtworkUrl) ? null : trackDto.ArtworkUrl,
+                            UpdatedAtUtc = nowUtc
+                        };
+                        db.CatalogAlbums.Add(album);
+                    }
+
+                    albumsByArtistAndTitle.Add(albumKey, album);
                 }
             }
 
-            var catalogTrack = await db.CatalogTrackItems
-                .FirstOrDefaultAsync(t => t.CanonicalKey == item.CanonicalKey, ct);
-
-            if (catalogTrack is null)
+            if (!tracksByCanonicalKey.TryGetValue(item.CanonicalKey, out var catalogTrack))
             {
-                catalogTrack = new CatalogTrackItem
+                catalogTrack = await db.CatalogTrackItems
+                    .FirstOrDefaultAsync(t => t.CanonicalKey == item.CanonicalKey, ct);
+
+                if (catalogTrack is null)
                 {
-                    Artist = artist,
-                    Album = album,
-                    Title = trackDto.Title.Trim(),
-                    CanonicalKey = item.CanonicalKey,
-                    DurationSeconds = trackDto.DurationSeconds,
-                    CoverUrl = string.IsNullOrWhiteSpace(trackDto.ArtworkUrl) ? null : trackDto.ArtworkUrl,
-                    UpdatedAtUtc = nowUtc
-                };
-                db.CatalogTrackItems.Add(catalogTrack);
-            }
-            else
-            {
-                if (album is not null && catalogTrack.AlbumId is null)
-                    catalogTrack.Album = album;
-                if (string.IsNullOrWhiteSpace(catalogTrack.CoverUrl) && !string.IsNullOrWhiteSpace(trackDto.ArtworkUrl))
-                    catalogTrack.CoverUrl = trackDto.ArtworkUrl;
-                if (trackDto.DurationSeconds > 0)
-                    catalogTrack.DurationSeconds = trackDto.DurationSeconds;
-                catalogTrack.UpdatedAtUtc = nowUtc;
-            }
-
-            var source = await db.CatalogTrackSources
-                .FirstOrDefaultAsync(s => s.Provider == trackDto.Provider && s.ProviderTrackId == trackDto.ExternalId, ct);
-
-            if (source is null)
-            {
-                db.CatalogTrackSources.Add(new CatalogTrackSource
+                    catalogTrack = new CatalogTrackItem
+                    {
+                        Artist = artist,
+                        Album = album,
+                        Title = trackDto.Title.Trim(),
+                        CanonicalKey = item.CanonicalKey,
+                        DurationSeconds = trackDto.DurationSeconds,
+                        CoverUrl = string.IsNullOrWhiteSpace(trackDto.ArtworkUrl) ? null : trackDto.ArtworkUrl,
+                        UpdatedAtUtc = nowUtc
+                    };
+                    db.CatalogTrackItems.Add(catalogTrack);
+                }
+                else
                 {
-                    Track = catalogTrack,
-                    Provider = trackDto.Provider,
-                    ProviderTrackId = trackDto.ExternalId,
-                    ChannelId = item.ChannelId,
-                    ChannelTitle = string.IsNullOrWhiteSpace(item.ChannelTitle) ? artistName : item.ChannelTitle,
-                    TrustLevel = item.TrustLevel,
-                    AuthenticityScore = item.AuthenticityScore,
-                    PopularityScore = item.PopularityScore,
-                    LastVerifiedAtUtc = nowUtc
-                });
+                    if (album is not null && catalogTrack.AlbumId is null)
+                        catalogTrack.Album = album;
+                    if (string.IsNullOrWhiteSpace(catalogTrack.CoverUrl) && !string.IsNullOrWhiteSpace(trackDto.ArtworkUrl))
+                        catalogTrack.CoverUrl = trackDto.ArtworkUrl;
+                    if (trackDto.DurationSeconds > 0)
+                        catalogTrack.DurationSeconds = trackDto.DurationSeconds;
+                    catalogTrack.UpdatedAtUtc = nowUtc;
+                }
+
+                tracksByCanonicalKey.Add(item.CanonicalKey, catalogTrack);
             }
-            else
+
+            var sourceKey = (trackDto.Provider, trackDto.ExternalId);
+            if (!sourcesByProviderAndId.TryGetValue(sourceKey, out var source))
             {
-                source.Track = catalogTrack;
-                source.TrustLevel = item.TrustLevel;
-                source.AuthenticityScore = item.AuthenticityScore;
-                source.PopularityScore = item.PopularityScore;
-                source.LastVerifiedAtUtc = nowUtc;
+                source = await db.CatalogTrackSources
+                    .FirstOrDefaultAsync(s => s.Provider == trackDto.Provider && s.ProviderTrackId == trackDto.ExternalId, ct);
+
+                if (source is null)
+                {
+                    source = new CatalogTrackSource
+                    {
+                        Track = catalogTrack,
+                        Provider = trackDto.Provider,
+                        ProviderTrackId = trackDto.ExternalId,
+                        ChannelId = item.ChannelId,
+                        ChannelTitle = string.IsNullOrWhiteSpace(item.ChannelTitle) ? artistName : item.ChannelTitle,
+                        TrustLevel = item.TrustLevel,
+                        AuthenticityScore = item.AuthenticityScore,
+                        PopularityScore = item.PopularityScore,
+                        LastVerifiedAtUtc = nowUtc
+                    };
+                    db.CatalogTrackSources.Add(source);
+                }
+                else
+                {
+                    source.Track = catalogTrack;
+                    source.TrustLevel = item.TrustLevel;
+                    source.AuthenticityScore = item.AuthenticityScore;
+                    source.PopularityScore = item.PopularityScore;
+                    source.LastVerifiedAtUtc = nowUtc;
+                }
+
+                sourcesByProviderAndId.Add(sourceKey, source);
             }
         }
 

@@ -137,6 +137,10 @@ public static class RecommendationEndpoints
                 : new MusicBrainzSeedResolution(seed, null, "feature-disabled");
             seed = seedResolution.Seed;
             seedArtistMbid = seedResolution.ArtistMbid;
+            if (seedResolution.Reason == "musicbrainz-unavailable")
+                return Results.Problem(statusCode: StatusCodes.Status503ServiceUnavailable,
+                    title: "A descoberta está temporariamente indisponível.",
+                    detail: "Não foi possível verificar temporariamente a identidade musical da faixa inicial.");
             var seedArtistName = seed.Artist;
             logger.LogInformation(
                 "TrackRadio seed resolved correlation_id={CorrelationId} provider={Provider} externalId={ExternalId} title={Title} artist={Artist} catalogMatch={CatalogMatch} artistMbidPresent={ArtistMbidPresent} identityReason={IdentityReason}",

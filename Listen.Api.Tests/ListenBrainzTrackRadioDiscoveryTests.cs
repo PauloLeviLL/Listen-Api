@@ -201,6 +201,24 @@ public sealed class ListenBrainzTrackRadioDiscoveryTests
         Assert.Equal(3, youtube.SearchCalls);
     }
 
+    [Fact]
+    public async Task SeedOutsideRootNeighborhoodIsNotStartedAndKeepsItsReason()
+    {
+        const string outsideArtist = "88888888-8888-8888-8888-888888888888";
+        var client = new FakeClient { Candidates = [Candidate(Recording, Related)] };
+        var discovery = Create(client, new FakeYouTube());
+        var userId = Guid.NewGuid();
+        var sessionId = Guid.NewGuid().ToString("D");
+
+        await discovery.DiscoverAsync(userId, sessionId, Seed, "http://localhost");
+        var outside = await discovery.DiscoverAsync(userId, sessionId, outsideArtist, "http://localhost");
+
+        Assert.Empty(outside.Candidates);
+        Assert.False(outside.TemporarilyUnavailable);
+        Assert.Equal("seed-outside-root-neighborhood", outside.Reason);
+        Assert.Equal(1, client.RadioCalls);
+    }
+
     private static ListenBrainzTrackRadioDiscovery Create(FakeClient client, FakeYouTube youtube) => new(
         client, youtube, new TrackRadioDiscoverySessionStore(TimeProvider.System),
         Options.Create(new ListenBrainzOptions { TrackRadioEnabled = true, MaxTrackRadioCandidatesToResolve = 20 }),

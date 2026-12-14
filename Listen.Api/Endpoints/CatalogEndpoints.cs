@@ -434,7 +434,16 @@ public static class CatalogEndpoints
             // sem afetar a reprodução (sem download=1 o comportamento é o mesmo).
             if (isDownload)
             {
-                var mp3Path = await youtube.TryExtractConvertedMp3Async(cleanId, ct);
+                string? mp3Path;
+                try
+                {
+                    mp3Path = await youtube.TryExtractConvertedMp3Async(cleanId, ct);
+                }
+                catch (YouTubeTemporarilyUnavailableException ex)
+                {
+                    return Results.Problem(statusCode: StatusCodes.Status503ServiceUnavailable,
+                        title: "YouTube temporariamente indisponível.", detail: ex.Message);
+                }
                 if (!string.IsNullOrWhiteSpace(mp3Path) && File.Exists(mp3Path))
                 {
                     http.Response.Headers.AccessControlExposeHeaders = "Content-Disposition, Content-Length, Content-Type";
@@ -442,7 +451,16 @@ public static class CatalogEndpoints
                 }
             }
 
-            var streamUrl = await youtube.GetAudioStreamUrlAsync(cleanId, ct);
+            string? streamUrl;
+            try
+            {
+                streamUrl = await youtube.GetAudioStreamUrlAsync(cleanId, ct);
+            }
+            catch (YouTubeTemporarilyUnavailableException ex)
+            {
+                return Results.Problem(statusCode: StatusCodes.Status503ServiceUnavailable,
+                    title: "YouTube temporariamente indisponível.", detail: ex.Message);
+            }
             if (string.IsNullOrWhiteSpace(streamUrl))
             {
                 return Results.Json(
@@ -499,6 +517,11 @@ public static class CatalogEndpoints
 
                 Console.Error.WriteLine($"[CatalogStreamUpstreamStatus:{cleanId}] {(int)upstream.StatusCode} {upstream.ReasonPhrase}");
             }
+            catch (YouTubeRateLimitCircuitOpenException ex)
+            {
+                return Results.Problem(statusCode: StatusCodes.Status503ServiceUnavailable,
+                    title: "YouTube temporariamente indisponível.", detail: ex.Message);
+            }
             catch (Exception ex)
             {
                 Console.Error.WriteLine($"[CatalogStreamProxyError:{cleanId}] {ex.Message}");
@@ -527,7 +550,7 @@ public static class CatalogEndpoints
         }
         catch (Exception ex)
         {
-            logger.LogWarning("Catalog stream persistence failed: {ErrorType}", ex.GetType().Name);
+            CatalogPersistenceDiagnostics.LogFailure(logger, ex);
         }
     }
 

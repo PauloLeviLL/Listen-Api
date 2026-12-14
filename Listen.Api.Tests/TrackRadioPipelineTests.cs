@@ -39,7 +39,8 @@ public sealed class TrackRadioPipelineTests
         var failed = Create(new FakeSource { Failure = new HttpRequestException("offline") }, enabled: true);
         var failedResult = await failed.DiscoverAsync(Seed(), "Seed Artist", SeedMbid, "https://api", 20, new HashSet<string>());
         Assert.Empty(failedResult.Candidates);
-        Assert.Equal("listenbrainz-error", failedResult.Reason);
+        Assert.Equal("listenbrainz-temporarily-unavailable", failedResult.Reason);
+        Assert.True(failedResult.TemporarilyUnavailable);
 
         var emptySource = new FakeSource();
         var empty = await Create(emptySource, enabled: true).DiscoverAsync(
@@ -47,6 +48,37 @@ public sealed class TrackRadioPipelineTests
         Assert.Equal(1, emptySource.Calls);
         Assert.Empty(empty.Candidates);
         Assert.Equal("no-valid-listenbrainz-candidates", empty.Reason);
+        Assert.False(empty.TemporarilyUnavailable);
+    }
+
+    [Fact]
+    public async Task OutsideNeighborhoodReasonIsPreservedAndNotReportedAsExhaustion()
+    {
+        var source = new FakeSource { Result = new ListenBrainzTrackRadioSourceResult(
+            Array.Empty<ListenBrainzResolvedTrackCandidate>(), Reason: "seed-outside-root-neighborhood") };
+        var result = await Create(source, true).DiscoverAsync(
+            Seed(), "Seed Artist", SeedMbid, "https://api", 20, new HashSet<string>());
+
+        Assert.Empty(result.Candidates);
+        Assert.Equal("seed-outside-root-neighborhood", result.Reason);
+        Assert.False(result.TemporarilyUnavailable);
+        Assert.False(result.HasMoreToProcess);
+    }
+
+    [Fact]
+    public async Task PartialCandidatesRemainAvailableWhenSourceIsTemporarilyUnavailable()
+    {
+        var source = new FakeSource(Resolved("candidate001", "Related Artist"))
+        {
+            Result = new ListenBrainzTrackRadioSourceResult(
+                [Resolved("candidate001", "Related Artist")], true, Reason: "musicbrainz-temporarily-unavailable")
+        };
+        var result = await Create(source, true).DiscoverAsync(
+            Seed(), "Seed Artist", SeedMbid, "https://api", 20, new HashSet<string>());
+
+        Assert.Single(result.Candidates);
+        Assert.True(result.TemporarilyUnavailable);
+        Assert.Equal("musicbrainz-temporarily-unavailable", result.Reason);
     }
 
     [Fact]
@@ -139,12 +171,13 @@ public sealed class TrackRadioPipelineTests
     {
         public int Calls { get; private set; }
         public Exception? Failure { get; init; }
+        public ListenBrainzTrackRadioSourceResult? Result { get; init; }
         public Task<ListenBrainzTrackRadioSourceResult> DiscoverAsync(Guid userId, string sessionId, string? seedArtistMbid, string baseUrl, CancellationToken cancellationToken = default)
         {
             Calls++;
             cancellationToken.ThrowIfCancellationRequested();
             if (Failure is not null) throw Failure;
-            return Task.FromResult(new ListenBrainzTrackRadioSourceResult(candidates));
+            return Task.FromResult(Result ?? new ListenBrainzTrackRadioSourceResult(candidates));
         }
     }
 }

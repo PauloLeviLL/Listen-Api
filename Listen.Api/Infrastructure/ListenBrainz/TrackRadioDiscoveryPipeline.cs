@@ -88,13 +88,14 @@ public sealed class TrackRadioDiscoveryPipeline(
                     artistCounts[artist] = count + 1;
                     return true;
                 }).ToArray();
-                reason = temporarilyUnavailable ? discovery.Reason ?? "youtube-temporarily-unavailable"
-                    : candidates.Length == 0 ? "no-valid-listenbrainz-candidates" : "listenbrainz-lb-radio";
+                reason = discovery.Reason ?? (temporarilyUnavailable ? "discovery-temporarily-unavailable"
+                    : candidates.Length == 0 ? "no-valid-listenbrainz-candidates" : "listenbrainz-lb-radio");
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
             catch (Exception ex)
             {
-                reason = "listenbrainz-error";
+                reason = "listenbrainz-temporarily-unavailable";
+                temporarilyUnavailable = true;
                 logger.LogWarning(ex, "TrackRadio ListenBrainz discovery failed; no textual fallback will be used. seedArtistMbid={SeedArtistMbid}", seedArtistMbid);
             }
         }

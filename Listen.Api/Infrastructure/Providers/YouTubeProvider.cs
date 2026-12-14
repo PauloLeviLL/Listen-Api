@@ -175,7 +175,7 @@ public sealed partial class YouTubeProvider : IDisposable, Listen.Api.Services.I
     private readonly IHttpClientFactory? _httpClientFactory;
     private readonly IConfiguration? _configuration;
     private readonly ILogger<YouTubeProvider>? _logger;
-    private readonly YouTubeRateLimitCircuit? _rateLimitCircuit;
+    private readonly YouTubeRateLimitCircuit _rateLimitCircuit;
     private static long _mediaLookupWaiters;
     private static long _albumResolutionWaiters;
     private readonly YoutubeClient _youtube;
@@ -193,7 +193,7 @@ public sealed partial class YouTubeProvider : IDisposable, Listen.Api.Services.I
         _httpClientFactory = httpClientFactory;
         _configuration = configuration;
         _logger = logger;
-        _rateLimitCircuit = rateLimitCircuit;
+        _rateLimitCircuit = rateLimitCircuit ?? new YouTubeRateLimitCircuit(TimeProvider.System);
         _youtube = new YoutubeClient(CreateClient("YoutubeExplode"));
     }
 
@@ -300,7 +300,9 @@ public sealed partial class YouTubeProvider : IDisposable, Listen.Api.Services.I
     private HttpClient CreateClient(string name)
     {
         if (_httpClientFactory is null)
-            return FallbackHttp;
+            return string.Equals(name, "YoutubeExplode", StringComparison.Ordinal)
+                ? CreateFallbackYouTubeClient()
+                : FallbackHttp;
 
         try
         {
@@ -311,8 +313,25 @@ public sealed partial class YouTubeProvider : IDisposable, Listen.Api.Services.I
         }
         catch
         {
-            return FallbackHttp;
+            return string.Equals(name, "YoutubeExplode", StringComparison.Ordinal)
+                ? CreateFallbackYouTubeClient()
+                : FallbackHttp;
         }
+    }
+
+    private HttpClient CreateFallbackYouTubeClient()
+    {
+        var handler = new YouTubeRateLimitCircuitHandler(_rateLimitCircuit)
+        {
+            InnerHandler = new SocketsHttpHandler
+            {
+                AutomaticDecompression = DecompressionMethods.All,
+                PooledConnectionLifetime = TimeSpan.FromMinutes(10),
+                PooledConnectionIdleTimeout = TimeSpan.FromMinutes(2),
+                MaxConnectionsPerServer = 24
+            }
+        };
+        return new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(60) };
     }
 
     private static string NormalizeCacheKey(string? value) =>
@@ -531,8 +550,23 @@ public sealed partial class YouTubeProvider : IDisposable, Listen.Api.Services.I
         }
         catch (YoutubeExplode.Exceptions.RequestLimitExceededException ex)
         {
-            TimeSpan? retryAfter = _rateLimitCircuit?.TryGetRemaining(out var remaining) == true ? remaining : null;
+            RecordRateLimitWithoutHeader();
+            TimeSpan? retryAfter = _rateLimitCircuit.TryGetRemaining(out var remaining) ? remaining : null;
             throw new YouTubeTemporarilyUnavailableException("YouTube rate limit was exceeded during candidate search.", ex, retryAfter);
+        }
+        catch (YouTubeRateLimitCircuitOpenException ex)
+        {
+            throw new YouTubeTemporarilyUnavailableException("YouTube is temporarily rate limited during candidate search.", ex, ex.RetryAfter);
+        }
+        catch (Exception ex) when (ex.GetBaseException() is YouTubeRateLimitCircuitOpenException)
+        {
+            var circuitError = (YouTubeRateLimitCircuitOpenException)ex.GetBaseException();
+            throw new YouTubeTemporarilyUnavailableException("YouTube is temporarily rate limited during candidate search.", ex, circuitError.RetryAfter);
+        }
+        catch (Exception ex) when (ex.GetBaseException() is YoutubeExplode.Exceptions.RequestLimitExceededException)
+        {
+            RecordRateLimitWithoutHeader();
+            throw CreateTemporaryUnavailable("YouTube rate limit was exceeded during candidate search.", ex);
         }
     }
 
@@ -578,7 +612,8 @@ public sealed partial class YouTubeProvider : IDisposable, Listen.Api.Services.I
                 }
                 catch (YoutubeExplode.Exceptions.RequestLimitExceededException ex)
                 {
-                    TimeSpan? retryAfter = _rateLimitCircuit?.TryGetRemaining(out var remaining) == true ? remaining : null;
+                    RecordRateLimitWithoutHeader();
+                    TimeSpan? retryAfter = _rateLimitCircuit.TryGetRemaining(out var remaining) ? remaining : null;
                     throw new YouTubeTemporarilyUnavailableException("YouTube rate limit was exceeded while resolving seed metadata.", ex, retryAfter);
                 }
                 catch (YouTubeRateLimitCircuitOpenException ex)
@@ -595,8 +630,14 @@ public sealed partial class YouTubeProvider : IDisposable, Listen.Api.Services.I
                 }
                 catch (Exception ex)
                 {
-                    if (ex is not null && ex.GetBaseException() is YouTubeRateLimitCircuitOpenException circuitOpen)
+                    var baseException = ex.GetBaseException();
+                    if (baseException is YouTubeRateLimitCircuitOpenException circuitOpen)
                         throw new YouTubeTemporarilyUnavailableException("YouTube remains temporarily rate limited.", ex, circuitOpen.RetryAfter);
+                    if (baseException is YoutubeExplode.Exceptions.RequestLimitExceededException)
+                    {
+                        RecordRateLimitWithoutHeader();
+                        throw CreateTemporaryUnavailable("YouTube rate limit was exceeded while resolving seed metadata.", ex);
+                    }
                     throw new YouTubeMetadataResolutionException("YouTube seed metadata could not be resolved.", ex);
                 }
             });
@@ -613,6 +654,42 @@ public sealed partial class YouTubeProvider : IDisposable, Listen.Api.Services.I
         int limit = 25,
         bool officialOnly = true,
         CancellationToken ct = default)
+    {
+        try
+        {
+            return await SearchDetailedCoreAsync(query, baseUrl, limit, officialOnly, ct);
+        }
+        catch (YouTubeTemporarilyUnavailableException)
+        {
+            throw;
+        }
+        catch (YouTubeRateLimitCircuitOpenException ex)
+        {
+            throw new YouTubeTemporarilyUnavailableException("YouTube is temporarily rate limited during candidate search.", ex, ex.RetryAfter);
+        }
+        catch (YoutubeExplode.Exceptions.RequestLimitExceededException ex)
+        {
+            RecordRateLimitWithoutHeader();
+            throw CreateTemporaryUnavailable("YouTube rate limit was exceeded during candidate search.", ex);
+        }
+        catch (Exception ex) when (ex.GetBaseException() is YouTubeRateLimitCircuitOpenException)
+        {
+            var circuitError = (YouTubeRateLimitCircuitOpenException)ex.GetBaseException();
+            throw new YouTubeTemporarilyUnavailableException("YouTube is temporarily rate limited during candidate search.", ex, circuitError.RetryAfter);
+        }
+        catch (Exception ex) when (ex.GetBaseException() is YoutubeExplode.Exceptions.RequestLimitExceededException)
+        {
+            RecordRateLimitWithoutHeader();
+            throw CreateTemporaryUnavailable("YouTube rate limit was exceeded during candidate search.", ex);
+        }
+    }
+
+    private async Task<IReadOnlyList<YouTubeSearchCandidate>> SearchDetailedCoreAsync(
+        string query,
+        string baseUrl,
+        int limit,
+        bool officialOnly,
+        CancellationToken ct)
     {
         var normalizedQuery = query.Trim();
         var normKey = NormalizeCacheKey(normalizedQuery);
@@ -2459,7 +2536,7 @@ public sealed partial class YouTubeProvider : IDisposable, Listen.Api.Services.I
     // Fallback quando o YoutubeExplode não resolve a URL (ex.: bloqueio 403 em
     // datacenter). Retorna null de forma segura quando o binário yt-dlp não
     // existe no ambiente (ex.: desenvolvimento local no Windows).
-    private async Task<string?> TryExtractStreamUrlViaYtDlpAsync(string videoId, CancellationToken ct)
+    internal async Task<string?> TryExtractStreamUrlViaYtDlpAsync(string videoId, CancellationToken ct)
     {
         var attempts = ResolvePlayerClientAttempts(_configuration?["YtDlp:PlayerClient"]);
         var totalTimeout = TimeSpan.FromSeconds(20);
@@ -2485,13 +2562,30 @@ public sealed partial class YouTubeProvider : IDisposable, Listen.Api.Services.I
             };
             psi.ArgumentList.Add("--no-warnings");
             psi.ArgumentList.Add("--no-playlist");
+            psi.ArgumentList.Add("--retries");
+            psi.ArgumentList.Add("0");
+            psi.ArgumentList.Add("--extractor-retries");
+            psi.ArgumentList.Add("0");
             psi.ArgumentList.Add("-f");
             psi.ArgumentList.Add("bestaudio[ext=m4a]/bestaudio[ext=webm]/bestaudio");
             psi.ArgumentList.Add("-g");
             AddPlayerClientArg(psi, attempts[i]);
             psi.ArgumentList.Add($"https://www.youtube.com/watch?v={Uri.EscapeDataString(videoId)}");
 
-            var run = await RunYtDlpProcessAsync(psi, remaining, ct);
+            YtDlpRunResult run;
+            try
+            {
+                run = await _rateLimitCircuit.StartOrThrow("yt-dlp-stream", () => RunYtDlpProcessAsync(psi, remaining, ct));
+            }
+            catch (YouTubeRateLimitCircuitOpenException ex)
+            {
+                throw new YouTubeTemporarilyUnavailableException("YouTube is temporarily rate limited before stream resolution.", ex, ex.RetryAfter);
+            }
+            if (IsRateLimitFailure(run.Stderr))
+            {
+                RecordRateLimitWithoutHeader();
+                throw CreateTemporaryUnavailable("YouTube rate limit was reported by yt-dlp.");
+            }
             if (run.Cancelled)
             {
                 Console.Error.WriteLine($"[YtDlpStreamCancelled:{videoId}]");
@@ -2826,7 +2920,12 @@ public sealed partial class YouTubeProvider : IDisposable, Listen.Api.Services.I
                 psi.ArgumentList.Add("--audio-quality");
                 psi.ArgumentList.Add("192K");
                 psi.ArgumentList.Add("--retries");
-                psi.ArgumentList.Add("2");
+                // yt-dlp must not retry upstream requests during provider rate limiting.
+                psi.ArgumentList.Add("0");
+                psi.ArgumentList.Add("--extractor-retries");
+                psi.ArgumentList.Add("0");
+                psi.ArgumentList.Add("--fragment-retries");
+                psi.ArgumentList.Add("0");
                 psi.ArgumentList.Add("--socket-timeout");
                 psi.ArgumentList.Add("15");
                 psi.ArgumentList.Add("-o");
@@ -2841,7 +2940,20 @@ public sealed partial class YouTubeProvider : IDisposable, Listen.Api.Services.I
                 AddPlayerClientArg(psi, attempts[i]);
                 psi.ArgumentList.Add($"https://www.youtube.com/watch?v={Uri.EscapeDataString(videoId)}");
 
-                var run = await RunYtDlpProcessAsync(psi, remaining, ct);
+                YtDlpRunResult run;
+                try
+                {
+                    run = await _rateLimitCircuit.StartOrThrow("yt-dlp-mp3", () => RunYtDlpProcessAsync(psi, remaining, ct));
+                }
+                catch (YouTubeRateLimitCircuitOpenException ex)
+                {
+                    throw new YouTubeTemporarilyUnavailableException("YouTube is temporarily rate limited before MP3 conversion.", ex, ex.RetryAfter);
+                }
+                if (IsRateLimitFailure(run.Stderr))
+                {
+                    RecordRateLimitWithoutHeader();
+                    throw CreateTemporaryUnavailable("YouTube rate limit was reported by yt-dlp.");
+                }
                 if (run.Cancelled)
                 {
                     Console.Error.WriteLine($"[YtDlpMp3Cancelled:{cleanId}]");
@@ -2933,6 +3045,20 @@ public sealed partial class YouTubeProvider : IDisposable, Listen.Api.Services.I
 
                 resolvedUrl = audioStream?.Url;
             }
+            catch (YoutubeExplode.Exceptions.RequestLimitExceededException ex)
+            {
+                RecordRateLimitWithoutHeader();
+                throw CreateTemporaryUnavailable("YouTube rate limit was exceeded while resolving the audio manifest.", ex);
+            }
+            catch (YouTubeRateLimitCircuitOpenException ex)
+            {
+                throw new YouTubeTemporarilyUnavailableException("YouTube is temporarily rate limited while resolving the audio manifest.", ex, ex.RetryAfter);
+            }
+            catch (Exception ex) when (ex.GetBaseException() is YouTubeRateLimitCircuitOpenException)
+            {
+                var circuitError = (YouTubeRateLimitCircuitOpenException)ex.GetBaseException();
+                throw new YouTubeTemporarilyUnavailableException("YouTube is temporarily rate limited while resolving the audio manifest.", ex, circuitError.RetryAfter);
+            }
             catch (Exception ex)
             {
                 Console.Error.WriteLine($"[YouTubeStreamError:{videoId}] {ex.Message}");
@@ -2953,6 +3079,31 @@ public sealed partial class YouTubeProvider : IDisposable, Listen.Api.Services.I
 
             return resolvedUrl;
         });
+    }
+
+    private void RecordRateLimitWithoutHeader()
+    {
+        if (_rateLimitCircuit.TryGetRemaining(out _))
+            return;
+
+        using var response = new HttpResponseMessage(HttpStatusCode.TooManyRequests);
+        _rateLimitCircuit.Record(response);
+    }
+
+    private YouTubeTemporarilyUnavailableException CreateTemporaryUnavailable(string message, Exception? inner = null)
+    {
+        TimeSpan? retryAfter = _rateLimitCircuit.TryGetRemaining(out var remaining) ? remaining : null;
+        return new YouTubeTemporarilyUnavailableException(message, inner, retryAfter);
+    }
+
+    private static bool IsRateLimitFailure(string? error)
+    {
+        if (string.IsNullOrWhiteSpace(error))
+            return false;
+
+        return error.Contains("HTTP Error 429", StringComparison.OrdinalIgnoreCase)
+            || error.Contains("429 Too Many Requests", StringComparison.OrdinalIgnoreCase)
+            || error.Contains("Too Many Requests (HTTP 429)", StringComparison.OrdinalIgnoreCase);
     }
 
     public static string BuildCanonicalTrackKey(string artist, string title)
