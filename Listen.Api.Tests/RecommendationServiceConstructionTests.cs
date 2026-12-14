@@ -16,6 +16,9 @@ public class FakeYouTubeProvider : IYouTubeProvider
     public Exception? ThrowOnSearch { get; set; }
     public Exception? ThrowOnAlbums { get; set; }
 
+    public Task<YouTubeCatalogTrack?> GetTrackByIdAsync(string videoId, string baseUrl, CancellationToken ct = default) =>
+        Task.FromResult<YouTubeCatalogTrack?>(SearchResults.FirstOrDefault());
+
     public Task<IReadOnlyList<YouTubeCatalogTrack>> SearchAsync(string query, string baseUrl, int limit = 25, bool officialOnly = true, CancellationToken ct = default)
     {
         if (ThrowOnSearch is not null) throw ThrowOnSearch;

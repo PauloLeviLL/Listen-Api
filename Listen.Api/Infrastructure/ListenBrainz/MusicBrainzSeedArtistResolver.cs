@@ -63,7 +63,81 @@ public sealed class MusicBrainzSeedArtistResolver(
             return new MusicBrainzSeedResolution(seed with { Artist = entry.ArtistName, Title = entry.Title }, entry.ArtistMbid, "musicbrainz-exact-recording-match");
         }
 
+        // YouTube channel names are sometimes unrelated to the performing artist. Only fall back
+        // to title+duration when MusicBrainz yields exactly one leading artist MBID.
+        if (seed.DurationSeconds > 0 && !string.IsNullOrWhiteSpace(seed.Title))
+        {
+            var titleKey = $"musicbrainz:recording-title-seed:{Normalize(seed.Title)}::{Math.Round(Convert.ToDouble(seed.DurationSeconds), MidpointRounding.AwayFromZero)}";
+            if (!cache.TryGetValue(titleKey, out ResolutionCacheEntry? titleEntry))
+            {
+                try
+                {
+                    await requestGate.WaitAsync(cancellationToken);
+                    titleEntry = await SearchByTitleAndDurationAsync(seed.Title, seed.DurationSeconds, cancellationToken);
+                    cache.Set(titleKey, titleEntry, CacheLifetime);
+                }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
+                catch (Exception ex)
+                {
+                    logger.LogWarning(ex, "MusicBrainz title and duration seed verification failed.");
+                    titleEntry = new ResolutionCacheEntry(null, null, null, "musicbrainz-unavailable");
+                }
+            }
+
+            if (titleEntry?.ArtistMbid is not null && titleEntry.ArtistName is not null && titleEntry.Title is not null)
+                return new MusicBrainzSeedResolution(
+                    seed with { Artist = titleEntry.ArtistName, Title = titleEntry.Title },
+                    titleEntry.ArtistMbid,
+                    "musicbrainz-unique-title-duration-match");
+            if (titleEntry?.Reason is not null) failureReason = titleEntry.Reason;
+        }
+
         return new MusicBrainzSeedResolution(seed, null, failureReason);
+    }
+
+    private async Task<ResolutionCacheEntry> SearchByTitleAndDurationAsync(
+        string title,
+        double durationSeconds,
+        CancellationToken cancellationToken)
+    {
+        var query = $"recording:\"{EscapeQuery(title)}\"";
+        var uri = $"recording?query={Uri.EscapeDataString(query)}&fmt=json&limit=25";
+        using var response = await http.GetAsync(uri, cancellationToken);
+        response.EnsureSuccessStatusCode();
+        await using var stream = await response.Content.ReadAsStreamAsync(cancellationToken);
+        using var document = await JsonDocument.ParseAsync(stream, cancellationToken: cancellationToken);
+        if (!document.RootElement.TryGetProperty("recordings", out var recordings) || recordings.ValueKind != JsonValueKind.Array)
+            return new ResolutionCacheEntry(null, null, null, "musicbrainz-no-recordings");
+
+        var matches = new List<ResolutionCacheEntry>();
+        foreach (var recording in recordings.EnumerateArray())
+        {
+            var recordingTitle = ReadString(recording, "title");
+            if (!SameIdentity(recordingTitle, title)
+                || !recording.TryGetProperty("length", out var lengthElement)
+                || !lengthElement.TryGetInt64(out var lengthMs)
+                || lengthMs <= 0
+                || Math.Abs(durationSeconds - lengthMs / 1000d) > 12
+                || !recording.TryGetProperty("artist-credit", out var credits)
+                || credits.ValueKind != JsonValueKind.Array)
+                continue;
+
+            var mainArtist = credits.EnumerateArray()
+                .Select(credit => credit.TryGetProperty("artist", out var artist)
+                    ? new { Name = ReadString(artist, "name"), Mbid = ReadString(artist, "id") }
+                    : null)
+                .FirstOrDefault(artist => artist is not null && !string.IsNullOrWhiteSpace(artist.Name) && Guid.TryParse(artist.Mbid, out _));
+            if (mainArtist is not null)
+                matches.Add(new ResolutionCacheEntry(Guid.Parse(mainArtist.Mbid).ToString("D"), mainArtist.Name, recordingTitle, "musicbrainz-unique-title-duration-match"));
+        }
+
+        var uniqueArtists = matches
+            .GroupBy(match => match.ArtistMbid, StringComparer.OrdinalIgnoreCase)
+            .Select(group => group.First())
+            .ToArray();
+        return uniqueArtists.Length == 1
+            ? uniqueArtists[0]
+            : new ResolutionCacheEntry(null, null, null, uniqueArtists.Length == 0 ? "musicbrainz-no-exact-match" : "musicbrainz-ambiguous-artist");
     }
 
     private async Task<ResolutionCacheEntry> SearchAsync(Identity identity, double durationSeconds, CancellationToken cancellationToken)

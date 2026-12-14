@@ -5,6 +5,11 @@ namespace Listen.Api.Services;
 
 public interface IYouTubeProvider
 {
+    Task<YouTubeCatalogTrack?> GetTrackByIdAsync(
+        string videoId,
+        string baseUrl,
+        CancellationToken ct = default);
+
     Task<IReadOnlyList<YouTubeCatalogTrack>> SearchAsync(
         string query,
         string baseUrl,

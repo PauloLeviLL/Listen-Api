@@ -85,8 +85,11 @@ public static class RecommendationEndpoints
             }
             else
             {
-                // Fallback: try youtube search by externalId
-                var found = (await youtube.SearchAsync(externalId, $"{http.Request.Scheme}://{http.Request.Host}", limit: 1, officialOnly: false, ct)).FirstOrDefault();
+                // A YouTube provider ID is an identifier, not a text query. Resolve its metadata
+                // directly so MusicBrainz receives the actual track identity for every UI source.
+                if (!string.Equals(provider, "youtube", StringComparison.OrdinalIgnoreCase))
+                    return Results.NotFound(new { message = "A faixa inicial não está vinculada ao catálogo reproduzível." });
+                var found = await youtube.GetTrackByIdAsync(externalId, $"{http.Request.Scheme}://{http.Request.Host}", ct);
                 if (found is null)
                     return Results.NotFound(new { message = "Faixa inicial não encontrada." });
                 seed = found;
@@ -104,6 +107,10 @@ public static class RecommendationEndpoints
             seed = seedResolution.Seed;
             seedArtistMbid = seedResolution.ArtistMbid;
             var seedArtistName = seed.Artist;
+            logger.LogInformation(
+                "TrackRadio seed resolved correlation_id={CorrelationId} provider={Provider} externalId={ExternalId} title={Title} artist={Artist} catalogMatch={CatalogMatch} artistMbidPresent={ArtistMbidPresent} identityReason={IdentityReason}",
+                PerformanceCorrelation.CurrentId, provider, externalId, seed.Title, seed.Artist, source is not null,
+                seedArtistMbid is not null, seedResolution.Reason);
             var candidates = await trackRadioPipeline.DiscoverAsync(
                 seed,
                 seedArtistName,

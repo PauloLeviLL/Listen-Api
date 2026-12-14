@@ -87,6 +87,52 @@ public sealed class MusicBrainzSeedArtistResolverTests
         Assert.Equal("Karmaカルマ", result.Seed.Artist);
     }
 
+    [Fact]
+    public async Task WrongYoutubeChannelName_ResolvesOnlyWhenExactTitleAndDurationHaveOneArtist()
+    {
+        var calls = 0;
+        using var http = new HttpClient(new DelegateHandler((_, _) =>
+        {
+            calls++;
+            return Json(calls == 1
+                ? """{"recordings":[{"title":"Karma Police","length":261000,"artist-credit":[{"artist":{"id":"a74b1b7f-71a5-4011-9441-d0b5e4122711","name":"Radiohead"}}]}]}"""
+                : """{"recordings":[{"title":"Karma Police","length":261000,"artist-credit":[{"artist":{"id":"a74b1b7f-71a5-4011-9441-d0b5e4122711","name":"Radiohead"}}]}]}""");
+        })) { BaseAddress = new Uri("https://musicbrainz.org/ws/2/") };
+        using var cache = new MemoryCache(new MemoryCacheOptions());
+        var resolver = new MusicBrainzSeedArtistResolver(http, cache, new MusicBrainzRequestGate(), NullLogger<MusicBrainzSeedArtistResolver>.Instance);
+        var seed = new YouTubeCatalogTrack("youtube", "s_0psMZ-xLA", "Karma Police", "Karmaカルマ", "", 261, "", "");
+
+        var result = await resolver.ResolveAsync(seed, null);
+
+        Assert.Equal(RadioheadMbid, result.ArtistMbid);
+        Assert.Equal("Radiohead", result.Seed.Artist);
+        Assert.Equal("musicbrainz-unique-title-duration-match", result.Reason);
+        Assert.Equal(2, calls);
+    }
+
+    [Fact]
+    public async Task WrongYoutubeChannelName_RemainsUnresolvedWhenTitleAndDurationAreAmbiguous()
+    {
+        var calls = 0;
+        using var http = new HttpClient(new DelegateHandler((_, _) =>
+        {
+            calls++;
+            var response = calls == 1
+                ? """{"recordings":[]}"""
+                : """{"recordings":[{"title":"Karma Police","length":261000,"artist-credit":[{"artist":{"id":"a74b1b7f-71a5-4011-9441-d0b5e4122711","name":"Radiohead"}}]},{"title":"Karma Police","length":261000,"artist-credit":[{"artist":{"id":"99999999-9999-9999-9999-999999999999","name":"Other Artist"}}]}]}""";
+            return Json(response);
+        })) { BaseAddress = new Uri("https://musicbrainz.org/ws/2/") };
+        using var cache = new MemoryCache(new MemoryCacheOptions());
+        var resolver = new MusicBrainzSeedArtistResolver(http, cache, new MusicBrainzRequestGate(), NullLogger<MusicBrainzSeedArtistResolver>.Instance);
+        var seed = new YouTubeCatalogTrack("youtube", "s_0psMZ-xLA", "Karma Police", "Karmaカルマ", "", 261, "", "");
+
+        var result = await resolver.ResolveAsync(seed, null);
+
+        Assert.Null(result.ArtistMbid);
+        Assert.Equal("Karmaカルマ", result.Seed.Artist);
+        Assert.Equal("musicbrainz-ambiguous-artist", result.Reason);
+    }
+
     private static HttpResponseMessage Json(string content) => new(HttpStatusCode.OK)
     {
         Content = new StringContent(content, Encoding.UTF8, "application/json")

@@ -149,6 +149,8 @@ public sealed class ListenBrainzTrackRadioDiscoveryTests
     {
         public IReadOnlyList<YouTubeCatalogTrack> Results { get; init; } = Array.Empty<YouTubeCatalogTrack>();
         public int SearchCalls { get; private set; }
+        public Task<YouTubeCatalogTrack?> GetTrackByIdAsync(string videoId, string baseUrl, CancellationToken ct = default) =>
+            Task.FromResult<YouTubeCatalogTrack?>(Results.FirstOrDefault());
         public Task<IReadOnlyList<YouTubeCatalogTrack>> SearchAsync(string query, string baseUrl, int limit = 25, bool officialOnly = true, CancellationToken ct = default)
         {
             SearchCalls++;

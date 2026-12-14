@@ -17,6 +17,7 @@ using YoutubeExplode.Common;
 using YoutubeExplode.Playlists;
 using YoutubeExplode.Search;
 using YoutubeExplode.Videos.Streams;
+using YoutubeExplode.Videos;
 
 namespace Listen.Api.Infrastructure.Providers;
 
@@ -522,6 +523,42 @@ public sealed partial class YouTubeProvider : IDisposable, Listen.Api.Services.I
     {
         var detailed = await SearchDetailedAsync(query, baseUrl, limit, officialOnly, ct);
         return detailed.Select(d => d.Track).ToList();
+    }
+
+    public async Task<YouTubeCatalogTrack?> GetTrackByIdAsync(
+        string videoId,
+        string baseUrl,
+        CancellationToken ct = default)
+    {
+        var parsedId = VideoId.TryParse(videoId);
+        if (parsedId is null) return null;
+        try
+        {
+            var video = await _youtube.Videos.GetAsync(parsedId.Value, ct);
+            var rawCleanTitle = StripVariantSuffixes(CleanTitle(video.Title));
+            var rawCleanArtist = CleanArtist(video.Author.ChannelTitle);
+            var (artist, title) = SplitArtistAndTitle(rawCleanTitle, rawCleanArtist);
+            var thumbnail = PickBestThumbnailUrl(video.Thumbnails, video.Id.Value, preferSquare: true)
+                ?? $"https://i.ytimg.com/vi/{video.Id.Value}/sddefault.jpg";
+            return new YouTubeCatalogTrack(
+                "youtube",
+                video.Id.Value,
+                title,
+                artist,
+                string.Empty,
+                (int)(video.Duration?.TotalSeconds ?? 0),
+                thumbnail,
+                $"{baseUrl}/api/catalog/stream/{video.Id.Value}");
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            _logger?.LogInformation(ex, "Track Radio seed video metadata could not be resolved by exact YouTube ID.");
+            return null;
+        }
     }
 
     public async Task<IReadOnlyList<YouTubeSearchCandidate>> SearchDetailedAsync(
