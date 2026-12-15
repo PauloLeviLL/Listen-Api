@@ -11,6 +11,31 @@ public sealed class UserFollowService(ListenDbContext db)
     public const int DefaultLimit = 20;
     public const int MaximumLimit = 50;
 
+    public async Task<FollowedTrackLikersResponse> GetFollowedTrackLikersAsync(
+        Guid followerUserId,
+        string provider,
+        string externalId,
+        CancellationToken ct)
+    {
+        var likers = db.TrackReferences
+            .Where(track => track.Provider == provider && track.ExternalId == externalId)
+            .Where(track => db.UserFollows.Any(follow =>
+                follow.FollowerUserId == followerUserId && follow.FollowedUserId == track.UserId));
+
+        var totalCount = await likers.CountAsync(ct);
+        var users = await likers
+            .OrderBy(track => track.User.Username)
+            .ThenBy(track => track.UserId)
+            .Take(3)
+            .Select(track => new FollowedTrackLikerResponse(
+                track.User.Username,
+                track.User.Name,
+                track.User.AvatarUrl))
+            .ToListAsync(ct);
+
+        return new FollowedTrackLikersResponse(users, totalCount);
+    }
+
     public async Task<UserFollowResult> FollowAsync(
         Guid followerUserId,
         string username,

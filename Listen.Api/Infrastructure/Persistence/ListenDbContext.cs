@@ -83,6 +83,7 @@ public class ListenDbContext(DbContextOptions<ListenDbContext> options) : DbCont
             entity.Property(p => p.Name).HasMaxLength(120).IsRequired();
             entity.Property(p => p.Description).HasMaxLength(500);
             entity.Property(p => p.IsPublic).HasDefaultValue(false);
+            entity.HasIndex(p => p.UserId);
             entity.HasIndex(p => new { p.UserId, p.IsPublic, p.UpdatedAtUtc });
 
             entity.HasOne(p => p.User)

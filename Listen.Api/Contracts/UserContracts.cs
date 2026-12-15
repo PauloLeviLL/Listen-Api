@@ -18,6 +18,15 @@ public sealed record UserListResponse(
     int Limit,
     int TotalCount);
 
+public sealed record FollowedTrackLikerResponse(
+    string Username,
+    string DisplayName,
+    string? AvatarUrl);
+
+public sealed record FollowedTrackLikersResponse(
+    IReadOnlyList<FollowedTrackLikerResponse> Users,
+    int TotalCount);
+
 public sealed record PublicProfilePage<T>(
     IReadOnlyList<T> Items,
     int Offset,

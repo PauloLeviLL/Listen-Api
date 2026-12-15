@@ -9,6 +9,24 @@ public static class UserEndpoints
     {
         var group = app.MapGroup("/api/users");
 
+        app.MapGet("/api/social/tracks/{provider}/{externalId}/followed-likers", async (
+            string provider,
+            string externalId,
+            ClaimsPrincipal principal,
+            UserFollowService follows,
+            CancellationToken ct) =>
+        {
+            if (!TryGetUserId(principal, out var followerUserId))
+                return Results.Unauthorized();
+
+            var result = await follows.GetFollowedTrackLikersAsync(
+                followerUserId,
+                provider,
+                externalId,
+                ct);
+            return Results.Ok(result);
+        }).RequireAuthorization();
+
         group.MapGet("/search", async (
             string? q,
             int? offset,

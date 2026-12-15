@@ -11,6 +11,61 @@ namespace Listen.Api.Tests;
 public sealed class UserFollowTests
 {
     [Fact]
+    public async Task FollowedTrackLikersMatchBothTrackIdentifiersAndExposeOnlyThreePublicProfiles()
+    {
+        await using var db = NewDb();
+        var requester = NewUser("requester_01");
+        var likers = Enumerable.Range(1, 4).Select(index => NewUser($"liker_{index:000}", $"Liker {index}")).ToArray();
+        var stranger = NewUser("stranger_01", "Private Stranger");
+        db.Users.AddRange(new[] { requester, stranger }.Concat(likers));
+        db.UserFollows.AddRange(likers.Select(user => new UserFollow
+        {
+            FollowerUserId = requester.Id,
+            FollowedUserId = user.Id
+        }));
+        db.TrackReferences.AddRange(likers.Select(user => NewLike(user.Id, "youtube", "track-1")));
+        db.TrackReferences.AddRange(
+            NewLike(stranger.Id, "youtube", "track-1"),
+            NewLike(likers[0].Id, "spotify", "track-1"),
+            NewLike(likers[1].Id, "youtube", "another-track"));
+        await db.SaveChangesAsync();
+
+        var response = await new UserFollowService(db).GetFollowedTrackLikersAsync(
+            requester.Id, "youtube", "track-1", CancellationToken.None);
+        var json = System.Text.Json.JsonSerializer.Serialize(response,
+            new System.Text.Json.JsonSerializerOptions(System.Text.Json.JsonSerializerDefaults.Web));
+
+        Assert.Equal(4, response.TotalCount);
+        Assert.Equal(new[] { "liker_001", "liker_002", "liker_003" }, response.Users.Select(user => user.Username));
+        Assert.All(response.Users, user => Assert.False(string.IsNullOrWhiteSpace(user.DisplayName)));
+        Assert.DoesNotContain("email", json, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("password", json, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("googleSubjectId", json, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("stranger_01", json, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task FollowedTrackLikersReturnEmptyForNoFollowersOrNoMatchingLikes()
+    {
+        await using var db = NewDb();
+        var requester = NewUser("requester_01");
+        var followed = NewUser("followed_01");
+        db.Users.AddRange(requester, followed);
+        db.UserFollows.Add(new UserFollow { FollowerUserId = requester.Id, FollowedUserId = followed.Id });
+        db.TrackReferences.Add(NewLike(followed.Id, "youtube", "different-track"));
+        await db.SaveChangesAsync();
+        var service = new UserFollowService(db);
+
+        var noMatch = await service.GetFollowedTrackLikersAsync(requester.Id, "youtube", "track-1", CancellationToken.None);
+        var noFollowers = await service.GetFollowedTrackLikersAsync(followed.Id, "youtube", "track-1", CancellationToken.None);
+
+        Assert.Empty(noMatch.Users);
+        Assert.Equal(0, noMatch.TotalCount);
+        Assert.Empty(noFollowers.Users);
+        Assert.Equal(0, noFollowers.TotalCount);
+    }
+
+    [Fact]
     public async Task FollowsUserOnceAndTreatsDuplicateRequestAsIdempotent()
     {
         await using var db = NewDb();
@@ -151,5 +206,15 @@ public sealed class UserFollowTests
         Username = username,
         Name = name ?? username,
         Email = $"{username}@example.com"
+    };
+
+    private static TrackReference NewLike(Guid userId, string provider, string externalId) => new()
+    {
+        UserId = userId,
+        Provider = provider,
+        ExternalId = externalId,
+        Title = "Track",
+        Artist = "Artist",
+        Album = "Album"
     };
 }
