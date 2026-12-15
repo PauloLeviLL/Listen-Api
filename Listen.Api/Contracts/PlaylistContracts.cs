@@ -2,9 +2,9 @@ using Listen.Api.Infrastructure.Providers;
 
 namespace Listen.Api.Contracts;
 
-public sealed record CreatePlaylistRequest(string Name, string? Description);
+public sealed record CreatePlaylistRequest(string Name, string? Description, bool IsPublic = false);
 
-public sealed record UpdatePlaylistRequest(string Name, string? Description);
+public sealed record UpdatePlaylistRequest(string Name, string? Description, bool? IsPublic = null);
 
 public sealed record ReorderPlaylistTracksRequest(IReadOnlyList<TrackKeyDto> Tracks);
 

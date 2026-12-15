@@ -207,6 +207,7 @@ public sealed class UserDirectoryTests
         builder.Services.AddDbContext<ListenDbContext>(options => options.UseInMemoryDatabase(databaseName));
         builder.Services.AddScoped<UserDirectoryService>();
         builder.Services.AddScoped<UserFollowService>();
+        builder.Services.AddScoped<PublicProfileContentService>();
         builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme).AddJwtBearer(options =>
         {
             options.TokenValidationParameters = new TokenValidationParameters
@@ -256,6 +257,9 @@ public sealed class UserDirectoryTests
             var profileResponse = await client.GetAsync("/api/users/PUBLIC_01");
             var followersResponse = await client.GetAsync("/api/users/PUBLIC_01/followers");
             var followingResponse = await client.GetAsync("/api/users/PUBLIC_01/following");
+            var topTracksResponse = await client.GetAsync("/api/users/PUBLIC_01/top-tracks");
+            var profileLikesResponse = await client.GetAsync("/api/users/PUBLIC_01/likes");
+            var profilePlaylistsResponse = await client.GetAsync("/api/users/PUBLIC_01/playlists");
             var missingResponse = await client.GetAsync("/api/users/missing_01");
             var unauthenticatedFollowResponse = await client.PostAsync("/api/users/PUBLIC_01/follow", null);
             var profileJson = await profileResponse.Content.ReadAsStringAsync();
@@ -265,6 +269,9 @@ public sealed class UserDirectoryTests
             Assert.Equal(System.Net.HttpStatusCode.OK, profileResponse.StatusCode);
             Assert.Equal(System.Net.HttpStatusCode.OK, followersResponse.StatusCode);
             Assert.Equal(System.Net.HttpStatusCode.OK, followingResponse.StatusCode);
+            Assert.Equal(System.Net.HttpStatusCode.OK, topTracksResponse.StatusCode);
+            Assert.Equal(System.Net.HttpStatusCode.OK, profileLikesResponse.StatusCode);
+            Assert.Equal(System.Net.HttpStatusCode.OK, profilePlaylistsResponse.StatusCode);
             Assert.Equal(System.Net.HttpStatusCode.NotFound, missingResponse.StatusCode);
             Assert.Equal(System.Net.HttpStatusCode.Unauthorized, unauthenticatedFollowResponse.StatusCode);
             Assert.Contains("public_01", profileJson, StringComparison.Ordinal);

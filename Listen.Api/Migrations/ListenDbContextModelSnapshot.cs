@@ -16,7 +16,7 @@ partial class ListenDbContextModelSnapshot : ModelSnapshot
     // If you encounter a merge conflict in the line below, it means you need to
     // discard one of the migration branches and recreate its migrations on top of
     // the other branch. See https://aka.ms/efcore-docs-migrations-conflicts for more info.
-    public override string LastMigrationId => "20261214130000_AddUserFollows";
+    public override string LastMigrationId => "20261214140000_AddPublicPlaylists";
 
     protected override void BuildModel(ModelBuilder modelBuilder)
     {
@@ -276,6 +276,11 @@ partial class ListenDbContextModelSnapshot : ModelSnapshot
                     .HasMaxLength(120)
                     .HasColumnType("character varying(120)");
 
+                b.Property<bool>("IsPublic")
+                    .ValueGeneratedOnAdd()
+                    .HasColumnType("boolean")
+                    .HasDefaultValue(false);
+
                 b.Property<DateTime>("UpdatedAtUtc")
                     .HasColumnType("timestamp with time zone");
 
@@ -285,6 +290,8 @@ partial class ListenDbContextModelSnapshot : ModelSnapshot
                 b.HasKey("Id");
 
                 b.HasIndex("UserId");
+
+                b.HasIndex("UserId", "IsPublic", "UpdatedAtUtc");
 
                 b.ToTable("Playlists");
             });
@@ -396,6 +403,8 @@ partial class ListenDbContextModelSnapshot : ModelSnapshot
 
                 b.HasIndex("UserId", "Provider", "ExternalId")
                     .IsUnique();
+
+                b.HasIndex("UserId", "CreatedAtUtc");
 
                 b.ToTable("TrackReferences");
             });
@@ -601,6 +610,8 @@ partial class ListenDbContextModelSnapshot : ModelSnapshot
                 b.HasKey("Id");
 
                 b.HasIndex("UserId", "LastInteractedAtUtc");
+
+                b.HasIndex("UserId", "PlayCount");
 
                 b.HasIndex("UserId", "Provider", "ExternalId")
                     .IsUnique();

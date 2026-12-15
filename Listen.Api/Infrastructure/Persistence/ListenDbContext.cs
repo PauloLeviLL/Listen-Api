@@ -69,6 +69,7 @@ public class ListenDbContext(DbContextOptions<ListenDbContext> options) : DbCont
             entity.Property(t => t.ArtworkUrl).HasMaxLength(512);
 
             entity.HasIndex(t => new { t.UserId, t.Provider, t.ExternalId }).IsUnique();
+            entity.HasIndex(t => new { t.UserId, t.CreatedAtUtc });
 
             entity.HasOne(t => t.User)
                 .WithMany(u => u.LikedTracks)
@@ -81,6 +82,8 @@ public class ListenDbContext(DbContextOptions<ListenDbContext> options) : DbCont
             entity.HasKey(p => p.Id);
             entity.Property(p => p.Name).HasMaxLength(120).IsRequired();
             entity.Property(p => p.Description).HasMaxLength(500);
+            entity.Property(p => p.IsPublic).HasDefaultValue(false);
+            entity.HasIndex(p => new { p.UserId, p.IsPublic, p.UpdatedAtUtc });
 
             entity.HasOne(p => p.User)
                 .WithMany(u => u.Playlists)
@@ -137,6 +140,7 @@ public class ListenDbContext(DbContextOptions<ListenDbContext> options) : DbCont
 
             entity.HasIndex(s => new { s.UserId, s.Provider, s.ExternalId }).IsUnique();
             entity.HasIndex(s => new { s.UserId, s.LastInteractedAtUtc });
+            entity.HasIndex(s => new { s.UserId, s.PlayCount });
 
             entity.HasOne(s => s.User)
                 .WithMany()

@@ -17,3 +17,26 @@ public sealed record UserListResponse(
     int Offset,
     int Limit,
     int TotalCount);
+
+public sealed record PublicProfilePage<T>(
+    IReadOnlyList<T> Items,
+    int Offset,
+    int Limit,
+    int TotalCount);
+
+public sealed record PublicProfileTrackResponse(
+    string Provider,
+    string ExternalId,
+    string Title,
+    string Artist,
+    string Album,
+    int DurationSeconds,
+    string? ArtworkUrl);
+
+public sealed record PublicProfilePlaylistResponse(
+    Guid Id,
+    string Name,
+    string? Description,
+    int TrackCount,
+    string? CoverUrl,
+    DateTime UpdatedAtUtc);

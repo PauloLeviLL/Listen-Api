@@ -36,6 +36,36 @@ public static class UserEndpoints
             return user is null ? Results.NotFound() : Results.Ok(user);
         });
 
+        group.MapGet("/{username}/top-tracks", async (
+            string username, int? offset, int? limit,
+            PublicProfileContentService profiles, CancellationToken ct) =>
+        {
+            if (!TryGetPage(offset, limit, out var pageOffset, out var pageLimit))
+                return Results.BadRequest(new { message = "A paginação informada é inválida." });
+            var page = await profiles.GetTopTracksAsync(username, pageOffset, pageLimit, ct);
+            return page is null ? Results.NotFound() : Results.Ok(page);
+        });
+
+        group.MapGet("/{username}/likes", async (
+            string username, int? offset, int? limit,
+            PublicProfileContentService profiles, CancellationToken ct) =>
+        {
+            if (!TryGetPage(offset, limit, out var pageOffset, out var pageLimit))
+                return Results.BadRequest(new { message = "A paginação informada é inválida." });
+            var page = await profiles.GetLikedTracksAsync(username, pageOffset, pageLimit, ct);
+            return page is null ? Results.NotFound() : Results.Ok(page);
+        });
+
+        group.MapGet("/{username}/playlists", async (
+            string username, int? offset, int? limit,
+            PublicProfileContentService profiles, CancellationToken ct) =>
+        {
+            if (!TryGetPage(offset, limit, out var pageOffset, out var pageLimit))
+                return Results.BadRequest(new { message = "A paginação informada é inválida." });
+            var page = await profiles.GetPlaylistsAsync(username, pageOffset, pageLimit, ct);
+            return page is null ? Results.NotFound() : Results.Ok(page);
+        });
+
         group.MapGet("/{username}/followers", async (
             string username,
             int? offset,
@@ -119,5 +149,12 @@ public static class UserEndpoints
     {
         var rawId = principal.FindFirstValue(ClaimTypes.NameIdentifier);
         return Guid.TryParse(rawId, out userId);
+    }
+
+    private static bool TryGetPage(int? offset, int? limit, out int pageOffset, out int pageLimit)
+    {
+        pageOffset = offset ?? 0;
+        pageLimit = limit ?? PublicProfileContentService.DefaultLimit;
+        return pageOffset >= 0 && pageLimit >= 1;
     }
 }
