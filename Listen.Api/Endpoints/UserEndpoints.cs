@@ -1,3 +1,4 @@
+using System.Security.Claims;
 using Listen.Api.Services;
 
 namespace Listen.Api.Endpoints;
@@ -35,6 +36,88 @@ public static class UserEndpoints
             return user is null ? Results.NotFound() : Results.Ok(user);
         });
 
+        group.MapGet("/{username}/followers", async (
+            string username,
+            int? offset,
+            int? limit,
+            UserFollowService follows,
+            CancellationToken ct) =>
+        {
+            var pageOffset = offset ?? 0;
+            var pageLimit = limit ?? UserFollowService.DefaultLimit;
+            if (pageOffset < 0 || pageLimit < 1)
+                return Results.BadRequest(new { message = "A paginação informada é inválida." });
+
+            var result = await follows.GetFollowersAsync(
+                username,
+                pageOffset,
+                Math.Min(pageLimit, UserFollowService.MaximumLimit),
+                ct);
+            return result is null ? Results.NotFound() : Results.Ok(result);
+        });
+
+        group.MapGet("/{username}/following", async (
+            string username,
+            int? offset,
+            int? limit,
+            UserFollowService follows,
+            CancellationToken ct) =>
+        {
+            var pageOffset = offset ?? 0;
+            var pageLimit = limit ?? UserFollowService.DefaultLimit;
+            if (pageOffset < 0 || pageLimit < 1)
+                return Results.BadRequest(new { message = "A paginação informada é inválida." });
+
+            var result = await follows.GetFollowingAsync(
+                username,
+                pageOffset,
+                Math.Min(pageLimit, UserFollowService.MaximumLimit),
+                ct);
+            return result is null ? Results.NotFound() : Results.Ok(result);
+        });
+
+        group.MapPost("/{username}/follow", async (
+            string username,
+            ClaimsPrincipal principal,
+            UserFollowService follows,
+            CancellationToken ct) =>
+        {
+            if (!TryGetUserId(principal, out var followerUserId))
+                return Results.Unauthorized();
+
+            var result = await follows.FollowAsync(followerUserId, username, ct);
+            return result switch
+            {
+                UserFollowResult.TargetNotFound => Results.NotFound(),
+                UserFollowResult.CannotFollowSelf => Results.BadRequest(new { message = "Não é permitido seguir a si mesmo." }),
+                _ => Results.NoContent()
+            };
+        }).RequireAuthorization();
+
+        group.MapDelete("/{username}/follow", async (
+            string username,
+            ClaimsPrincipal principal,
+            UserFollowService follows,
+            CancellationToken ct) =>
+        {
+            if (!TryGetUserId(principal, out var followerUserId))
+                return Results.Unauthorized();
+
+            var result = await follows.UnfollowAsync(followerUserId, username, ct);
+            return result switch
+            {
+                UserFollowResult.TargetNotFound => Results.NotFound(),
+                UserFollowResult.CannotFollowSelf => Results.BadRequest(new { message = "Não é permitido deixar de seguir a si mesmo." }),
+                _ => Results.NoContent()
+            };
+        }).RequireAuthorization();
+
         return app;
+    }
+
+    private static bool TryGetUserId(ClaimsPrincipal principal, out Guid userId)
+    {
+        var rawId = principal.FindFirstValue(ClaimTypes.NameIdentifier);
+        return Guid.TryParse(rawId, out userId);
     }
 }

@@ -13,6 +13,7 @@ public class ListenDbContext(DbContextOptions<ListenDbContext> options) : DbCont
     public DbSet<UserTrackSignal> UserTrackSignals => Set<UserTrackSignal>();
     public DbSet<UserSearchLog> UserSearchLogs => Set<UserSearchLog>();
     public DbSet<UserPlaybackSession> UserPlaybackSessions => Set<UserPlaybackSession>();
+    public DbSet<UserFollow> UserFollows => Set<UserFollow>();
 
     public DbSet<CatalogArtist> CatalogArtists => Set<CatalogArtist>();
     public DbSet<CatalogAlbum> CatalogAlbums => Set<CatalogAlbum>();
@@ -36,6 +37,25 @@ public class ListenDbContext(DbContextOptions<ListenDbContext> options) : DbCont
             entity.HasIndex(u => u.Email).IsUnique();
             entity.HasIndex(u => u.GoogleSubjectId).IsUnique();
             entity.HasIndex(u => u.Username).IsUnique();
+        });
+
+        modelBuilder.Entity<UserFollow>(entity =>
+        {
+            entity.ToTable("UserFollows", table => table.HasCheckConstraint(
+                "CK_UserFollows_NoSelfFollow",
+                "\"FollowerUserId\" <> \"FollowedUserId\""));
+            entity.HasKey(follow => new { follow.FollowerUserId, follow.FollowedUserId });
+            entity.HasIndex(follow => new { follow.FollowedUserId, follow.FollowerUserId });
+
+            entity.HasOne(follow => follow.Follower)
+                .WithMany(user => user.Following)
+                .HasForeignKey(follow => follow.FollowerUserId)
+                .OnDelete(DeleteBehavior.Cascade);
+
+            entity.HasOne(follow => follow.Followed)
+                .WithMany(user => user.Followers)
+                .HasForeignKey(follow => follow.FollowedUserId)
+                .OnDelete(DeleteBehavior.Cascade);
         });
 
         modelBuilder.Entity<TrackReference>(entity =>

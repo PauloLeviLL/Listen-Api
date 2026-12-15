@@ -34,8 +34,8 @@ public sealed class UserDirectoryService(ListenDbContext db)
                 user.Username,
                 user.Name,
                 user.AvatarUrl,
-                0,
-                0))
+                db.UserFollows.Count(follow => follow.FollowedUserId == user.Id),
+                db.UserFollows.Count(follow => follow.FollowerUserId == user.Id)))
             .ToListAsync(ct);
 
         return new UserSearchResponse(matches, offset, limit);
@@ -53,8 +53,8 @@ public sealed class UserDirectoryService(ListenDbContext db)
                 user.Username,
                 user.Name,
                 user.AvatarUrl,
-                0,
-                0))
+                db.UserFollows.Count(follow => follow.FollowedUserId == user.Id),
+                db.UserFollows.Count(follow => follow.FollowerUserId == user.Id)))
             .FirstOrDefaultAsync(ct);
     }
 }

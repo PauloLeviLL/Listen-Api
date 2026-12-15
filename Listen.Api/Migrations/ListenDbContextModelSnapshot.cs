@@ -16,7 +16,7 @@ partial class ListenDbContextModelSnapshot : ModelSnapshot
     // If you encounter a merge conflict in the line below, it means you need to
     // discard one of the migration branches and recreate its migrations on top of
     // the other branch. See https://aka.ms/efcore-docs-migrations-conflicts for more info.
-    public override string LastMigrationId => "20261214120000_AddUsernames";
+    public override string LastMigrationId => "20261214130000_AddUserFollows";
 
     protected override void BuildModel(ModelBuilder modelBuilder)
     {
@@ -452,6 +452,27 @@ partial class ListenDbContextModelSnapshot : ModelSnapshot
                     });
             });
 
+        modelBuilder.Entity("Listen.Api.Domain.UserFollow", b =>
+            {
+                b.Property<Guid>("FollowerUserId")
+                    .HasColumnType("uuid");
+
+                b.Property<Guid>("FollowedUserId")
+                    .HasColumnType("uuid");
+
+                b.Property<DateTime>("CreatedAtUtc")
+                    .HasColumnType("timestamp with time zone");
+
+                b.HasKey("FollowerUserId", "FollowedUserId");
+
+                b.HasIndex("FollowedUserId", "FollowerUserId");
+
+                b.ToTable("UserFollows", t =>
+                    {
+                        t.HasCheckConstraint("CK_UserFollows_NoSelfFollow", "\"FollowerUserId\" <> \"FollowedUserId\"");
+                    });
+            });
+
         modelBuilder.Entity("Listen.Api.Domain.UserPlaybackSession", b =>
             {
                 b.Property<Guid>("UserId")
@@ -638,6 +659,25 @@ partial class ListenDbContextModelSnapshot : ModelSnapshot
                 b.Navigation("User");
             });
 
+        modelBuilder.Entity("Listen.Api.Domain.UserFollow", b =>
+            {
+                b.HasOne("Listen.Api.Domain.User", "Followed")
+                    .WithMany("Followers")
+                    .HasForeignKey("FollowedUserId")
+                    .OnDelete(DeleteBehavior.Cascade)
+                    .IsRequired();
+
+                b.HasOne("Listen.Api.Domain.User", "Follower")
+                    .WithMany("Following")
+                    .HasForeignKey("FollowerUserId")
+                    .OnDelete(DeleteBehavior.Cascade)
+                    .IsRequired();
+
+                b.Navigation("Followed");
+
+                b.Navigation("Follower");
+            });
+
         modelBuilder.Entity("Listen.Api.Domain.Playlist", b =>
             {
                 b.HasOne("Listen.Api.Domain.User", "User")
@@ -733,6 +773,10 @@ partial class ListenDbContextModelSnapshot : ModelSnapshot
                 b.Navigation("PlaybackHistory");
 
                 b.Navigation("Playlists");
+
+                b.Navigation("Followers");
+
+                b.Navigation("Following");
             });
 #pragma warning restore 612, 618
     }

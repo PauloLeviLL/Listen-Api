@@ -127,6 +127,7 @@ builder.Services.AddScoped<CatalogRepositoryService>();
 builder.Services.AddScoped<RecommendationService>();
 builder.Services.AddScoped<AuthService>();
 builder.Services.AddScoped<UserDirectoryService>();
+builder.Services.AddScoped<UserFollowService>();
 
 builder.Services.AddRateLimiter(options =>
 {

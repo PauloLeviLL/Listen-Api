@@ -1,22 +1,28 @@
 using System.Text.Json;
+using System.IdentityModel.Tokens.Jwt;
+using System.Net.Http.Headers;
+using System.Security.Claims;
 using Listen.Api.Endpoints;
 using Listen.Api.Contracts;
 using Listen.Api.Domain;
 using Listen.Api.Infrastructure.Persistence;
 using Listen.Api.Infrastructure.Security;
 using Listen.Api.Services;
+using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Hosting.Server;
 using Microsoft.AspNetCore.Hosting.Server.Features;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Routing;
+using Microsoft.AspNetCore.Http.Metadata;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Infrastructure;
 using Microsoft.EntityFrameworkCore.Metadata;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
+using Microsoft.IdentityModel.Tokens;
 
 namespace Listen.Api.Tests;
 
@@ -191,22 +197,52 @@ public sealed class UserDirectoryTests
         var builder = WebApplication.CreateBuilder();
         builder.Logging.ClearProviders();
         builder.WebHost.UseUrls("http://127.0.0.1:0");
+        var jwtConfiguration = new ConfigurationBuilder()
+            .AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["Auth:JwtSecret"] = "test-secret-that-is-at-least-thirty-two-characters"
+            })
+            .Build();
+        var jwtConfig = JwtConfiguration.LoadAndValidate(jwtConfiguration);
         builder.Services.AddDbContext<ListenDbContext>(options => options.UseInMemoryDatabase(databaseName));
         builder.Services.AddScoped<UserDirectoryService>();
+        builder.Services.AddScoped<UserFollowService>();
+        builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme).AddJwtBearer(options =>
+        {
+            options.TokenValidationParameters = new TokenValidationParameters
+            {
+                ValidateIssuer = true,
+                ValidateAudience = true,
+                ValidateLifetime = true,
+                ValidateIssuerSigningKey = true,
+                ValidIssuer = jwtConfig.Issuer,
+                ValidAudience = jwtConfig.Audience,
+                IssuerSigningKey = jwtConfig.SigningKey
+            };
+        });
+        builder.Services.AddAuthorization();
         await using var app = builder.Build();
+        app.UseAuthentication();
+        app.UseAuthorization();
         app.MapUserEndpoints();
 
         await using (var scope = app.Services.CreateAsyncScope())
         {
             var db = scope.ServiceProvider.GetRequiredService<ListenDbContext>();
             db.Users.Add(NewUser("public_01", "Public Name"));
+            db.Users.Add(NewUser("follower_01", "Follower Name"));
             await db.SaveChangesAsync();
         }
 
-        Assert.All(((IEndpointRouteBuilder)app).DataSources
+        var userEndpoints = ((IEndpointRouteBuilder)app).DataSources
             .SelectMany(source => source.Endpoints)
-            .Where(endpoint => endpoint.DisplayName?.Contains("api/users", StringComparison.OrdinalIgnoreCase) == true),
+            .OfType<RouteEndpoint>()
+            .Where(endpoint => endpoint.RoutePattern.RawText?.StartsWith("/api/users", StringComparison.Ordinal) == true)
+            .ToList();
+        Assert.All(userEndpoints.Where(endpoint => endpoint.Metadata.GetMetadata<HttpMethodMetadata>()!.HttpMethods.Contains("GET")),
             endpoint => Assert.Empty(endpoint.Metadata.GetOrderedMetadata<IAuthorizeData>()));
+        Assert.All(userEndpoints.Where(endpoint => endpoint.Metadata.GetMetadata<HttpMethodMetadata>()!.HttpMethods.Any(method => method is "POST" or "DELETE")),
+            endpoint => Assert.NotEmpty(endpoint.Metadata.GetOrderedMetadata<IAuthorizeData>()));
 
         await app.StartAsync();
         try
@@ -218,18 +254,44 @@ public sealed class UserDirectoryTests
             var searchResponse = await client.GetAsync("/api/users/search?q=PUBLIC");
             var shortQueryResponse = await client.GetAsync("/api/users/search?q=x");
             var profileResponse = await client.GetAsync("/api/users/PUBLIC_01");
+            var followersResponse = await client.GetAsync("/api/users/PUBLIC_01/followers");
+            var followingResponse = await client.GetAsync("/api/users/PUBLIC_01/following");
             var missingResponse = await client.GetAsync("/api/users/missing_01");
+            var unauthenticatedFollowResponse = await client.PostAsync("/api/users/PUBLIC_01/follow", null);
             var profileJson = await profileResponse.Content.ReadAsStringAsync();
 
             Assert.Equal(System.Net.HttpStatusCode.OK, searchResponse.StatusCode);
             Assert.Equal(System.Net.HttpStatusCode.BadRequest, shortQueryResponse.StatusCode);
             Assert.Equal(System.Net.HttpStatusCode.OK, profileResponse.StatusCode);
+            Assert.Equal(System.Net.HttpStatusCode.OK, followersResponse.StatusCode);
+            Assert.Equal(System.Net.HttpStatusCode.OK, followingResponse.StatusCode);
             Assert.Equal(System.Net.HttpStatusCode.NotFound, missingResponse.StatusCode);
+            Assert.Equal(System.Net.HttpStatusCode.Unauthorized, unauthenticatedFollowResponse.StatusCode);
             Assert.Contains("public_01", profileJson, StringComparison.Ordinal);
             Assert.Contains("Public Name", profileJson, StringComparison.Ordinal);
             Assert.DoesNotContain("email", profileJson, StringComparison.OrdinalIgnoreCase);
             Assert.DoesNotContain("password", profileJson, StringComparison.OrdinalIgnoreCase);
             Assert.DoesNotContain("googleSubjectId", profileJson, StringComparison.OrdinalIgnoreCase);
+
+            client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue(
+                "Bearer",
+                CreateTestToken(userId: await FindUserIdAsync(databaseName, "follower_01"), jwtConfig));
+            var followResponse = await client.PostAsync("/api/users/PUBLIC_01/follow", null);
+            var duplicateFollowResponse = await client.PostAsync("/api/users/public_01/follow", null);
+            var followedProfileResponse = await client.GetAsync("/api/users/public_01");
+            var followedProfileJson = await followedProfileResponse.Content.ReadAsStringAsync();
+            var selfFollowResponse = await client.PostAsync("/api/users/follower_01/follow", null);
+            var unknownFollowResponse = await client.PostAsync("/api/users/missing_01/follow", null);
+            var unfollowResponse = await client.DeleteAsync("/api/users/public_01/follow");
+            var repeatedUnfollowResponse = await client.DeleteAsync("/api/users/public_01/follow");
+
+            Assert.Equal(System.Net.HttpStatusCode.NoContent, followResponse.StatusCode);
+            Assert.Equal(System.Net.HttpStatusCode.NoContent, duplicateFollowResponse.StatusCode);
+            Assert.Contains("\"followersCount\":1", followedProfileJson, StringComparison.Ordinal);
+            Assert.Equal(System.Net.HttpStatusCode.BadRequest, selfFollowResponse.StatusCode);
+            Assert.Equal(System.Net.HttpStatusCode.NotFound, unknownFollowResponse.StatusCode);
+            Assert.Equal(System.Net.HttpStatusCode.NoContent, unfollowResponse.StatusCode);
+            Assert.Equal(System.Net.HttpStatusCode.NoContent, repeatedUnfollowResponse.StatusCode);
         }
         finally
         {
@@ -249,6 +311,31 @@ public sealed class UserDirectoryTests
         Email = $"{username}@example.com",
         AvatarUrl = avatarUrl
     };
+
+    private static string CreateTestToken(Guid userId, ValidatedJwtConfig jwtConfig)
+    {
+        var claims = new[]
+        {
+            new Claim(JwtRegisteredClaimNames.Sub, userId.ToString()),
+            new Claim(ClaimTypes.NameIdentifier, userId.ToString())
+        };
+        var token = new JwtSecurityToken(
+            jwtConfig.Issuer,
+            jwtConfig.Audience,
+            claims,
+            expires: DateTime.UtcNow.AddMinutes(5),
+            signingCredentials: jwtConfig.SigningCredentials);
+        return new JwtSecurityTokenHandler().WriteToken(token);
+    }
+
+    private static async Task<Guid> FindUserIdAsync(string databaseName, string username)
+    {
+        await using var db = new ListenDbContext(
+            new DbContextOptionsBuilder<ListenDbContext>()
+                .UseInMemoryDatabase(databaseName)
+                .Options);
+        return await db.Users.Where(user => user.Username == username).Select(user => user.Id).SingleAsync();
+    }
 
     private static AuthService NewAuthService(ListenDbContext db)
     {
