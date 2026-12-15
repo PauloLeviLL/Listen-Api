@@ -27,6 +27,8 @@ public sealed record FollowedTrackLikersResponse(
     IReadOnlyList<FollowedTrackLikerResponse> Users,
     int TotalCount);
 
+public sealed record UserFollowStatusResponse(bool IsFollowing);
+
 public sealed record PublicProfilePage<T>(
     IReadOnlyList<T> Items,
     int Offset,

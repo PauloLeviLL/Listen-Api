@@ -34,11 +34,35 @@ public sealed class PublicProfileContentTests
     }
 
     [Fact]
-    public async Task LikesAreSeparateFromPlayCountsAndPaginationIsBounded()
+    public async Task TopTracksCanReturnExactlyFiveWithoutChangingPopularityOrdering()
     {
         await using var db = NewDb();
         var user = NewUser();
         db.Users.Add(user);
+        db.UserTrackSignals.AddRange(
+            Signal(user.Id, "yt", "one", "One", 9),
+            Signal(user.Id, "yt", "two", "Two", 8),
+            Signal(user.Id, "yt", "three", "Three", 7),
+            Signal(user.Id, "yt", "four", "Four", 6),
+            Signal(user.Id, "yt", "five", "Five", 5),
+            Signal(user.Id, "yt", "six", "Six", 4));
+        await db.SaveChangesAsync();
+
+        var page = await new PublicProfileContentService(db)
+            .GetTopTracksAsync(user.Username, 0, 5, default);
+
+        Assert.Equal(6, page!.TotalCount);
+        Assert.Equal(5, page.Limit);
+        Assert.Equal(new[] { "one", "two", "three", "four", "five" }, page.Items.Select(track => track.ExternalId));
+    }
+
+    [Fact]
+    public async Task LikesAreSeparateFromPlayCountsAndPaginationIsBounded()
+    {
+        await using var db = NewDb();
+        var user = NewUser();
+        var publicProfile = new User { Username = "another_user", Name = "Another", Email = "private2@example.com" };
+        db.Users.AddRange(user, publicProfile);
         db.UserTrackSignals.Add(Signal(user.Id, "yt", "popular", "Popular", 99));
         for (var index = 0; index < 55; index++)
         {
@@ -49,16 +73,29 @@ public sealed class PublicProfileContentTests
                 CreatedAtUtc = DateTime.UnixEpoch.AddMinutes(index)
             });
         }
+        db.TrackReferences.Add(new TrackReference
+        {
+            UserId = publicProfile.Id, Provider = "yt", ExternalId = "other-profile-like",
+            Title = "Other profile like", Artist = "Artist", Album = "Album", DurationSeconds = 120
+        });
         await db.SaveChangesAsync();
+        var service = new PublicProfileContentService(db);
 
-        var page = await new PublicProfileContentService(db)
-            .GetLikedTracksAsync(user.Username, 5, 500, default);
+        var firstPage = await service.GetLikedTracksAsync(user.Username, 0, 50, default);
+        var secondPage = await service.GetLikedTracksAsync(user.Username, 50, 50, default);
+        var anotherProfileLikes = await service.GetLikedTracksAsync(publicProfile.Username, 0, 50, default);
 
-        Assert.Equal(55, page!.TotalCount);
-        Assert.Equal(50, page.Limit);
-        Assert.Equal(50, page.Items.Count);
-        Assert.Equal("like-49", page.Items[0].ExternalId);
-        Assert.DoesNotContain(page.Items, track => track.ExternalId == "popular");
+        Assert.Equal(55, firstPage!.TotalCount);
+        Assert.Equal(50, firstPage.Limit);
+        Assert.Equal(50, firstPage.Items.Count);
+        Assert.Equal("like-54", firstPage.Items[0].ExternalId);
+        Assert.Equal("like-05", firstPage.Items[^1].ExternalId);
+        Assert.Equal(5, secondPage!.Items.Count);
+        Assert.Equal("like-04", secondPage.Items[0].ExternalId);
+        Assert.Equal("like-00", secondPage.Items[^1].ExternalId);
+        Assert.Equal(55, firstPage.Items.Concat(secondPage.Items).Select(track => track.ExternalId).Distinct().Count());
+        Assert.DoesNotContain(firstPage.Items.Concat(secondPage.Items), track => track.ExternalId == "popular");
+        Assert.Equal("other-profile-like", Assert.Single(anotherProfileLikes!.Items).ExternalId);
     }
 
     [Fact]

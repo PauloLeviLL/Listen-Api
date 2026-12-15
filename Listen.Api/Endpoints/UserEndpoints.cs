@@ -1,4 +1,5 @@
 using System.Security.Claims;
+using Listen.Api.Contracts;
 using Listen.Api.Services;
 
 namespace Listen.Api.Endpoints;
@@ -44,6 +45,18 @@ public static class UserEndpoints
                 ? Results.BadRequest(new { message = "Informe uma busca com pelo menos 2 caracteres e paginação válida." })
                 : Results.Ok(result);
         });
+
+        group.MapGet("/me", async (
+            ClaimsPrincipal principal,
+            UserDirectoryService users,
+            CancellationToken ct) =>
+        {
+            if (!TryGetUserId(principal, out var userId))
+                return Results.Unauthorized();
+
+            var user = await users.GetByIdAsync(userId, ct);
+            return user is null ? Results.NotFound() : Results.Ok(user);
+        }).RequireAuthorization();
 
         group.MapGet("/{username}", async (
             string username,
@@ -123,6 +136,21 @@ public static class UserEndpoints
                 ct);
             return result is null ? Results.NotFound() : Results.Ok(result);
         });
+
+        group.MapGet("/{username}/follow", async (
+            string username,
+            ClaimsPrincipal principal,
+            UserFollowService follows,
+            CancellationToken ct) =>
+        {
+            if (!TryGetUserId(principal, out var followerUserId))
+                return Results.Unauthorized();
+
+            var isFollowing = await follows.IsFollowingAsync(followerUserId, username, ct);
+            return isFollowing is null
+                ? Results.NotFound()
+                : Results.Ok(new UserFollowStatusResponse(isFollowing.Value));
+        }).RequireAuthorization();
 
         group.MapPost("/{username}/follow", async (
             string username,

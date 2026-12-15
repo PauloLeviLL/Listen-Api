@@ -123,6 +123,26 @@ public sealed class UserFollowTests
     }
 
     [Fact]
+    public async Task FollowStatusTracksTheAuthenticatedUsersRelationshipAndUnknownProfiles()
+    {
+        await using var db = NewDb();
+        var follower = NewUser("follower_01");
+        var followed = NewUser("followed_01");
+        db.Users.AddRange(follower, followed);
+        await db.SaveChangesAsync();
+        var service = new UserFollowService(db);
+
+        Assert.False(await service.IsFollowingAsync(follower.Id, followed.Username, CancellationToken.None));
+        Assert.Null(await service.IsFollowingAsync(follower.Id, "missing_01", CancellationToken.None));
+        Assert.Equal(UserFollowResult.Updated,
+            await service.FollowAsync(follower.Id, followed.Username, CancellationToken.None));
+        Assert.True(await service.IsFollowingAsync(follower.Id, followed.Username, CancellationToken.None));
+        Assert.Equal(UserFollowResult.Updated,
+            await service.UnfollowAsync(follower.Id, followed.Username, CancellationToken.None));
+        Assert.False(await service.IsFollowingAsync(follower.Id, followed.Username, CancellationToken.None));
+    }
+
+    [Fact]
     public async Task ListsFollowersAndFollowingWithStablePaginationAndRealProfileCounts()
     {
         await using var db = NewDb();

@@ -95,6 +95,20 @@ public sealed class UserFollowService(ListenDbContext db)
         return UserFollowResult.Updated;
     }
 
+    public async Task<bool?> IsFollowingAsync(
+        Guid followerUserId,
+        string username,
+        CancellationToken ct)
+    {
+        var followedUserId = await FindUserIdAsync(username, ct);
+        if (followedUserId is null)
+            return null;
+
+        return await db.UserFollows.AnyAsync(
+            follow => follow.FollowerUserId == followerUserId && follow.FollowedUserId == followedUserId,
+            ct);
+    }
+
     public Task<UserListResponse?> GetFollowersAsync(
         string username,
         int offset,

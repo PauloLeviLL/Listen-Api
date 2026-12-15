@@ -57,4 +57,20 @@ public sealed class UserDirectoryService(ListenDbContext db)
                 db.UserFollows.Count(follow => follow.FollowerUserId == user.Id)))
             .FirstOrDefaultAsync(ct);
     }
+
+    public async Task<PublicUserResponse?> GetByIdAsync(
+        Guid userId,
+        CancellationToken ct)
+    {
+        return await db.Users
+            .AsNoTracking()
+            .Where(user => user.Id == userId)
+            .Select(user => new PublicUserResponse(
+                user.Username,
+                user.Name,
+                user.AvatarUrl,
+                db.UserFollows.Count(follow => follow.FollowedUserId == user.Id),
+                db.UserFollows.Count(follow => follow.FollowerUserId == user.Id)))
+            .FirstOrDefaultAsync(ct);
+    }
 }

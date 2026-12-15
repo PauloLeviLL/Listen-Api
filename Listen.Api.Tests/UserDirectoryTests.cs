@@ -177,6 +177,27 @@ public sealed class UserDirectoryTests
     }
 
     [Fact]
+    public async Task OwnPublicProfileResolvesTheAuthenticatedUserIdWithoutReturningPrivateFields()
+    {
+        await using var db = NewDb();
+        var user = NewUser("owner_01", "Owner Name");
+        user.PasswordHash = "private-hash";
+        user.GoogleSubjectId = "private-google-subject";
+        db.Users.Add(user);
+        await db.SaveChangesAsync();
+
+        var profile = await new UserDirectoryService(db).GetByIdAsync(user.Id, CancellationToken.None);
+        var json = JsonSerializer.Serialize(profile);
+
+        Assert.Equal(user.Username, profile!.Username);
+        Assert.Equal(user.Name, profile.DisplayName);
+        Assert.DoesNotContain("email", json, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("password", json, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("googleSubjectId", json, StringComparison.OrdinalIgnoreCase);
+        Assert.Null(await new UserDirectoryService(db).GetByIdAsync(Guid.NewGuid(), CancellationToken.None));
+    }
+
+    [Fact]
     public void PublicDtoContainsNoAuthenticationOrPrivateFields()
     {
         var json = JsonSerializer.Serialize(new PublicUserResponse("public_01", "Public Name", null, 0, 0));
@@ -230,8 +251,30 @@ public sealed class UserDirectoryTests
         await using (var scope = app.Services.CreateAsyncScope())
         {
             var db = scope.ServiceProvider.GetRequiredService<ListenDbContext>();
-            db.Users.Add(NewUser("public_01", "Public Name"));
-            db.Users.Add(NewUser("follower_01", "Follower Name"));
+            var publicUser = NewUser("public_01", "Public Name");
+            var followerUser = NewUser("follower_01", "Follower Name");
+            db.Users.AddRange(publicUser, followerUser);
+            db.UserTrackSignals.AddRange(Enumerable.Range(1, 7).Select(index => new UserTrackSignal
+            {
+                UserId = publicUser.Id,
+                Provider = "youtube",
+                ExternalId = $"popular-{index:00}",
+                Title = $"Popular {index}",
+                Artist = "Artist",
+                Album = "Album",
+                DurationSeconds = 180,
+                PlayCount = 8 - index
+            }));
+            db.TrackReferences.Add(new TrackReference
+            {
+                UserId = publicUser.Id,
+                Provider = "youtube",
+                ExternalId = "public-like-1",
+                Title = "Public Like",
+                Artist = "Artist",
+                Album = "Album",
+                DurationSeconds = 180
+            });
             await db.SaveChangesAsync();
         }
 
@@ -240,8 +283,19 @@ public sealed class UserDirectoryTests
             .OfType<RouteEndpoint>()
             .Where(endpoint => endpoint.RoutePattern.RawText?.StartsWith("/api/users", StringComparison.Ordinal) == true)
             .ToList();
-        Assert.All(userEndpoints.Where(endpoint => endpoint.Metadata.GetMetadata<HttpMethodMetadata>()!.HttpMethods.Contains("GET")),
+        var protectedGetRoutes = new HashSet<string>(StringComparer.Ordinal)
+        {
+            "/api/users/me",
+            "/api/users/{username}/follow"
+        };
+        Assert.All(userEndpoints.Where(endpoint =>
+                endpoint.Metadata.GetMetadata<HttpMethodMetadata>()!.HttpMethods.Contains("GET") &&
+                !protectedGetRoutes.Contains(endpoint.RoutePattern.RawText!)),
             endpoint => Assert.Empty(endpoint.Metadata.GetOrderedMetadata<IAuthorizeData>()));
+        Assert.All(userEndpoints.Where(endpoint =>
+                endpoint.Metadata.GetMetadata<HttpMethodMetadata>()!.HttpMethods.Contains("GET") &&
+                protectedGetRoutes.Contains(endpoint.RoutePattern.RawText!)),
+            endpoint => Assert.NotEmpty(endpoint.Metadata.GetOrderedMetadata<IAuthorizeData>()));
         Assert.All(userEndpoints.Where(endpoint => endpoint.Metadata.GetMetadata<HttpMethodMetadata>()!.HttpMethods.Any(method => method is "POST" or "DELETE")),
             endpoint => Assert.NotEmpty(endpoint.Metadata.GetOrderedMetadata<IAuthorizeData>()));
         var socialEndpoint = ((IEndpointRouteBuilder)app).DataSources
@@ -262,13 +316,17 @@ public sealed class UserDirectoryTests
             var profileResponse = await client.GetAsync("/api/users/PUBLIC_01");
             var followersResponse = await client.GetAsync("/api/users/PUBLIC_01/followers");
             var followingResponse = await client.GetAsync("/api/users/PUBLIC_01/following");
-            var topTracksResponse = await client.GetAsync("/api/users/PUBLIC_01/top-tracks");
-            var profileLikesResponse = await client.GetAsync("/api/users/PUBLIC_01/likes");
+            var topTracksResponse = await client.GetAsync("/api/users/PUBLIC_01/top-tracks?limit=5");
+            var profileLikesResponse = await client.GetAsync("/api/users/PUBLIC_01/likes?offset=0&limit=1");
             var profilePlaylistsResponse = await client.GetAsync("/api/users/PUBLIC_01/playlists");
             var missingResponse = await client.GetAsync("/api/users/missing_01");
+            var unauthenticatedOwnProfileResponse = await client.GetAsync("/api/users/me");
+            var unauthenticatedFollowStatusResponse = await client.GetAsync("/api/users/PUBLIC_01/follow");
             var unauthenticatedFollowResponse = await client.PostAsync("/api/users/PUBLIC_01/follow", null);
             var unauthenticatedSocialResponse = await client.GetAsync("/api/social/tracks/youtube/track-1/followed-likers");
             var profileJson = await profileResponse.Content.ReadAsStringAsync();
+            using var topTracksJson = JsonDocument.Parse(await topTracksResponse.Content.ReadAsStringAsync());
+            using var publicLikesJson = JsonDocument.Parse(await profileLikesResponse.Content.ReadAsStringAsync());
 
             Assert.Equal(System.Net.HttpStatusCode.OK, searchResponse.StatusCode);
             Assert.Equal(System.Net.HttpStatusCode.BadRequest, shortQueryResponse.StatusCode);
@@ -281,6 +339,12 @@ public sealed class UserDirectoryTests
             Assert.Equal(System.Net.HttpStatusCode.NotFound, missingResponse.StatusCode);
             Assert.Equal(System.Net.HttpStatusCode.Unauthorized, unauthenticatedFollowResponse.StatusCode);
             Assert.Equal(System.Net.HttpStatusCode.Unauthorized, unauthenticatedSocialResponse.StatusCode);
+            Assert.Equal(System.Net.HttpStatusCode.Unauthorized, unauthenticatedOwnProfileResponse.StatusCode);
+            Assert.Equal(System.Net.HttpStatusCode.Unauthorized, unauthenticatedFollowStatusResponse.StatusCode);
+            Assert.Equal(5, topTracksJson.RootElement.GetProperty("items").GetArrayLength());
+            Assert.Equal(5, topTracksJson.RootElement.GetProperty("limit").GetInt32());
+            Assert.Equal(1, publicLikesJson.RootElement.GetProperty("items").GetArrayLength());
+            Assert.Equal("public-like-1", publicLikesJson.RootElement.GetProperty("items")[0].GetProperty("externalId").GetString());
             Assert.Contains("public_01", profileJson, StringComparison.Ordinal);
             Assert.Contains("Public Name", profileJson, StringComparison.Ordinal);
             Assert.DoesNotContain("email", profileJson, StringComparison.OrdinalIgnoreCase);
@@ -290,27 +354,47 @@ public sealed class UserDirectoryTests
             client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue(
                 "Bearer",
                 CreateTestToken(userId: await FindUserIdAsync(databaseName, "follower_01"), jwtConfig));
+            var ownProfileResponse = await client.GetAsync("/api/users/me");
+            var ownProfileJson = await ownProfileResponse.Content.ReadAsStringAsync();
+            using var ownProfileDocument = JsonDocument.Parse(ownProfileJson);
+            Assert.Equal(System.Net.HttpStatusCode.OK, ownProfileResponse.StatusCode);
+            Assert.Equal("follower_01", ownProfileDocument.RootElement.GetProperty("username").GetString());
+            Assert.DoesNotContain("email", ownProfileJson, StringComparison.OrdinalIgnoreCase);
+            Assert.DoesNotContain("password", ownProfileJson, StringComparison.OrdinalIgnoreCase);
+            Assert.DoesNotContain("googleSubjectId", ownProfileJson, StringComparison.OrdinalIgnoreCase);
+
+            var initialFollowStatusResponse = await client.GetAsync("/api/users/PUBLIC_01/follow");
+            using var initialFollowStatus = JsonDocument.Parse(await initialFollowStatusResponse.Content.ReadAsStringAsync());
+            Assert.Equal(System.Net.HttpStatusCode.OK, initialFollowStatusResponse.StatusCode);
+            Assert.False(initialFollowStatus.RootElement.GetProperty("isFollowing").GetBoolean());
+
             var followResponse = await client.PostAsync("/api/users/PUBLIC_01/follow", null);
             using var socialResponse = await client.GetAsync("/api/social/tracks/youtube/track-1/followed-likers");
             var socialJson = await socialResponse.Content.ReadAsStringAsync();
             var duplicateFollowResponse = await client.PostAsync("/api/users/public_01/follow", null);
             var followedProfileResponse = await client.GetAsync("/api/users/public_01");
             var followedProfileJson = await followedProfileResponse.Content.ReadAsStringAsync();
+            var followedStatusResponse = await client.GetAsync("/api/users/public_01/follow");
+            using var followedStatus = JsonDocument.Parse(await followedStatusResponse.Content.ReadAsStringAsync());
             var selfFollowResponse = await client.PostAsync("/api/users/follower_01/follow", null);
             var unknownFollowResponse = await client.PostAsync("/api/users/missing_01/follow", null);
             var unfollowResponse = await client.DeleteAsync("/api/users/public_01/follow");
             var repeatedUnfollowResponse = await client.DeleteAsync("/api/users/public_01/follow");
+            var unfollowedStatusResponse = await client.GetAsync("/api/users/public_01/follow");
+            using var unfollowedStatus = JsonDocument.Parse(await unfollowedStatusResponse.Content.ReadAsStringAsync());
 
             Assert.Equal(System.Net.HttpStatusCode.NoContent, followResponse.StatusCode);
             Assert.Equal(System.Net.HttpStatusCode.OK, socialResponse.StatusCode);
             Assert.Contains("\"users\":[", socialJson, StringComparison.Ordinal);
             Assert.DoesNotContain("email", socialJson, StringComparison.OrdinalIgnoreCase);
             Assert.Equal(System.Net.HttpStatusCode.NoContent, duplicateFollowResponse.StatusCode);
+            Assert.True(followedStatus.RootElement.GetProperty("isFollowing").GetBoolean());
             Assert.Contains("\"followersCount\":1", followedProfileJson, StringComparison.Ordinal);
             Assert.Equal(System.Net.HttpStatusCode.BadRequest, selfFollowResponse.StatusCode);
             Assert.Equal(System.Net.HttpStatusCode.NotFound, unknownFollowResponse.StatusCode);
             Assert.Equal(System.Net.HttpStatusCode.NoContent, unfollowResponse.StatusCode);
             Assert.Equal(System.Net.HttpStatusCode.NoContent, repeatedUnfollowResponse.StatusCode);
+            Assert.False(unfollowedStatus.RootElement.GetProperty("isFollowing").GetBoolean());
         }
         finally
         {
