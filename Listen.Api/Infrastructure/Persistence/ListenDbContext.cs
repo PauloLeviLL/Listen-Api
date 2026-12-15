@@ -23,7 +23,11 @@ public class ListenDbContext(DbContextOptions<ListenDbContext> options) : DbCont
     {
         modelBuilder.Entity<User>(entity =>
         {
+            entity.ToTable("Users", table => table.HasCheckConstraint(
+                "CK_Users_Username_Normalized",
+                "\"Username\" = lower(\"Username\") AND \"Username\" ~ '^[a-z0-9][a-z0-9_]{1,38}[a-z0-9]$'"));
             entity.HasKey(u => u.Id);
+            entity.Property(u => u.Username).HasMaxLength(UsernameRules.MaximumLength).IsRequired();
             entity.Property(u => u.Name).HasMaxLength(120).IsRequired();
             entity.Property(u => u.Email).HasMaxLength(200).IsRequired();
             entity.Property(u => u.GoogleSubjectId).HasMaxLength(128);
@@ -31,6 +35,7 @@ public class ListenDbContext(DbContextOptions<ListenDbContext> options) : DbCont
 
             entity.HasIndex(u => u.Email).IsUnique();
             entity.HasIndex(u => u.GoogleSubjectId).IsUnique();
+            entity.HasIndex(u => u.Username).IsUnique();
         });
 
         modelBuilder.Entity<TrackReference>(entity =>

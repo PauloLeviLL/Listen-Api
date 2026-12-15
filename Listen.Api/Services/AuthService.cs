@@ -28,12 +28,19 @@ public class AuthService(
         var name = request.ResolvedName.Trim();
         var email = (request.Email ?? string.Empty).Trim().ToLowerInvariant();
         var password = request.Password ?? string.Empty;
+        var userId = Guid.NewGuid();
+        var username = string.IsNullOrWhiteSpace(request.Username)
+            ? UsernameRules.ForUserId(userId)
+            : UsernameRules.Normalize(request.Username.Trim());
 
         if (string.IsNullOrWhiteSpace(name) || name.Length < 2)
             return (null, "Informe um nome com pelo menos 2 caracteres.");
 
         if (name.Length > 120)
             return (null, "O nome pode ter no máximo 120 caracteres.");
+
+        if (!UsernameRules.IsValid(username))
+            return (null, "O username deve ter de 3 a 40 caracteres, começar e terminar com letra ou número e conter apenas letras, números ou _.");
 
         if (!IsValidEmail(email))
             return (null, "Informe um endereço de e-mail válido.");
@@ -54,8 +61,13 @@ public class AuthService(
         if (exists)
             return (null, "Já existe uma conta cadastrada com este e-mail.");
 
+        if (await db.Users.AnyAsync(u => u.Username == username, ct))
+            return (null, "Este username já está em uso.");
+
         var user = new User
         {
+            Id = userId,
+            Username = username,
             Name = name,
             Email = email,
             PasswordHash = BCrypt.Net.BCrypt.HashPassword(password)
@@ -69,7 +81,7 @@ public class AuthService(
         }
         catch (DbUpdateException)
         {
-            return (null, "Já existe uma conta cadastrada com este e-mail.");
+            return (null, "O e-mail ou username já está em uso.");
         }
 
         return (CreateAuthResponse(user), null);
@@ -161,6 +173,7 @@ public class AuthService(
         {
             user = new User
             {
+                Username = UsernameRules.ForUserId(Guid.NewGuid()),
                 Name = string.IsNullOrWhiteSpace(payload.Name)
                     ? email.Split('@')[0]
                     : payload.Name.Trim(),
@@ -268,6 +281,7 @@ public class AuthService(
     private static UserProfileResponse MapProfile(User user) =>
         new(
             user.Id,
+            user.Username,
             user.Name,
             user.Name,
             user.Email,

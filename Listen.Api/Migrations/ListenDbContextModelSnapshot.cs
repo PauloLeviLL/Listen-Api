@@ -16,7 +16,7 @@ partial class ListenDbContextModelSnapshot : ModelSnapshot
     // If you encounter a merge conflict in the line below, it means you need to
     // discard one of the migration branches and recreate its migrations on top of
     // the other branch. See https://aka.ms/efcore-docs-migrations-conflicts for more info.
-    public override string LastMigrationId => "20261208225535_AddCatalogSchema";
+    public override string LastMigrationId => "20261214120000_AddUsernames";
 
     protected override void BuildModel(ModelBuilder modelBuilder)
     {
@@ -430,6 +430,11 @@ partial class ListenDbContextModelSnapshot : ModelSnapshot
                 b.Property<string>("PasswordHash")
                     .HasColumnType("text");
 
+                b.Property<string>("Username")
+                    .IsRequired()
+                    .HasMaxLength(40)
+                    .HasColumnType("character varying(40)");
+
                 b.HasKey("Id");
 
                 b.HasIndex("Email")
@@ -438,7 +443,13 @@ partial class ListenDbContextModelSnapshot : ModelSnapshot
                 b.HasIndex("GoogleSubjectId")
                     .IsUnique();
 
-                b.ToTable("Users");
+                b.HasIndex("Username")
+                    .IsUnique();
+
+                b.ToTable("Users", t =>
+                    {
+                        t.HasCheckConstraint("CK_Users_Username_Normalized", "\"Username\" = lower(\"Username\") AND \"Username\" ~ '^[a-z0-9][a-z0-9_]{1,38}[a-z0-9]$'");
+                    });
             });
 
         modelBuilder.Entity("Listen.Api.Domain.UserPlaybackSession", b =>
