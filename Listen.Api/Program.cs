@@ -126,6 +126,9 @@ builder.Services.AddScoped<TrackRankingService>();
 builder.Services.AddScoped<CatalogRepositoryService>();
 builder.Services.AddScoped<RecommendationService>();
 builder.Services.AddScoped<AuthService>();
+builder.Services.AddScoped<UserDirectoryService>();
+builder.Services.AddScoped<UserFollowService>();
+builder.Services.AddScoped<PublicProfileContentService>();
 
 builder.Services.AddRateLimiter(options =>
 {
@@ -213,6 +216,7 @@ var apiGroup = app.MapGroup(string.Empty)
 
 apiGroup.MapGet("/health", () => Results.Ok(new { status = "ok" }));
 apiGroup.MapAuthEndpoints();
+apiGroup.MapUserEndpoints();
 apiGroup.MapCatalogEndpoints();
 apiGroup.MapLibraryEndpoints();
 apiGroup.MapPlaylistEndpoints();

@@ -60,7 +60,8 @@ public static class PlaylistEndpoints
                 Name = name,
                 Description = string.IsNullOrWhiteSpace(request.Description)
                     ? null
-                    : request.Description.Trim()
+                    : request.Description.Trim(),
+                IsPublic = request.IsPublic
             };
 
             db.Playlists.Add(playlist);
@@ -145,6 +146,8 @@ public static class PlaylistEndpoints
             playlist.Description = string.IsNullOrWhiteSpace(request.Description)
                 ? null
                 : request.Description.Trim();
+            if (request.IsPublic is bool isPublic)
+                playlist.IsPublic = isPublic;
             playlist.UpdatedAtUtc = DateTime.UtcNow;
 
             await db.SaveChangesAsync(ct);

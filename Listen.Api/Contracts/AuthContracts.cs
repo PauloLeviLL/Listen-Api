@@ -7,7 +7,8 @@ public sealed record RegisterRequest(
     string? DisplayName,
     string? Email,
     string? Password,
-    string? ConfirmPassword
+    string? ConfirmPassword,
+    string? Username = null
 )
 {
     [JsonIgnore]
@@ -24,6 +25,7 @@ public sealed record GoogleLoginRequest(string IdToken);
 
 public sealed record UserProfileResponse(
     Guid Id,
+    string Username,
     string Name,
     string DisplayName,
     string Email,

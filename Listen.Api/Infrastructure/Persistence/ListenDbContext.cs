@@ -13,6 +13,7 @@ public class ListenDbContext(DbContextOptions<ListenDbContext> options) : DbCont
     public DbSet<UserTrackSignal> UserTrackSignals => Set<UserTrackSignal>();
     public DbSet<UserSearchLog> UserSearchLogs => Set<UserSearchLog>();
     public DbSet<UserPlaybackSession> UserPlaybackSessions => Set<UserPlaybackSession>();
+    public DbSet<UserFollow> UserFollows => Set<UserFollow>();
 
     public DbSet<CatalogArtist> CatalogArtists => Set<CatalogArtist>();
     public DbSet<CatalogAlbum> CatalogAlbums => Set<CatalogAlbum>();
@@ -23,7 +24,11 @@ public class ListenDbContext(DbContextOptions<ListenDbContext> options) : DbCont
     {
         modelBuilder.Entity<User>(entity =>
         {
+            entity.ToTable("Users", table => table.HasCheckConstraint(
+                "CK_Users_Username_Normalized",
+                "\"Username\" = lower(\"Username\") AND \"Username\" ~ '^[a-z0-9][a-z0-9_]{1,38}[a-z0-9]$'"));
             entity.HasKey(u => u.Id);
+            entity.Property(u => u.Username).HasMaxLength(UsernameRules.MaximumLength).IsRequired();
             entity.Property(u => u.Name).HasMaxLength(120).IsRequired();
             entity.Property(u => u.Email).HasMaxLength(200).IsRequired();
             entity.Property(u => u.GoogleSubjectId).HasMaxLength(128);
@@ -31,6 +36,26 @@ public class ListenDbContext(DbContextOptions<ListenDbContext> options) : DbCont
 
             entity.HasIndex(u => u.Email).IsUnique();
             entity.HasIndex(u => u.GoogleSubjectId).IsUnique();
+            entity.HasIndex(u => u.Username).IsUnique();
+        });
+
+        modelBuilder.Entity<UserFollow>(entity =>
+        {
+            entity.ToTable("UserFollows", table => table.HasCheckConstraint(
+                "CK_UserFollows_NoSelfFollow",
+                "\"FollowerUserId\" <> \"FollowedUserId\""));
+            entity.HasKey(follow => new { follow.FollowerUserId, follow.FollowedUserId });
+            entity.HasIndex(follow => new { follow.FollowedUserId, follow.FollowerUserId });
+
+            entity.HasOne(follow => follow.Follower)
+                .WithMany(user => user.Following)
+                .HasForeignKey(follow => follow.FollowerUserId)
+                .OnDelete(DeleteBehavior.Cascade);
+
+            entity.HasOne(follow => follow.Followed)
+                .WithMany(user => user.Followers)
+                .HasForeignKey(follow => follow.FollowedUserId)
+                .OnDelete(DeleteBehavior.Cascade);
         });
 
         modelBuilder.Entity<TrackReference>(entity =>
@@ -44,6 +69,7 @@ public class ListenDbContext(DbContextOptions<ListenDbContext> options) : DbCont
             entity.Property(t => t.ArtworkUrl).HasMaxLength(512);
 
             entity.HasIndex(t => new { t.UserId, t.Provider, t.ExternalId }).IsUnique();
+            entity.HasIndex(t => new { t.UserId, t.CreatedAtUtc });
 
             entity.HasOne(t => t.User)
                 .WithMany(u => u.LikedTracks)
@@ -56,6 +82,9 @@ public class ListenDbContext(DbContextOptions<ListenDbContext> options) : DbCont
             entity.HasKey(p => p.Id);
             entity.Property(p => p.Name).HasMaxLength(120).IsRequired();
             entity.Property(p => p.Description).HasMaxLength(500);
+            entity.Property(p => p.IsPublic).HasDefaultValue(false);
+            entity.HasIndex(p => p.UserId);
+            entity.HasIndex(p => new { p.UserId, p.IsPublic, p.UpdatedAtUtc });
 
             entity.HasOne(p => p.User)
                 .WithMany(u => u.Playlists)
@@ -112,6 +141,7 @@ public class ListenDbContext(DbContextOptions<ListenDbContext> options) : DbCont
 
             entity.HasIndex(s => new { s.UserId, s.Provider, s.ExternalId }).IsUnique();
             entity.HasIndex(s => new { s.UserId, s.LastInteractedAtUtc });
+            entity.HasIndex(s => new { s.UserId, s.PlayCount });
 
             entity.HasOne(s => s.User)
                 .WithMany()
