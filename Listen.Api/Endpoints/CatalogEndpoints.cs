@@ -2,6 +2,7 @@ using System.Net;
 using System.Security.Claims;
 using System.Text.Json;
 using System.Diagnostics;
+using Listen.Api.Contracts;
 using Listen.Api.Infrastructure.Persistence;
 using Listen.Api.Infrastructure.Performance;
 using Listen.Api.Infrastructure.Providers;
@@ -76,6 +77,7 @@ public static class CatalogEndpoints
             YouTubeProvider youtube,
             TrackRankingService ranker,
             CatalogRepositoryService catalogRepo,
+            ILogger<YouTubeProvider> logger,
             CancellationToken ct) =>
         {
             if (string.IsNullOrWhiteSpace(q))
@@ -85,9 +87,9 @@ public static class CatalogEndpoints
 
             try
             {
-                var cachedTracks = await catalogRepo.GetCachedTracksAsync(q, baseUrl, limit: 24, ct);
-                if (cachedTracks.Count >= 6)
-                    return Results.Ok(cachedTracks);
+                var cachedCandidates = await catalogRepo.GetCachedRankedTracksAsync(q, baseUrl, ranker, limit: 24, ct);
+                if (TrackRankingService.HasSixStrongLocalMatches(cachedCandidates, q))
+                    return Results.Ok(cachedCandidates.Select(candidate => candidate.Track).ToList());
 
                 var rawCandidates = await youtube.SearchDetailedAsync(q, baseUrl, limit: 24, officialOnly: true, ct);
                 var ranked = ranker.RankAndFilter(rawCandidates, q, includeHighConfidence: true);
@@ -101,7 +103,8 @@ public static class CatalogEndpoints
                     Console.Error.WriteLine($"[CatalogSearchPersistError] {ex.Message}");
                 }
 
-                return Results.Ok(ranked.Select(r => r.Track).ToList());
+                var composed = ranker.ComposeSearchResults(cachedCandidates, ranked, limit: 24);
+                return Results.Ok(composed);
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
@@ -154,6 +157,12 @@ public static class CatalogEndpoints
             var baseUrl = $"{http.Request.Scheme}://{http.Request.Host}";
             using var writeLock = new SemaphoreSlim(1, 1);
             Task persistTask = Task.CompletedTask;
+            var catalogArtistsTask = Task.Run(async () =>
+            {
+                await using var artistScope = scopeFactory.CreateAsyncScope();
+                var artistRepository = artistScope.ServiceProvider.GetRequiredService<CatalogRepositoryService>();
+                return await artistRepository.SearchCatalogArtistsAsync(trimmed, limit: 8, ct);
+            }, ct);
 
             async Task SafeEmitAsync(string eventName, object payload)
             {
@@ -174,28 +183,25 @@ public static class CatalogEndpoints
 
             var tracksTask = Task.Run(async () =>
             {
-                IReadOnlyList<YouTubeCatalogTrack> cachedTracks = [];
+                IReadOnlyList<RankedCandidate> cachedCandidates = [];
                 try
                 {
-                    cachedTracks = await catalogRepo.GetCachedTracksAsync(trimmed, baseUrl, limit: 24, ct);
+                    cachedCandidates = await catalogRepo.GetCachedRankedTracksAsync(trimmed, baseUrl, ranker, limit: 24, ct);
+                    var cachedTracks = ranker.ComposeSearchResults(cachedCandidates, [], limit: 24);
                     if (cachedTracks.Count > 0)
                     {
                         await SafeEmitAsync("tracks", cachedTracks);
                     }
-                    if (cachedTracks.Count >= 6)
+                    if (TrackRankingService.HasSixStrongLocalMatches(cachedCandidates, trimmed))
                     {
                         return cachedTracks;
                     }
 
                     var rawCandidates = await youtube.SearchDetailedAsync(trimmed, baseUrl, limit: 18, officialOnly: true, ct);
                     var ranked = ranker.RankAndFilter(rawCandidates, trimmed, includeHighConfidence: true);
-                    var externalTracks = ranked.Select(r => r.Track).ToList();
-                    var seenTrackKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                    var filteredTracks = cachedTracks.Concat(externalTracks)
-                        .Where(track => seenTrackKeys.Add($"{track.Provider.Trim().ToLowerInvariant()}::{track.ExternalId.Trim()}"))
-                        .ToList();
+                    var filteredTracks = ranker.ComposeSearchResults(cachedCandidates, ranked, limit: 24);
 
-                    if (externalTracks.Count > 0 || cachedTracks.Count == 0)
+                    if (ranked.Count > 0 || cachedTracks.Count == 0)
                     {
                         await SafeEmitAsync("tracks", filteredTracks);
                     }
@@ -214,6 +220,7 @@ public static class CatalogEndpoints
                 }
                 catch
                 {
+                    var cachedTracks = cachedCandidates.Select(candidate => candidate.Track).ToList();
                     await SafeEmitAsync("tracks", cachedTracks);
                     return cachedTracks;
                 }
@@ -244,18 +251,27 @@ public static class CatalogEndpoints
             {
                 try
                 {
-                    var tracksForArtists = await tracksTask;
-                    if (ct.IsCancellationRequested) return;
-
-                    var artists = await youtube.BuildArtistCardsFromTracksAsync(trimmed, tracksForArtists, ct);
-                    await SafeEmitAsync("artists", artists);
+                    await CatalogArtistSearchFlow.StreamAsync(
+                        trimmed,
+                        catalogArtistsTask,
+                        async () =>
+                        {
+                            var tracksForArtists = await tracksTask;
+                            return ct.IsCancellationRequested
+                                ? []
+                                : await youtube.BuildArtistCardsFromTracksAsync(trimmed, tracksForArtists, ct);
+                        },
+                        artists => SafeEmitAsync("artists", artists),
+                        logger,
+                        ct);
                 }
                 catch (OperationCanceledException) when (ct.IsCancellationRequested)
                 {
                 }
-                catch
+                catch (Exception ex)
                 {
-                    await SafeEmitAsync("artists", Array.Empty<object>());
+                    logger.LogWarning("Perf.CatalogArtistSearch correlation_id={CorrelationId} outcome=stream_failed error_type={ErrorType}",
+                        PerformanceCorrelation.CurrentId, ex.GetType().Name);
                 }
             }, ct);
 
@@ -270,18 +286,25 @@ public static class CatalogEndpoints
             YouTubeProvider youtube,
             TrackRankingService ranker,
             CatalogRepositoryService catalogRepo,
+            IServiceScopeFactory scopeFactory,
+            ILogger<YouTubeProvider> logger,
             CancellationToken ct) =>
         {
             var baseUrl = $"{http.Request.Scheme}://{http.Request.Host}";
 
             try
             {
-                IReadOnlyList<YouTubeSearchCandidate> candidates = [];
                 IReadOnlyList<YouTubeCatalogTrack> tracks = [];
-                var overview = await youtube.SearchOverviewAsync(q ?? string.Empty, baseUrl, async () =>
+                var catalogArtistsTask = Task.Run(async () =>
+                {
+                    await using var artistScope = scopeFactory.CreateAsyncScope();
+                    var artistRepository = artistScope.ServiceProvider.GetRequiredService<CatalogRepositoryService>();
+                    return await artistRepository.SearchCatalogArtistsAsync(q ?? string.Empty, limit: 8, ct);
+                }, ct);
+                var overviewTask = youtube.SearchOverviewAsync(q ?? string.Empty, baseUrl, async () =>
                 {
                     if (string.IsNullOrWhiteSpace(q)) return tracks;
-                    candidates = await youtube.SearchDetailedAsync(q, baseUrl, limit: 24, officialOnly: true, ct);
+                    var candidates = await youtube.SearchDetailedAsync(q, baseUrl, limit: 24, officialOnly: true, ct);
                     var ranked = ranker.RankAndFilter(candidates, q, includeHighConfidence: true);
                     try
                     {
@@ -292,11 +315,30 @@ public static class CatalogEndpoints
                         Console.Error.WriteLine($"[CatalogOverviewPersistError] {ex.Message}");
                     }
 
-                    tracks = ranked.Count > 0
-                        ? ranked.Select(r => r.Track).ToList()
-                        : candidates.Select(candidate => candidate.Track).ToList();
+                    tracks = ranker.ComposeSearchResults([], ranked, limit: 24);
                     return tracks;
                 }, ct);
+                var overview = await overviewTask;
+                IReadOnlyList<ArtistCardDto> localArtists = [];
+                try
+                {
+                    localArtists = await catalogArtistsTask;
+                }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    logger.LogWarning("Perf.CatalogArtistSearch correlation_id={CorrelationId} outcome=local_failed error_type={ErrorType}",
+                        PerformanceCorrelation.CurrentId, ex.GetType().Name);
+                }
+
+                overview = overview with
+                {
+                    Artists = CatalogRepositoryService.MergeArtistSearchResults(
+                        q ?? string.Empty, localArtists, overview.Artists, limit: 12)
+                };
                 return Results.Ok(overview);
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)

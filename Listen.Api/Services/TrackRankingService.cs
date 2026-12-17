@@ -1,3 +1,5 @@
+using System.Globalization;
+using System.Text;
 using System.Text.RegularExpressions;
 using Listen.Api.Domain;
 using Listen.Api.Infrastructure.Providers;
@@ -11,7 +13,8 @@ public sealed record RankedCandidate(
     double PopularityScore,
     string CanonicalKey,
     string ChannelId,
-    string ChannelTitle
+    string ChannelTitle,
+    int TextRelevanceScore = 0
 );
 
 public sealed partial class TrackRankingService
@@ -118,27 +121,122 @@ public sealed partial class TrackRankingService
                 PopularityScore: evaluation.PopularityScore,
                 CanonicalKey: canonicalKey,
                 ChannelId: candidate.ChannelId,
-                ChannelTitle: effectiveChannelTitle
+                ChannelTitle: effectiveChannelTitle,
+                TextRelevanceScore: evaluation.TextRelevanceScore
             ));
         }
 
         return ranked
-            .GroupBy(r => r.CanonicalKey, StringComparer.OrdinalIgnoreCase)
+            .GroupBy(r => BuildSearchIdentity(r.Track), StringComparer.OrdinalIgnoreCase)
             .Select(g => g
-                .OrderByDescending(r => r.TrustLevel)
+                .OrderByDescending(r => r.TextRelevanceScore)
+                .ThenByDescending(r => r.TrustLevel)
                 .ThenByDescending(r => r.AuthenticityScore)
                 .ThenByDescending(r => r.PopularityScore)
                 .First())
-            .OrderByDescending(r => r.TrustLevel)
+            .OrderByDescending(r => r.TextRelevanceScore)
+            .ThenByDescending(r => r.TrustLevel)
             .ThenByDescending(r => r.AuthenticityScore)
             .ThenByDescending(r => r.PopularityScore)
             .ToList();
     }
 
+    public int GetTextRelevanceScore(string title, string artist, string query)
+    {
+        var normalizedQuery = Normalize(query);
+        var queryTokens = normalizedQuery
+            .Split(' ', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            .Where(token => token.Length >= 2)
+            .ToArray();
+        return ScoreTextRelevance(Normalize(title), Normalize(artist), normalizedQuery, queryTokens);
+    }
+
+    public IReadOnlyList<RankedCandidate> RankCatalogCandidates(
+        IEnumerable<RankedCandidate> candidates,
+        string query)
+    {
+        var ranked = candidates
+        .Select(candidate => candidate with
+        {
+            TextRelevanceScore = GetTextRelevanceScore(candidate.Track.Title, candidate.Track.Artist, query)
+        })
+        .OrderByDescending(candidate => candidate.TextRelevanceScore)
+        .ThenByDescending(candidate => candidate.TrustLevel)
+        .ThenByDescending(candidate => candidate.AuthenticityScore)
+        .ThenByDescending(candidate => candidate.PopularityScore)
+        .ThenBy(candidate => candidate.Track.Provider, StringComparer.OrdinalIgnoreCase)
+        .ThenBy(candidate => candidate.Track.ExternalId, StringComparer.OrdinalIgnoreCase)
+        .ToList();
+
+        return DeduplicateRankedCandidates(ranked);
+    }
+
+    public IReadOnlyList<YouTubeCatalogTrack> ComposeSearchResults(
+        IEnumerable<RankedCandidate> localCandidates,
+        IEnumerable<RankedCandidate> externalCandidates,
+        int limit)
+    {
+        if (limit <= 0)
+            return [];
+
+        var ranked = localCandidates.Concat(externalCandidates)
+            .OrderByDescending(candidate => candidate.TextRelevanceScore)
+            .ThenByDescending(candidate => candidate.TrustLevel)
+            .ThenByDescending(candidate => candidate.AuthenticityScore)
+            .ThenByDescending(candidate => candidate.PopularityScore)
+            .ThenBy(candidate => candidate.Track.Provider, StringComparer.OrdinalIgnoreCase)
+            .ThenBy(candidate => candidate.Track.ExternalId, StringComparer.OrdinalIgnoreCase);
+
+        var results = new List<YouTubeCatalogTrack>();
+        foreach (var candidate in DeduplicateRankedCandidates(ranked))
+        {
+            results.Add(candidate.Track);
+            if (results.Count >= limit)
+                break;
+        }
+
+        return results;
+    }
+
+    private static IReadOnlyList<RankedCandidate> DeduplicateRankedCandidates(
+        IEnumerable<RankedCandidate> ranked)
+    {
+        var seenSources = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var seenRecordings = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var results = new List<RankedCandidate>();
+        foreach (var candidate in ranked)
+        {
+            var sourceKey = $"{candidate.Track.Provider.Trim()}::{candidate.Track.ExternalId.Trim()}";
+            var recordingKey = BuildSearchIdentity(candidate.Track);
+            if (!seenSources.Add(sourceKey) || !seenRecordings.Add(recordingKey))
+                continue;
+            results.Add(candidate);
+        }
+
+        return results;
+    }
+
+    public static bool HasSixStrongLocalMatches(IReadOnlyList<RankedCandidate> candidates, string query)
+    {
+        var queryTokenCount = Normalize(query)
+            .Split(' ', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            .Count(token => token.Length >= 2);
+        var minimumScore = queryTokenCount == 1 ? 180 : 100;
+        var topSix = candidates
+            .DistinctBy(candidate => BuildSearchIdentity(candidate.Track), StringComparer.OrdinalIgnoreCase)
+            .Take(6)
+            .ToArray();
+        return topSix.Length == 6 && topSix.All(candidate => candidate.TextRelevanceScore >= minimumScore);
+    }
+
+    private static string BuildSearchIdentity(YouTubeCatalogTrack track) =>
+        $"{Normalize(track.Artist)}::{Normalize(track.Title)}";
+
     private static (
         OfficialTrustLevel TrustLevel,
         int AuthenticityScore,
-        double PopularityScore
+        double PopularityScore,
+        int TextRelevanceScore
     ) Evaluate(
         string title,
         string artist,
@@ -154,7 +252,7 @@ public sealed partial class TrackRankingService
         IReadOnlySet<string>? verifiedChannelIds)
     {
         if (durationSeconds is <= 45 or > 600)
-            return (OfficialTrustLevel.Rejected, 0, 0);
+            return (OfficialTrustLevel.Rejected, 0, 0, 0);
 
         var titleLower = title.ToLowerInvariant();
         var channelLower = channelTitle.ToLowerInvariant();
@@ -166,7 +264,7 @@ public sealed partial class TrackRankingService
             if (!queryLower.Contains(blocked, StringComparison.OrdinalIgnoreCase)
                 && (ContainsTerm(titleLower, blocked) || ContainsTerm(channelLower, blocked)))
             {
-                return (OfficialTrustLevel.Rejected, 0, 0);
+                return (OfficialTrustLevel.Rejected, 0, 0, 0);
             }
         }
 
@@ -175,7 +273,7 @@ public sealed partial class TrackRankingService
             if (!queryLower.Contains(variant, StringComparison.OrdinalIgnoreCase)
                 && ContainsTerm(titleLower, variant))
             {
-                return (OfficialTrustLevel.Rejected, 0, 0);
+                return (OfficialTrustLevel.Rejected, 0, 0, 0);
             }
         }
 
@@ -225,59 +323,72 @@ public sealed partial class TrackRankingService
             authScore += 55;
 
         var normTitle = Normalize(title);
-        var matchesQuery = true;
+        var textRelevanceScore = ScoreTextRelevance(normTitle, normArtist, normalizedQuery, queryTokens);
+        if (!string.IsNullOrWhiteSpace(normalizedQuery)
+            && textRelevanceScore < MinimumTextRelevanceScore)
+            return (OfficialTrustLevel.Rejected, 0, 0, textRelevanceScore);
 
-        if (!string.IsNullOrWhiteSpace(normalizedQuery))
-        {
-            if (normTitle.Equals(normalizedQuery, StringComparison.OrdinalIgnoreCase)
-                || normArtist.Equals(normalizedQuery, StringComparison.OrdinalIgnoreCase))
-            {
-                authScore += 75;
-            }
-            else if (ContainsTerm(normTitle, normalizedQuery) || ContainsTerm(normArtist, normalizedQuery))
-            {
-                authScore += 45;
-            }
-
-            if (queryTokens.Length > 0)
-            {
-                var matchedCount = 0;
-                var fuzzyBonus = 0;
-                foreach (var tok in queryTokens)
-                {
-                    if (ContainsTerm(normTitle, tok) || ContainsTerm(normArtist, tok))
-                    {
-                        matchedCount++;
-                        authScore += 15;
-                    }
-                    else if (tok.Length >= 3 &&
-                             (FuzzyTokenMatch(normTitle, tok) || FuzzyTokenMatch(normArtist, tok)))
-                    {
-                        matchedCount++;
-                        if (fuzzyBonus < 12) { authScore += 4; fuzzyBonus += 4; }
-                    }
-                }
-                matchesQuery = matchedCount > 0;
-            }
-
-            if (queryTokens.Length == 0)
-                matchesQuery = false;
-        }
-
-        if (!matchesQuery)
-            return (OfficialTrustLevel.Rejected, 0, 0);
+        if (string.IsNullOrWhiteSpace(normalizedQuery) && authScore < 45 && !hasDistributionHint)
+            return (OfficialTrustLevel.Rejected, authScore, 0, textRelevanceScore);
 
         double popularityScore = viewCount > 0 ? Math.Log10(viewCount + 1) * 10.0 : 10.0;
         if (durationSeconds is >= 90 and <= 420)
             popularityScore += 10.0;
 
         if (isConfirmedOfficial)
-            return (OfficialTrustLevel.ConfirmedOfficial, authScore, popularityScore);
+            return (OfficialTrustLevel.ConfirmedOfficial, authScore, popularityScore, textRelevanceScore);
 
-        if (authScore >= 45 || hasDistributionHint)
-            return (OfficialTrustLevel.HighConfidence, authScore, popularityScore);
+        return (OfficialTrustLevel.HighConfidence, authScore, popularityScore, textRelevanceScore);
+    }
 
-        return (OfficialTrustLevel.Rejected, authScore, popularityScore);
+    private const int MinimumTextRelevanceScore = 55;
+
+    private static int ScoreTextRelevance(
+        string normalizedTitle,
+        string normalizedArtist,
+        string normalizedQuery,
+        string[] queryTokens)
+    {
+        if (string.IsNullOrWhiteSpace(normalizedQuery) || queryTokens.Length == 0)
+            return 0;
+
+        var titlePhrase = PhraseScore(normalizedTitle, normalizedQuery, exact: 120, prefix: 95, contains: 75);
+        var artistPhrase = PhraseScore(normalizedArtist, normalizedQuery, exact: 110, prefix: 85, contains: 65);
+        var score = Math.Max(titlePhrase, artistPhrase);
+
+        var matchedTokens = 0;
+        foreach (var token in queryTokens)
+        {
+            var titleMatch = TokenMatchStrength(normalizedTitle, token);
+            var artistMatch = TokenMatchStrength(normalizedArtist, token);
+            var bestMatch = Math.Max(titleMatch, artistMatch);
+            if (bestMatch == 0)
+                continue;
+
+            matchedTokens++;
+            score += bestMatch;
+        }
+
+        var coverage = matchedTokens / (double)queryTokens.Length;
+        score += (int)Math.Round(coverage * 40);
+        score -= (queryTokens.Length - matchedTokens) * 20;
+        return score;
+    }
+
+    private static int PhraseScore(string field, string query, int exact, int prefix, int contains)
+    {
+        if (field.Equals(query, StringComparison.OrdinalIgnoreCase))
+            return exact;
+        if (field.StartsWith(query + " ", StringComparison.OrdinalIgnoreCase))
+            return prefix;
+        return ContainsTerm(field, query) ? contains : 0;
+    }
+
+    private static int TokenMatchStrength(string field, string token)
+    {
+        if (ContainsTerm(field, token))
+            return 30;
+        return token.Length >= 3 && FuzzyTokenMatch(field, token) ? 18 : 0;
     }
 
     private static bool FuzzyTokenMatch(string haystack, string token)
@@ -343,9 +454,20 @@ public sealed partial class TrackRankingService
         return Regex.IsMatch(haystack, $@"\b{Regex.Escape(needle)}\b", RegexOptions.IgnoreCase);
     }
 
-    private static string Normalize(string input) =>
-        NonAlnumRegex().Replace(input.ToLowerInvariant(), " ").Trim();
+    private static string Normalize(string input)
+    {
+        var decomposed = input.Normalize(NormalizationForm.FormD);
+        var builder = new StringBuilder(decomposed.Length);
+        foreach (var character in decomposed)
+        {
+            if (CharUnicodeInfo.GetUnicodeCategory(character) == UnicodeCategory.NonSpacingMark)
+                continue;
+            builder.Append(character);
+        }
 
-    [GeneratedRegex(@"[^a-z0-9à-ú]+")]
+        return NonAlnumRegex().Replace(builder.ToString().ToLowerInvariant(), " ").Trim();
+    }
+
+    [GeneratedRegex(@"[^\p{L}\p{N}]+")]
     private static partial Regex NonAlnumRegex();
 }
