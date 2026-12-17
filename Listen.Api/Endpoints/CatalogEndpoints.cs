@@ -418,6 +418,7 @@ public static class CatalogEndpoints
             HttpContext http,
             YouTubeProvider youtube,
             IHttpClientFactory httpClientFactory,
+            ILogger<YouTubeProvider> logger,
             CancellationToken ct) =>
         {
             var cleanId = Uri.UnescapeDataString(videoId ?? string.Empty).Trim();
@@ -468,69 +469,132 @@ public static class CatalogEndpoints
                     statusCode: StatusCodes.Status502BadGateway);
             }
 
-            try
-            {
-                var client = httpClientFactory.CreateClient("YoutubeExplode");
-                using var request = new HttpRequestMessage(HttpMethod.Get, streamUrl);
-                request.Headers.Referrer = new Uri("https://www.youtube.com/");
-
-                if (http.Request.Headers.TryGetValue("Range", out var rangeHeader) && !string.IsNullOrWhiteSpace(rangeHeader))
-                {
-                    request.Headers.TryAddWithoutValidation("Range", rangeHeader.ToString());
-                }
-
-                var upstream = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct);
-                if (upstream.IsSuccessStatusCode || upstream.StatusCode == HttpStatusCode.PartialContent)
-                {
-                    var contentType = upstream.Content.Headers.ContentType?.ToString() ?? "audio/mp4";
-                    var ext = contentType.Contains("mp4", StringComparison.OrdinalIgnoreCase)
-                        ? "m4a"
-                        : contentType.Contains("mpeg", StringComparison.OrdinalIgnoreCase)
-                            ? "mp3"
-                            : contentType.Contains("ogg", StringComparison.OrdinalIgnoreCase)
-                                ? "ogg"
-                                : "webm";
-
-                    http.Response.StatusCode = (int)upstream.StatusCode;
-
-                    if (isDownload)
-                    {
-                        http.Response.Headers.ContentDisposition = $"attachment; filename=\"{cleanId}.{ext}\"";
-                    }
-
-                    http.Response.Headers.AccessControlExposeHeaders = "Content-Disposition, Content-Length, Content-Type, Content-Range, Accept-Ranges";
-                    http.Response.Headers.AcceptRanges = "bytes";
-
-                    if (upstream.Content.Headers.ContentRange is not null)
-                    {
-                        http.Response.Headers.ContentRange = upstream.Content.Headers.ContentRange.ToString();
-                    }
-
-                    if (upstream.Content.Headers.ContentLength is long len && len > 0)
-                    {
-                        http.Response.ContentLength = len;
-                    }
-
-                    var bodyStream = await upstream.Content.ReadAsStreamAsync(ct);
-                    return Results.Stream(bodyStream, contentType: contentType, enableRangeProcessing: false);
-                }
-
-                Console.Error.WriteLine($"[CatalogStreamUpstreamStatus:{cleanId}] {(int)upstream.StatusCode} {upstream.ReasonPhrase}");
-            }
-            catch (YouTubeRateLimitCircuitOpenException ex)
-            {
-                return Results.Problem(statusCode: StatusCodes.Status503ServiceUnavailable,
-                    title: "YouTube temporariamente indisponível.", detail: ex.Message);
-            }
-            catch (Exception ex)
-            {
-                Console.Error.WriteLine($"[CatalogStreamProxyError:{cleanId}] {ex.Message}");
-            }
-
-            return Results.Redirect(streamUrl);
+            return await ProxyResolvedStreamAsync(
+                http,
+                httpClientFactory,
+                logger,
+                cleanId,
+                streamUrl,
+                isDownload,
+                ct);
         });
 
         return app;
+    }
+
+    internal static async Task<IResult> ProxyResolvedStreamAsync(
+        HttpContext http,
+        IHttpClientFactory httpClientFactory,
+        ILogger logger,
+        string cleanId,
+        string streamUrl,
+        bool isDownload,
+        CancellationToken ct)
+    {
+        HttpResponseMessage? upstream = null;
+        var responseRegisteredForDisposal = false;
+        try
+        {
+            var client = httpClientFactory.CreateClient("YoutubeExplode");
+            using var request = new HttpRequestMessage(HttpMethod.Get, streamUrl);
+            request.Headers.Referrer = new Uri("https://www.youtube.com/");
+
+            if (http.Request.Headers.TryGetValue("Range", out var rangeHeader) && !string.IsNullOrWhiteSpace(rangeHeader))
+            {
+                request.Headers.TryAddWithoutValidation("Range", rangeHeader.ToString());
+            }
+
+            upstream = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct);
+            if (upstream.StatusCode == HttpStatusCode.TooManyRequests)
+            {
+                logger.LogWarning(
+                    "Catalog stream upstream rate limited. correlation_id={CorrelationId} video_id={VideoId}",
+                    PerformanceCorrelation.CurrentId,
+                    cleanId);
+                return Results.Problem(
+                    statusCode: StatusCodes.Status503ServiceUnavailable,
+                    title: "YouTube temporariamente indisponível.");
+            }
+
+            if (!upstream.IsSuccessStatusCode && upstream.StatusCode != HttpStatusCode.PartialContent)
+            {
+                logger.LogWarning(
+                    "Catalog stream upstream failed. correlation_id={CorrelationId} video_id={VideoId} status_code={StatusCode}",
+                    PerformanceCorrelation.CurrentId,
+                    cleanId,
+                    (int)upstream.StatusCode);
+                return Results.Problem(
+                    statusCode: StatusCodes.Status502BadGateway,
+                    title: "Falha ao obter o áudio do provedor.");
+            }
+
+            var contentType = upstream.Content.Headers.ContentType?.ToString() ?? "audio/mp4";
+            var ext = contentType.Contains("mp4", StringComparison.OrdinalIgnoreCase)
+                ? "m4a"
+                : contentType.Contains("mpeg", StringComparison.OrdinalIgnoreCase)
+                    ? "mp3"
+                    : contentType.Contains("ogg", StringComparison.OrdinalIgnoreCase)
+                        ? "ogg"
+                        : "webm";
+
+            var bodyStream = await upstream.Content.ReadAsStreamAsync(ct);
+            http.Response.RegisterForDispose(upstream);
+            responseRegisteredForDisposal = true;
+
+            http.Response.StatusCode = (int)upstream.StatusCode;
+            if (isDownload)
+            {
+                http.Response.Headers.ContentDisposition = $"attachment; filename=\"{cleanId}.{ext}\"";
+            }
+
+            http.Response.Headers.AccessControlExposeHeaders = "Content-Disposition, Content-Length, Content-Type, Content-Range, Accept-Ranges";
+            http.Response.Headers.AcceptRanges = "bytes";
+
+            if (upstream.Content.Headers.ContentRange is not null)
+            {
+                http.Response.Headers.ContentRange = upstream.Content.Headers.ContentRange.ToString();
+            }
+
+            if (upstream.Content.Headers.ContentLength is long len && len > 0)
+            {
+                http.Response.ContentLength = len;
+            }
+
+            return Results.Stream(bodyStream, contentType: contentType, enableRangeProcessing: false);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested || http.RequestAborted.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (YouTubeRateLimitCircuitOpenException ex)
+        {
+            logger.LogWarning(
+                "Catalog stream upstream rate limited. correlation_id={CorrelationId} video_id={VideoId}",
+                PerformanceCorrelation.CurrentId,
+                cleanId);
+            return Results.Problem(
+                statusCode: StatusCodes.Status503ServiceUnavailable,
+                title: "YouTube temporariamente indisponível.",
+                detail: ex.RetryAfter is null ? null : "Tente novamente mais tarde.");
+        }
+        catch (Exception ex)
+        {
+            logger.LogError(
+                "Catalog stream proxy failed. correlation_id={CorrelationId} video_id={VideoId} error_type={ErrorType}",
+                PerformanceCorrelation.CurrentId,
+                cleanId,
+                ex.GetType().Name);
+            return Results.Problem(
+                statusCode: StatusCodes.Status502BadGateway,
+                title: "Falha ao obter o áudio do provedor.");
+        }
+        finally
+        {
+            if (!responseRegisteredForDisposal)
+            {
+                upstream?.Dispose();
+            }
+        }
     }
 
     private static async Task PersistCandidatesAsync(

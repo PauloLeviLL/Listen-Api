@@ -1023,7 +1023,7 @@ public sealed partial class YouTubeProvider : IDisposable, Listen.Api.Services.I
         int maxTracks,
         CancellationToken ct)
     {
-        var cacheKey = $"yt:dz-album-tracks:v1:{album.Id}:{NormalizeCacheKey(artistName)}:{baseUrl}";
+        var cacheKey = $"yt:dz-album-tracks:v2:{album.Id}:{NormalizeCacheKey(artistName)}:{baseUrl}";
         if (TryGetCacheItem<IReadOnlyList<YouTubeCatalogTrack>>(cacheKey, out var cached) && cached is not null)
             return cached;
 
@@ -1098,21 +1098,15 @@ public sealed partial class YouTubeProvider : IDisposable, Listen.Api.Services.I
                                 officialOnly: true,
                                 ct);
 
-                            var best = candidates
-                                .Select(c => c.Track)
-                                .FirstOrDefault(t => IsSameArtist(t.Artist, artistName))
-                                ?? candidates.Select(c => c.Track).FirstOrDefault();
+                            var best = SelectMatchingAlbumTrack(candidates, artistName, item.Title, item.Duration);
 
                             if (best is null)
                                 return null;
 
                             return best with
                             {
-                                Title = item.Title,
-                                Artist = artistName,
                                 Album = album.Title,
-                                ArtworkUrl = !string.IsNullOrWhiteSpace(album.CoverUrl) ? album.CoverUrl : best.ArtworkUrl,
-                                DurationSeconds = best.DurationSeconds > 0 ? best.DurationSeconds : item.Duration
+                                ArtworkUrl = !string.IsNullOrWhiteSpace(album.CoverUrl) ? album.CoverUrl : best.ArtworkUrl
                             };
                         }
                         catch
@@ -1954,7 +1948,7 @@ public sealed partial class YouTubeProvider : IDisposable, Listen.Api.Services.I
         if (provider == "youtube-playlist" && !System.Text.RegularExpressions.Regex.IsMatch(id, "^[A-Za-z0-9_-]{10,80}$"))
             throw new ArgumentException("Identificador de playlist inválido.");
 
-        var cacheKey = $"yt:album-tracklist:v1:{provider}:{id}";
+        var cacheKey = $"yt:album-tracklist:v2:{provider}:{id}";
         if (TryGetCacheItem<AlbumTracklistResponse>(cacheKey, out var cached) && cached is not null)
             return cached;
 
@@ -2144,7 +2138,6 @@ public sealed partial class YouTubeProvider : IDisposable, Listen.Api.Services.I
                     if (!seenOfficial.Add(BuildCanonicalTrackKey(artistName, track.Title))) continue;
                     officialTracks.Add(track with
                     {
-                        Artist = artistName,
                         Album = albumTitle,
                         ArtworkUrl = !string.IsNullOrWhiteSpace(albumCoverUrl) ? albumCoverUrl : track.ArtworkUrl
                     });
@@ -2177,15 +2170,11 @@ public sealed partial class YouTubeProvider : IDisposable, Listen.Api.Services.I
                 try
                 {
                     var candidates = await SearchDetailedAsync($"{artistName} {item.Title} topic", baseUrl, 5, officialOnly: true, ct);
-                    var best = candidates.Select(candidate => candidate.Track).FirstOrDefault(track => IsSameArtist(track.Artist, artistName))
-                        ?? candidates.Select(candidate => candidate.Track).FirstOrDefault();
+                    var best = SelectMatchingAlbumTrack(candidates, artistName, item.Title, item.Duration);
                     return best is null ? null : best with
                     {
-                        Title = item.Title,
-                        Artist = artistName,
                         Album = albumTitle,
-                        ArtworkUrl = !string.IsNullOrWhiteSpace(albumCoverUrl) ? albumCoverUrl : best.ArtworkUrl,
-                        DurationSeconds = best.DurationSeconds > 0 ? best.DurationSeconds : item.Duration
+                        ArtworkUrl = !string.IsNullOrWhiteSpace(albumCoverUrl) ? albumCoverUrl : best.ArtworkUrl
                     };
                 }
                 catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
@@ -3314,7 +3303,7 @@ public sealed partial class YouTubeProvider : IDisposable, Listen.Api.Services.I
 
     private static bool IsHardNoise(string title, string channelTitle, int durationSeconds, string rawQuery)
     {
-        if (durationSeconds <= 45 || durationSeconds > 600)
+        if (durationSeconds <= 45)
             return true;
 
         var titleLower = title.ToLowerInvariant();
@@ -3382,6 +3371,111 @@ public sealed partial class YouTubeProvider : IDisposable, Listen.Api.Services.I
             return false;
 
         return a.Equals(b, StringComparison.OrdinalIgnoreCase);
+    }
+
+    internal static YouTubeCatalogTrack? SelectMatchingAlbumTrack(
+        IReadOnlyList<YouTubeSearchCandidate> candidates,
+        string targetArtist,
+        string targetTitle,
+        int targetDurationSeconds)
+    {
+        return candidates
+            .Select(candidate => candidate.Track)
+            .Where(track => IsReliableAlbumTrackMatch(track, targetArtist, targetTitle, targetDurationSeconds))
+            .OrderByDescending(track => AlbumTitleSimilarity(track.Title, targetTitle))
+            .ThenBy(track => Math.Abs(track.DurationSeconds - targetDurationSeconds))
+            .FirstOrDefault();
+    }
+
+    internal static bool IsReliableAlbumTrackMatch(
+        YouTubeCatalogTrack source,
+        string targetArtist,
+        string targetTitle,
+        int targetDurationSeconds)
+    {
+        if (string.IsNullOrWhiteSpace(source.ExternalId)
+            || string.IsNullOrWhiteSpace(targetArtist)
+            || string.IsNullOrWhiteSpace(targetTitle)
+            || !ArtistsMatchForAlbum(source.Artist, targetArtist)
+            || !TitlesMatchForAlbum(source.Title, targetTitle))
+            return false;
+
+        if (targetDurationSeconds > 0)
+        {
+            var tolerance = Math.Max(15, (int)Math.Ceiling(targetDurationSeconds * 0.08));
+            if (source.DurationSeconds <= 0 || Math.Abs(source.DurationSeconds - targetDurationSeconds) > tolerance)
+                return false;
+        }
+
+        return VersionsMatchForAlbum(source.Title, targetTitle);
+    }
+
+    private static bool ArtistsMatchForAlbum(string candidateArtist, string targetArtist)
+    {
+        var candidate = NormalizeForComparison(CleanArtist(candidateArtist));
+        var target = NormalizeForComparison(CleanArtist(targetArtist));
+        if (candidate.Length == 0 || target.Length == 0) return false;
+        if (candidate == target || candidate.Contains(target, StringComparison.Ordinal) || target.Contains(candidate, StringComparison.Ordinal))
+            return true;
+
+        // Deezer and YouTube frequently differ on featured artists; compare the billed lead artist.
+        var candidateLead = Regex.Split(candidate, @"\s+(?:feat|featuring|with)\s+")[0].Trim();
+        var targetLead = Regex.Split(target, @"\s+(?:feat|featuring|with)\s+")[0].Trim();
+        return candidateLead.Length > 0 && targetLead.Length > 0
+            && (candidateLead == targetLead || candidateLead.Contains(targetLead, StringComparison.Ordinal)
+                || targetLead.Contains(candidateLead, StringComparison.Ordinal));
+    }
+
+    private static bool TitlesMatchForAlbum(string candidateTitle, string targetTitle)
+    {
+        var candidate = NormalizeForComparison(FeatSuffixRegex().Replace(StripVariantSuffixes(CleanTitle(candidateTitle)), string.Empty));
+        var target = NormalizeForComparison(FeatSuffixRegex().Replace(StripVariantSuffixes(CleanTitle(targetTitle)), string.Empty));
+        if (candidate.Length == 0 || target.Length == 0) return false;
+        if (candidate == target) return true;
+        var a = candidate.Split(' ', StringSplitOptions.RemoveEmptyEntries).ToHashSet(StringComparer.Ordinal);
+        var b = target.Split(' ', StringSplitOptions.RemoveEmptyEntries).ToHashSet(StringComparer.Ordinal);
+        if (a.Count == 0 || b.Count == 0) return false;
+        var overlap = a.Intersect(b).Count();
+        var similarity = (double)overlap / Math.Max(a.Count, b.Count);
+        return similarity >= 0.8 && overlap >= Math.Min(2, Math.Min(a.Count, b.Count));
+    }
+
+    private static double AlbumTitleSimilarity(string candidateTitle, string targetTitle)
+    {
+        var a = NormalizeForComparison(FeatSuffixRegex().Replace(StripVariantSuffixes(CleanTitle(candidateTitle)), string.Empty)).Split(' ', StringSplitOptions.RemoveEmptyEntries).ToHashSet(StringComparer.Ordinal);
+        var b = NormalizeForComparison(FeatSuffixRegex().Replace(StripVariantSuffixes(CleanTitle(targetTitle)), string.Empty)).Split(' ', StringSplitOptions.RemoveEmptyEntries).ToHashSet(StringComparer.Ordinal);
+        return a.Count == 0 || b.Count == 0 ? 0 : (double)a.Intersect(b).Count() / Math.Max(a.Count, b.Count);
+    }
+
+    private static bool VersionsMatchForAlbum(string candidateTitle, string targetTitle)
+    {
+        var candidate = NormalizeForComparison(candidateTitle);
+        var target = NormalizeForComparison(targetTitle);
+        string[][] variants =
+        {
+            ["live", "ao vivo", "en vivo"],
+            ["remaster", "remastered"],
+            ["instrumental"],
+            ["acoustic", "acústico", "acustico"],
+            ["remix"],
+            ["demo"],
+            ["radio edit", "edit"],
+            ["extended"],
+            ["cover"],
+            ["unplugged"],
+            ["session", "sessions"],
+            ["slowed"],
+            ["sped up", "speed up"],
+            ["nightcore"]
+        };
+        foreach (var variant in variants)
+        {
+            var inCandidate = variant.Any(marker => ContainsWordOrPhrase(candidate, NormalizeForComparison(marker)));
+            var inTarget = variant.Any(marker => ContainsWordOrPhrase(target, NormalizeForComparison(marker)));
+            if (inCandidate != inTarget)
+                return false;
+        }
+        return true;
     }
 
     private static string SanitizeGoogleImageUrl(string? url, int? fallbackSquareSize = null)
@@ -3664,7 +3758,7 @@ public sealed partial class YouTubeProvider : IDisposable, Listen.Api.Services.I
     private static int ScoreVideo(VideoSearchResult video, string rawQuery, bool officialOnly)
     {
         var seconds = (int)(video.Duration?.TotalSeconds ?? 0);
-        if (seconds is <= 45 or > 600)
+        if (seconds <= 45)
             return int.MinValue;
 
         var title = video.Title ?? string.Empty;
@@ -3749,7 +3843,7 @@ public sealed partial class YouTubeProvider : IDisposable, Listen.Api.Services.I
         string album,
         string baseUrl)
     {
-        var rawCleanTitle = StripVariantSuffixes(CleanTitle(video.Title ?? string.Empty));
+        var rawCleanTitle = CleanTitle(video.Title ?? string.Empty);
         var rawCleanArtist = CleanArtist(video.Author?.ChannelTitle ?? string.Empty);
         var (parsedArtist, parsedTitle) = SplitArtistAndTitle(rawCleanTitle, rawCleanArtist);
         var thumbnailUrl = PickBestThumbnailUrl(video.Thumbnails, video.Id.Value, preferSquare: true)
