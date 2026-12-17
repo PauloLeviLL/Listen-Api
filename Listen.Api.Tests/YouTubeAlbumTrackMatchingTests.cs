@@ -221,6 +221,170 @@ public sealed class YouTubeAlbumTrackMatchingTests
         Assert.InRange(maxActive, 1, YouTubeProvider.AlbumTrackResolutionBatchSize);
     }
 
+    [Fact]
+    public async Task InRainbowsTenTrackFixtureMatchesAndPreservesAlbumOrder()
+    {
+        var tracks = new (string Title, int Duration)[]
+        {
+            ("15 Step", 237), ("Bodysnatchers", 242), ("Nude", 255), ("Weird Fishes/Arpeggi", 318),
+            ("All I Need", 228), ("Faust Arp", 129), ("Reckoner", 290), ("House of Cards", 328),
+            ("Jigsaw Falling into Place", 249), ("Videotape", 279)
+        };
+
+        var resolved = await YouTubeProvider.ResolveInBatchesAsync(tracks, YouTubeProvider.AlbumTrackResolutionBatchSize,
+            item => Task.FromResult(YouTubeProvider.SelectMatchingAlbumTrack(
+                [Candidate(Track(item.Title, "Radiohead", item.Duration, $"video-{item.Title}"))],
+                "Radiohead", item.Title, item.Duration)), CancellationToken.None);
+
+        Assert.Equal(10, resolved.Count);
+        Assert.Equal(tracks.Select(track => track.Title), resolved.Select(track => track!.Title));
+    }
+
+    [Fact]
+    public void ParsesExplicitArtistPrefixWhenChannelBelongsToALabel()
+    {
+        var parsed = YouTubeProvider.SplitArtistAndTitle("Radiohead - Nude", "XL Recordings", "Radiohead");
+
+        Assert.Equal(("Radiohead", "Nude"), parsed);
+    }
+
+    [Fact]
+    public void UsesTopicChannelArtistWhenVideoTitleHasNoArtistPrefix()
+    {
+        var parsed = YouTubeProvider.SplitArtistAndTitle("Weird Fishes/Arpeggi", "Radiohead - Topic");
+
+        Assert.Equal(("Radiohead", "Weird Fishes/Arpeggi"), parsed);
+    }
+
+    [Fact]
+    public void RemovesRedundantArtistPrefixFromArtistChannelTitle()
+    {
+        var parsed = YouTubeProvider.SplitArtistAndTitle("Radiohead - 15 Step", "Radiohead");
+
+        Assert.Equal(("Radiohead", "15 Step"), parsed);
+    }
+
+    [Theory]
+    [InlineData("RÁDIOHEAD — Jigsaw Falling into Place!", "RÁDIOHEAD", "Jigsaw Falling into Place!")]
+    [InlineData("The Artist & Guest – Song: Part II", "The Artist & Guest", "Song: Part II")]
+    public void ParsesArtistPrefixWithUnicodeSeparatorsAndPunctuation(string source, string artist, string title)
+    {
+        var parsed = YouTubeProvider.SplitArtistAndTitle(source, "Label Channel", artist);
+
+        Assert.Equal((artist, title), parsed);
+    }
+
+    [Theory]
+    [InlineData("Another Artist - Nude", "Radiohead")]
+    [InlineData("Radiohead - Part I - Part II", "Radiohead")]
+    [InlineData("Weird Fishes - Arpeggi", "Radiohead")]
+    public void LeavesAmbiguousOrMismatchedTitlesUnsplit(string source, string expectedArtist)
+    {
+        var parsed = YouTubeProvider.SplitArtistAndTitle(source, "XL Recordings", expectedArtist);
+
+        Assert.Equal(("XL Recordings", source), parsed);
+    }
+
+    [Fact]
+    public void DoesNotInferArtistPrefixWhenChannelAndExpectedArtistAreUnknown()
+    {
+        var parsed = YouTubeProvider.SplitArtistAndTitle("Radiohead - Nude", string.Empty);
+
+        Assert.Equal((string.Empty, "Radiohead - Nude"), parsed);
+    }
+
+    [Fact]
+    public async Task PreservesProcessedBatchWhenContinuationFails()
+    {
+        var processed = new List<int>();
+        var result = await YouTubeProvider.ConsumeSearchBatchesAsync(
+            YieldBatchThenFail([1, 2], new HttpRequestException("HTTP 403", null, System.Net.HttpStatusCode.Forbidden)),
+            12,
+            processed.Add,
+            CancellationToken.None);
+
+        Assert.Equal([1, 2], processed);
+        Assert.Equal(2, result.ItemsConsumed);
+        Assert.True(result.IsPartial);
+        Assert.False(result.IsRateLimited);
+        Assert.True(result.IsTerminalFailure);
+    }
+
+    [Fact]
+    public async Task StopsAtCandidateLimitWithoutRequestingAnotherBatch()
+    {
+        var continuationRequested = false;
+        var processed = new List<int>();
+
+        var result = await YouTubeProvider.ConsumeSearchBatchesAsync(
+            YieldBatches([Enumerable.Range(1, 12).ToArray()], () => continuationRequested = true),
+            12,
+            processed.Add,
+            CancellationToken.None);
+
+        Assert.Equal(12, result.ItemsConsumed);
+        Assert.False(continuationRequested);
+        Assert.Equal(12, processed.Count);
+    }
+
+    [Fact]
+    public async Task CancellationIsPropagatedInsteadOfReturningPartialResults()
+    {
+        using var cancellation = new CancellationTokenSource();
+        var processed = new List<int>();
+        var batches = YieldBatchThenCancel([1, 2], cancellation);
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            YouTubeProvider.ConsumeSearchBatchesAsync(batches, 12, processed.Add, cancellation.Token));
+        Assert.Equal([1, 2], processed);
+    }
+
+    [Fact]
+    public async Task CandidateAfterTheTwelveItemLimitIsNotEvaluatedOrReturned()
+    {
+        var ranked = Enumerable.Range(0, 12)
+            .Select(i => Candidate(Track($"Unrelated Song {i}", id: $"wrong-{i}")))
+            .Append(Candidate(Track("Northern Lights", id: "valid-thirteenth")))
+            .ToArray();
+
+        var availableToMatcher = YouTubeProvider.TakeRankedCandidates(ranked, YouTubeProvider.AlbumTrackCandidatesPerSearch);
+        var result = await YouTubeProvider.ResolveAlbumTrackCandidatesAsync("The Example", "Northern Lights", 240,
+            (_, _, _) => Task.FromResult(new YouTubeProvider.DetailedCandidateSearchResult(availableToMatcher, 39, 30, 0)),
+            CancellationToken.None);
+
+        Assert.Equal(12, availableToMatcher.Count);
+        Assert.DoesNotContain(availableToMatcher, candidate => candidate.Track.ExternalId == "valid-thirteenth");
+        Assert.Null(result.Track);
+    }
+
+    private static async IAsyncEnumerable<IReadOnlyList<T>> YieldBatchThenFail<T>(IReadOnlyList<T> first, Exception failure)
+    {
+        yield return first;
+        await Task.Yield();
+        throw failure;
+    }
+
+    private static async IAsyncEnumerable<IReadOnlyList<T>> YieldBatches<T>(
+        IReadOnlyList<IReadOnlyList<T>> items,
+        Action onContinuationRequested)
+    {
+        for (var i = 0; i < items.Count; i++)
+        {
+            if (i > 0) onContinuationRequested();
+            yield return items[i];
+            if (i == items.Count - 1) onContinuationRequested();
+            await Task.Yield();
+        }
+    }
+
+    private static async IAsyncEnumerable<IReadOnlyList<T>> YieldBatchThenCancel<T>(IReadOnlyList<T> first, CancellationTokenSource cancellation)
+    {
+        yield return first;
+        await Task.Yield();
+        cancellation.Cancel();
+        cancellation.Token.ThrowIfCancellationRequested();
+    }
+
     private static void UpdateMax(ref int max, int value)
     {
         var observed = Volatile.Read(ref max);

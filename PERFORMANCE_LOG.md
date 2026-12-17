@@ -6,7 +6,7 @@ Updated: 2026-12-12
 
 - `Perf.Api`: HTTP method, route template, status, total server elapsed milliseconds, and current in-flight request count. Query strings, bodies, and identity values are not logged.
 - `Perf.Db`: EF Core database command type and database execution duration; SQL text and parameters are not logged.
-- `Perf.External`: external host, status or exception category, time to response headers, and concurrent external request count. Paths and query strings are omitted.
+- `Perf.External`: external host, low-cardinality operation category, status or exception category, time to response headers, and concurrent external request count. Paths and query strings are omitted. YouTube operations use `youtube_track_search`, `youtube_video_search`, `youtube_playlist_search`, and `youtube_playlist_videos`. Batched YouTube search and playlist enumeration emit `Perf.YouTubeSearch` or `Perf.YouTubeBatchFetch` with item counts and partial/terminal state; incomplete candidate searches are not cached.
 - `Perf.ProviderGate`: wait milliseconds, waiter count, and available permits for the existing media lookup (8), album resolution (6), and recommendation album seed (4) gates. All existing limits remain unchanged.
 - `Perf.Cache`: provider memory-cache hit/miss by key category at Debug level (no search key).
 - `Perf.Serialization`: SSE JSON conversion duration/bytes and general `IResult` response write duration/known content length.
