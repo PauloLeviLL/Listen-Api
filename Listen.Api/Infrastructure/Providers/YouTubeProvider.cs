@@ -85,6 +85,62 @@ public sealed partial class YouTubeProvider : IDisposable, Listen.Api.Services.I
     private static readonly SemaphoreSlim MediaLookupSemaphore = new(8, 8);
     private const int AlbumResolutionConcurrency = 6;
     private static readonly SemaphoreSlim AlbumResolutionSemaphore = new(AlbumResolutionConcurrency, AlbumResolutionConcurrency);
+    internal const int AlbumTrackCandidatesPerSearch = 12;
+    internal const int AlbumTrackMaximumSearchesPerTrack = 2;
+    internal const int AlbumTrackResolutionBatchSize = 4;
+
+    [Flags]
+    internal enum AlbumTrackMatchRejection
+    {
+        None = 0,
+        MissingVideoId = 1,
+        Title = 2,
+        Artist = 4,
+        Duration = 8,
+        Variant = 16
+    }
+
+    internal sealed record DetailedCandidateSearchResult(
+        IReadOnlyList<YouTubeSearchCandidate> Candidates,
+        int RawResults,
+        int CandidatesAfterFilters,
+        int DeduplicatedCandidates);
+
+    internal sealed record AlbumTrackResolutionDiagnostics(
+        int QueriesAttempted,
+        int RawResults,
+        int CandidatesAfterFilters,
+        int CandidatesEvaluated,
+        int TitleRejections,
+        int ArtistRejections,
+        int DurationRejections,
+        int VariantRejections,
+        int SearchesWithoutResults,
+        int SearchExceptions,
+        int DeduplicatedCandidates)
+    {
+        public static AlbumTrackResolutionDiagnostics Empty { get; } = new(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+
+        public static AlbumTrackResolutionDiagnostics operator +(
+            AlbumTrackResolutionDiagnostics left,
+            AlbumTrackResolutionDiagnostics right) =>
+            new(
+                left.QueriesAttempted + right.QueriesAttempted,
+                left.RawResults + right.RawResults,
+                left.CandidatesAfterFilters + right.CandidatesAfterFilters,
+                left.CandidatesEvaluated + right.CandidatesEvaluated,
+                left.TitleRejections + right.TitleRejections,
+                left.ArtistRejections + right.ArtistRejections,
+                left.DurationRejections + right.DurationRejections,
+                left.VariantRejections + right.VariantRejections,
+                left.SearchesWithoutResults + right.SearchesWithoutResults,
+                left.SearchExceptions + right.SearchExceptions,
+                left.DeduplicatedCandidates + right.DeduplicatedCandidates);
+    }
+
+    internal sealed record AlbumTrackCandidateResolution(
+        YouTubeCatalogTrack? Track,
+        AlbumTrackResolutionDiagnostics Diagnostics);
 
     private static readonly string[] HardNoiseKeywords =
     [
@@ -655,6 +711,12 @@ public sealed partial class YouTubeProvider : IDisposable, Listen.Api.Services.I
         bool officialOnly = true,
         CancellationToken ct = default)
     {
+        return (await SearchDetailedResultAsync(query, baseUrl, limit, officialOnly, ct)).Candidates;
+    }
+
+    private async Task<DetailedCandidateSearchResult> SearchDetailedResultAsync(
+        string query, string baseUrl, int limit, bool officialOnly, CancellationToken ct)
+    {
         try
         {
             return await SearchDetailedCoreAsync(query, baseUrl, limit, officialOnly, ct);
@@ -684,7 +746,7 @@ public sealed partial class YouTubeProvider : IDisposable, Listen.Api.Services.I
         }
     }
 
-    private async Task<IReadOnlyList<YouTubeSearchCandidate>> SearchDetailedCoreAsync(
+    private async Task<DetailedCandidateSearchResult> SearchDetailedCoreAsync(
         string query,
         string baseUrl,
         int limit,
@@ -693,14 +755,14 @@ public sealed partial class YouTubeProvider : IDisposable, Listen.Api.Services.I
     {
         var normalizedQuery = query.Trim();
         var normKey = NormalizeCacheKey(normalizedQuery);
-        var cacheKey = $"yt:candidates:v35:{normKey}:{limit}:{officialOnly}:{baseUrl}";
+        var cacheKey = $"yt:candidates:v36:{normKey}:{limit}:{officialOnly}:{baseUrl}";
 
-        if (TryGetCacheItem<IReadOnlyList<YouTubeSearchCandidate>>(cacheKey, out var cached) && cached is not null)
+        if (TryGetCacheItem<DetailedCandidateSearchResult>(cacheKey, out var cached) && cached is not null)
             return cached;
 
         return await RunSingleFlightAsync(cacheKey, async () =>
         {
-            if (TryGetCacheItem<IReadOnlyList<YouTubeSearchCandidate>>(cacheKey, out var doubleChecked) && doubleChecked is not null)
+            if (TryGetCacheItem<DetailedCandidateSearchResult>(cacheKey, out var doubleChecked) && doubleChecked is not null)
                 return doubleChecked;
 
             var effectiveQuery = string.IsNullOrWhiteSpace(normalizedQuery)
@@ -719,7 +781,7 @@ public sealed partial class YouTubeProvider : IDisposable, Listen.Api.Services.I
 
             var seenCanonicalKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
-            IReadOnlyList<YouTubeSearchCandidate> orderedCandidates = rawVideos
+            var filtered = rawVideos
                 .Where(v => !string.IsNullOrWhiteSpace(v.Id.Value) && !string.IsNullOrWhiteSpace(v.Title))
                 .Select(v => new
                 {
@@ -742,13 +804,18 @@ public sealed partial class YouTubeProvider : IDisposable, Listen.Api.Services.I
                         ViewCount: 0
                     );
                 })
-                .Where(c => seenCanonicalKeys.Add(BuildCanonicalTrackKey(c.Track.Artist, c.Track.Title)))
-                .Take(limit)
                 .ToList();
 
-            var ttl = orderedCandidates.Count > 0 ? TimeSpan.FromMinutes(20) : TimeSpan.FromMinutes(2);
-            SetCacheItem(cacheKey, orderedCandidates, ttl);
-            return orderedCandidates;
+            var distinctCandidates = filtered
+                .Where(c => seenCanonicalKeys.Add(BuildCanonicalTrackKey(c.Track.Artist, c.Track.Title)))
+                .ToList();
+            var candidates = distinctCandidates.Take(limit).ToList();
+            var detailed = new DetailedCandidateSearchResult(candidates, rawVideos.Count, filtered.Count,
+                Math.Max(0, filtered.Count - distinctCandidates.Count));
+
+            var ttl = candidates.Count > 0 ? TimeSpan.FromMinutes(20) : TimeSpan.FromMinutes(2);
+            SetCacheItem(cacheKey, detailed, ttl);
+            return detailed;
         });
     }
 
@@ -2161,36 +2228,44 @@ public sealed partial class YouTubeProvider : IDisposable, Listen.Api.Services.I
 
         var resolved = new List<YouTubeCatalogTrack>();
         var seenResolvedKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var albumDiagnostics = AlbumTrackResolutionDiagnostics.Empty;
         var failedSearches = 0;
-        foreach (var batch in metadata.Take(maxTracksToResolve).Chunk(4))
+        var trackResults = await ResolveInBatchesAsync(metadata.Take(maxTracksToResolve).ToArray(), AlbumTrackResolutionBatchSize, async item =>
         {
-            ct.ThrowIfCancellationRequested();
-            var results = await Task.WhenAll(batch.Select(async item =>
+            try
             {
-                try
+                var resolution = await ResolveAlbumTrackCandidatesAsync(artistName, item.Title, item.Duration,
+                    (query, limit, token) => SearchDetailedResultAsync(query, baseUrl, limit, officialOnly: true, token), ct);
+                return (Track: resolution.Track is null ? null : resolution.Track with
                 {
-                    var candidates = await SearchDetailedAsync($"{artistName} {item.Title} topic", baseUrl, 5, officialOnly: true, ct);
-                    var best = SelectMatchingAlbumTrack(candidates, artistName, item.Title, item.Duration);
-                    return best is null ? null : best with
-                    {
-                        Album = albumTitle,
-                        ArtworkUrl = !string.IsNullOrWhiteSpace(albumCoverUrl) ? albumCoverUrl : best.ArtworkUrl
-                    };
-                }
-                catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
-                catch
-                {
-                    Interlocked.Increment(ref failedSearches);
-                    return null;
-                }
-            }));
-            foreach (var track in results)
-            {
-                if (track is null) continue;
-                if (seenResolvedKeys.Add(BuildCanonicalTrackKey(track.Artist, track.Title)))
-                    resolved.Add(track);
+                    Album = albumTitle,
+                    ArtworkUrl = !string.IsNullOrWhiteSpace(albumCoverUrl) ? albumCoverUrl : resolution.Track.ArtworkUrl
+                }, resolution.Diagnostics);
             }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+            catch
+            {
+                Interlocked.Increment(ref failedSearches);
+                return (Track: (YouTubeCatalogTrack?)null, Diagnostics: AlbumTrackResolutionDiagnostics.Empty);
+            }
+        }, ct);
+
+        foreach (var item in trackResults)
+        {
+            albumDiagnostics += item.Diagnostics;
+            if (item.Diagnostics.SearchExceptions > 0) Interlocked.Add(ref failedSearches, item.Diagnostics.SearchExceptions);
+            var track = item.Track;
+            if (track is null) continue;
+            if (seenResolvedKeys.Add(BuildCanonicalTrackKey(track.Artist, track.Title)))
+                resolved.Add(track);
         }
+
+        _logger?.LogInformation("Perf.AlbumTrackResolution correlation_id={CorrelationId} provider=deezer outcome={Outcome} tracks={TrackCount} expected={ExpectedTracks} queries={Queries} raw_results={RawResults} filtered_candidates={FilteredCandidates} evaluated_candidates={EvaluatedCandidates} rejected_title={TitleRejections} rejected_artist={ArtistRejections} rejected_duration={DurationRejections} rejected_variant={VariantRejections} searches_without_results={NoResultSearches} search_exceptions={SearchExceptions} deduplicated={Deduplicated}",
+            PerformanceCorrelation.CurrentId, resolved.Count > 0 && resolved.Count < expectedTracks ? "partial" : resolved.Count >= expectedTracks ? "loaded" : "unavailable",
+            resolved.Count, expectedTracks, albumDiagnostics.QueriesAttempted, albumDiagnostics.RawResults, albumDiagnostics.CandidatesAfterFilters,
+            albumDiagnostics.CandidatesEvaluated, albumDiagnostics.TitleRejections, albumDiagnostics.ArtistRejections,
+            albumDiagnostics.DurationRejections, albumDiagnostics.VariantRejections, albumDiagnostics.SearchesWithoutResults,
+            albumDiagnostics.SearchExceptions, albumDiagnostics.DeduplicatedCandidates);
 
         if (resolved.Count == 0 && failedSearches > 0)
             throw new HttpRequestException("Não foi possível resolver as faixas nos provedores disponíveis.");
@@ -2199,6 +2274,20 @@ public sealed partial class YouTubeProvider : IDisposable, Listen.Api.Services.I
         return new AlbumTracklistResponse(resolved.Count >= expectedTracks ? "loaded" : "partial", expectedTracks, resolved);
     }
 
+    internal static async Task<IReadOnlyList<TOutput>> ResolveInBatchesAsync<TInput, TOutput>(
+        IReadOnlyList<TInput> inputs,
+        int batchSize,
+        Func<TInput, Task<TOutput>> resolve,
+        CancellationToken ct)
+    {
+        var output = new List<TOutput>(inputs.Count);
+        foreach (var batch in inputs.Chunk(batchSize))
+        {
+            ct.ThrowIfCancellationRequested();
+            output.AddRange(await Task.WhenAll(batch.Select(resolve)));
+        }
+        return output;
+    }
     public async Task<ArtistProfileResponse> GetArtistProfileAsync(
         string artistName,
         IReadOnlyList<YouTubeCatalogTrack> libraryTracks,
@@ -3387,27 +3476,90 @@ public sealed partial class YouTubeProvider : IDisposable, Listen.Api.Services.I
             .FirstOrDefault();
     }
 
+    internal static async Task<AlbumTrackCandidateResolution> ResolveAlbumTrackCandidatesAsync(
+        string artist,
+        string title,
+        int durationSeconds,
+        Func<string, int, CancellationToken, Task<DetailedCandidateSearchResult>> search,
+        CancellationToken ct)
+    {
+        var diagnostics = AlbumTrackResolutionDiagnostics.Empty;
+        var seenIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        YouTubeCatalogTrack? match = null;
+        var queries = new[] { $"{artist} {title} topic", $"{artist} {title}" };
+        for (var queryIndex = 0; queryIndex < Math.Min(AlbumTrackMaximumSearchesPerTrack, queries.Length); queryIndex++)
+        {
+            ct.ThrowIfCancellationRequested();
+            DetailedCandidateSearchResult result;
+            try
+            {
+                diagnostics += new AlbumTrackResolutionDiagnostics(1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+                result = await search(queries[queryIndex], AlbumTrackCandidatesPerSearch, ct);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+            catch (Exception ex)
+            {
+                diagnostics += new AlbumTrackResolutionDiagnostics(0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0);
+                if (ex is YouTubeTemporarilyUnavailableException or YouTubeRateLimitCircuitOpenException)
+                    break;
+                continue;
+            }
+
+            diagnostics += new AlbumTrackResolutionDiagnostics(0, result.RawResults, result.CandidatesAfterFilters, 0,
+                0, 0, 0, 0, result.Candidates.Count == 0 ? 1 : 0, 0, result.DeduplicatedCandidates);
+            var novel = new List<YouTubeSearchCandidate>();
+            foreach (var candidate in result.Candidates)
+            {
+                var id = candidate.Track.ExternalId;
+                if (string.IsNullOrWhiteSpace(id) || !seenIds.Add(id))
+                {
+                    diagnostics += new AlbumTrackResolutionDiagnostics(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1);
+                    continue;
+                }
+                novel.Add(candidate);
+            }
+
+            foreach (var candidate in novel)
+            {
+                var rejection = GetAlbumTrackMatchRejections(candidate.Track, artist, title, durationSeconds);
+                diagnostics += new AlbumTrackResolutionDiagnostics(0, 0, 0, 1,
+                    rejection.HasFlag(AlbumTrackMatchRejection.Title) ? 1 : 0,
+                    rejection.HasFlag(AlbumTrackMatchRejection.Artist) ? 1 : 0,
+                    rejection.HasFlag(AlbumTrackMatchRejection.Duration) ? 1 : 0,
+                    rejection.HasFlag(AlbumTrackMatchRejection.Variant) ? 1 : 0, 0, 0, 0);
+                if (rejection == AlbumTrackMatchRejection.None && (match is null
+                    || AlbumTitleSimilarity(candidate.Track.Title, title) > AlbumTitleSimilarity(match.Title, title)))
+                    match = candidate.Track;
+            }
+            if (match is not null) break;
+        }
+        return new AlbumTrackCandidateResolution(match, diagnostics);
+    }
+
+    internal static AlbumTrackMatchRejection GetAlbumTrackMatchRejections(
+        YouTubeCatalogTrack source, string targetArtist, string targetTitle, int targetDurationSeconds)
+    {
+        var result = AlbumTrackMatchRejection.None;
+        if (string.IsNullOrWhiteSpace(source.ExternalId)) result |= AlbumTrackMatchRejection.MissingVideoId;
+        if (string.IsNullOrWhiteSpace(targetTitle) || !TitlesMatchForAlbum(source.Title, targetTitle)) result |= AlbumTrackMatchRejection.Title;
+        if (string.IsNullOrWhiteSpace(targetArtist) || !ArtistsMatchForAlbum(source.Artist, targetArtist)) result |= AlbumTrackMatchRejection.Artist;
+        if (targetDurationSeconds > 0)
+        {
+            var tolerance = Math.Max(15, (int)Math.Ceiling(targetDurationSeconds * 0.08));
+            if (source.DurationSeconds <= 0 || Math.Abs(source.DurationSeconds - targetDurationSeconds) > tolerance)
+                result |= AlbumTrackMatchRejection.Duration;
+        }
+        if (!VersionsMatchForAlbum(source.Title, targetTitle)) result |= AlbumTrackMatchRejection.Variant;
+        return result;
+    }
+
     internal static bool IsReliableAlbumTrackMatch(
         YouTubeCatalogTrack source,
         string targetArtist,
         string targetTitle,
         int targetDurationSeconds)
     {
-        if (string.IsNullOrWhiteSpace(source.ExternalId)
-            || string.IsNullOrWhiteSpace(targetArtist)
-            || string.IsNullOrWhiteSpace(targetTitle)
-            || !ArtistsMatchForAlbum(source.Artist, targetArtist)
-            || !TitlesMatchForAlbum(source.Title, targetTitle))
-            return false;
-
-        if (targetDurationSeconds > 0)
-        {
-            var tolerance = Math.Max(15, (int)Math.Ceiling(targetDurationSeconds * 0.08));
-            if (source.DurationSeconds <= 0 || Math.Abs(source.DurationSeconds - targetDurationSeconds) > tolerance)
-                return false;
-        }
-
-        return VersionsMatchForAlbum(source.Title, targetTitle);
+        return GetAlbumTrackMatchRejections(source, targetArtist, targetTitle, targetDurationSeconds) == AlbumTrackMatchRejection.None;
     }
 
     private static bool ArtistsMatchForAlbum(string candidateArtist, string targetArtist)
