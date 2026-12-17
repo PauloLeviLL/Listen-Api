@@ -86,6 +86,18 @@ public class PlaybackResolutionEndpointsTests
     }
 
     [Fact]
+    public async Task Resolve_DeezerCatalogIdIsNotMisidentifiedAsYouTubeVideoId()
+    {
+        var (status, body) = await ExecuteAsync(
+            PlaybackResolutionEndpoints.ResolvePlayback(Request("deezer", "12345678901")));
+
+        Assert.Equal(StatusCodes.Status200OK, status);
+        Assert.False(GetBool(body, "available", "Available"));
+        Assert.Equal("UNAVAILABLE", GetString(body, "modality", "Modality"));
+        Assert.True(IsNull(body, "embedVideoId", "EmbedVideoId"));
+    }
+
+    [Fact]
     public async Task Resolve_MissingExternalId_ReturnsUnavailableWithDownloadReason()
     {
         var (status, body) = await ExecuteAsync(

@@ -30,7 +30,8 @@ public sealed record YouTubeCatalogTrack(
     string Album,
     int DurationSeconds,
     string ArtworkUrl,
-    string StreamUrl
+    string StreamUrl,
+    int? TrackNumber = null
 );
 
 public sealed record YouTubeSearchCandidate(
@@ -67,6 +68,14 @@ public sealed partial class YouTubeProvider : IDisposable, Listen.Api.Services.I
         string RecordType,
         string ReleaseDate,
         int TrackCount
+    );
+
+    private sealed record DeezerAlbumTrack(
+        string ExternalId,
+        string Title,
+        string Artist,
+        int DurationSeconds,
+        int? TrackNumber
     );
 
     private sealed record LrclibResult(string? SyncedLyrics, string? PlainLyrics);
@@ -1002,6 +1011,7 @@ public sealed partial class YouTubeProvider : IDisposable, Listen.Api.Services.I
             string? mainChannelId = null;
             string? mainChannelTitle = null;
             string? topicChannelId = null;
+            var lookupCompleted = true;
 
             try
             {
@@ -1042,11 +1052,13 @@ public sealed partial class YouTubeProvider : IDisposable, Listen.Api.Services.I
             }
             catch (Exception ex)
             {
+                lookupCompleted = false;
                 _logger?.LogWarning("Perf.ArtistChannels outcome=failed artist={Artist} error={ErrorType}", clean, ex.GetType().Name);
             }
 
             var result = new OfficialArtistChannels(mainChannelId, topicChannelId, mainChannelTitle);
-            SetCacheItem(cacheKey, result, TimeSpan.FromHours(6));
+            if (lookupCompleted)
+                SetCacheItem(cacheKey, result, TimeSpan.FromHours(6));
             return result;
         });
     }
@@ -2254,10 +2266,45 @@ public sealed partial class YouTubeProvider : IDisposable, Listen.Api.Services.I
     {
         const int maxTracksToResolve = 50;
         var client = CreateClient("Deezer");
-        var metadata = new List<(string Title, int Duration)>();
-        var seenMetadataKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var metadata = new List<DeezerAlbumTrack>();
+        var seenMetadataIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         string? albumCoverUrl = null;
         var expectedTotalTracks = 0;
+        var metadataOffset = 0;
+
+        void AddDeezerTracks(JsonElement tracks)
+        {
+            foreach (var item in tracks.EnumerateArray())
+            {
+                var title = item.TryGetProperty("title", out var titleProp) ? titleProp.GetString()?.Trim() : null;
+                if (string.IsNullOrWhiteSpace(title)) continue;
+                var externalId = item.TryGetProperty("id", out var idProp)
+                    ? idProp.ValueKind == JsonValueKind.String ? idProp.GetString() ?? string.Empty
+                        : idProp.ValueKind == JsonValueKind.Number && idProp.TryGetInt64(out var numericId)
+                            ? numericId.ToString(System.Globalization.CultureInfo.InvariantCulture)
+                            : string.Empty
+                    : string.Empty;
+                if (!string.IsNullOrWhiteSpace(externalId) && !seenMetadataIds.Add(externalId)) continue;
+                var duration = item.TryGetProperty("duration", out var durationProp) && durationProp.TryGetInt32(out var seconds)
+                    ? seconds
+                    : 0;
+                var trackNumber = item.TryGetProperty("track_position", out var positionProp)
+                    && positionProp.TryGetInt32(out var position) && position > 0
+                    ? position
+                    : (int?)null;
+                var trackArtist = item.TryGetProperty("artist", out var artistObj)
+                    && artistObj.ValueKind == JsonValueKind.Object
+                    && artistObj.TryGetProperty("name", out var artistNameProp)
+                    ? artistNameProp.GetString()?.Trim()
+                    : null;
+                metadata.Add(new DeezerAlbumTrack(
+                    externalId,
+                    title,
+                    string.IsNullOrWhiteSpace(trackArtist) ? artistName : trackArtist,
+                    duration,
+                    trackNumber));
+            }
+        }
 
         try
         {
@@ -2277,16 +2324,8 @@ public sealed partial class YouTubeProvider : IDisposable, Listen.Api.Services.I
                 && tracksObj.TryGetProperty("data", out var embeddedTracks)
                 && embeddedTracks.ValueKind == JsonValueKind.Array)
             {
-                foreach (var item in embeddedTracks.EnumerateArray())
-                {
-                    var title = item.TryGetProperty("title", out var titleProp) ? titleProp.GetString()?.Trim() : null;
-                    var duration = item.TryGetProperty("duration", out var durationProp) && durationProp.TryGetInt32(out var seconds) ? seconds : 0;
-                    if (!string.IsNullOrWhiteSpace(title)
-                        && seenMetadataKeys.Add(BuildCanonicalTrackKey(artistName, title)))
-                    {
-                        metadata.Add((title, duration));
-                    }
-                }
+                metadataOffset = embeddedTracks.GetArrayLength();
+                AddDeezerTracks(embeddedTracks);
             }
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
@@ -2300,7 +2339,7 @@ public sealed partial class YouTubeProvider : IDisposable, Listen.Api.Services.I
 
         if (metadata.Count == 0 || (expectedTotalTracks > metadata.Count && metadata.Count < maxTracksToResolve))
         {
-            var index = metadata.Count;
+            var index = metadataOffset;
             while (metadata.Count < maxTracksToResolve)
             {
                 var json = await client.GetStringAsync(
@@ -2309,17 +2348,8 @@ public sealed partial class YouTubeProvider : IDisposable, Listen.Api.Services.I
                 if (!document.RootElement.TryGetProperty("data", out var data) || data.ValueKind != JsonValueKind.Array)
                     throw new InvalidDataException("A resposta Deezer não contém uma lista de faixas válida.");
                 var pageCount = data.GetArrayLength();
-                foreach (var item in data.EnumerateArray())
-                {
-                    var title = item.TryGetProperty("title", out var titleProp) ? titleProp.GetString()?.Trim() : null;
-                    var duration = item.TryGetProperty("duration", out var durationProp) && durationProp.TryGetInt32(out var seconds) ? seconds : 0;
-                    if (!string.IsNullOrWhiteSpace(title)
-                        && seenMetadataKeys.Add(BuildCanonicalTrackKey(artistName, title)))
-                    {
-                        metadata.Add((title, duration));
-                        if (metadata.Count >= maxTracksToResolve) break;
-                    }
-                }
+                AddDeezerTracks(data);
+                if (metadata.Count >= maxTracksToResolve) break;
                 if (pageCount < 100) break;
                 index += pageCount;
             }
@@ -2327,6 +2357,12 @@ public sealed partial class YouTubeProvider : IDisposable, Listen.Api.Services.I
 
         var expectedTracks = Math.Max(expectedTotalTracks, metadata.Count);
         if (metadata.Count == 0) return new AlbumTracklistResponse("empty", 0, []);
+
+        if (_rateLimitCircuit.TryGetRemaining(out var rateLimitRemaining))
+        {
+            LogAlbumTracklistResolutionUnavailable(0, metadata.Count, expectedTracks, "rate_limited", rateLimitRemaining);
+            return CreateDeezerBackedTracklist(metadata, new YouTubeCatalogTrack?[metadata.Count], albumTitle, albumCoverUrl, expectedTracks);
+        }
 
         try
         {
@@ -2344,22 +2380,25 @@ public sealed partial class YouTubeProvider : IDisposable, Listen.Api.Services.I
             var minRequiredOfficialTracks = Math.Max(3, (int)Math.Ceiling(metadata.Count * 0.6));
             if (ytOfficialAlbum is not null && ytOfficialAlbum.Tracks.Count >= Math.Min(metadata.Count, minRequiredOfficialTracks))
             {
-                var officialTracks = new List<YouTubeCatalogTrack>();
-                var seenOfficial = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                foreach (var track in ytOfficialAlbum.Tracks)
+                var officialCandidates = ytOfficialAlbum.Tracks
+                    .Select(track => new YouTubeSearchCandidate(track, string.Empty, string.Empty, string.Empty, 0))
+                    .ToArray();
+                var officialMatches = new YouTubeCatalogTrack?[metadata.Count];
+                var usedOfficialVideoIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                for (var index = 0; index < metadata.Count; index++)
                 {
-                    if (!seenOfficial.Add(BuildCanonicalTrackKey(artistName, track.Title))) continue;
-                    officialTracks.Add(track with
-                    {
-                        Album = albumTitle,
-                        ArtworkUrl = !string.IsNullOrWhiteSpace(albumCoverUrl) ? albumCoverUrl : track.ArtworkUrl
-                    });
+                    var source = SelectMatchingAlbumTrack(officialCandidates, metadata[index].Artist,
+                        metadata[index].Title, metadata[index].DurationSeconds);
+                    if (source is not null && usedOfficialVideoIds.Add(source.ExternalId))
+                        officialMatches[index] = source;
                 }
 
-                if (officialTracks.Count > 0)
+                if (officialMatches.Count(track => track is not null) >= Math.Min(metadata.Count, minRequiredOfficialTracks))
                 {
-                    var officialStatus = officialTracks.Count >= expectedTracks ? "loaded" : "partial";
-                    return new AlbumTracklistResponse(officialStatus, expectedTracks, officialTracks);
+                    var response = CreateDeezerBackedTracklist(metadata, officialMatches, albumTitle, albumCoverUrl, expectedTracks);
+                    _logger?.LogInformation("Perf.AlbumTrackResolution correlation_id={CorrelationId} provider=deezer outcome={Outcome} tracks={TrackCount} expected={ExpectedTracks} reason=official_playlist_matched_with_catalog_metadata",
+                        PerformanceCorrelation.CurrentId, response.Status, response.Tracks.Count, response.ExpectedTracks);
+                    return response;
                 }
             }
         }
@@ -2372,60 +2411,140 @@ public sealed partial class YouTubeProvider : IDisposable, Listen.Api.Services.I
             // Fallback to per-track resolution below when official playlist lookup is unavailable or times out.
         }
 
-        var resolved = new List<YouTubeCatalogTrack>();
-        var seenResolvedKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        var albumDiagnostics = AlbumTrackResolutionDiagnostics.Empty;
-        var failedSearches = 0;
-        var trackResults = await ResolveInBatchesAsync(metadata.Take(maxTracksToResolve).ToArray(), AlbumTrackResolutionBatchSize, async item =>
+        if (_rateLimitCircuit.TryGetRemaining(out rateLimitRemaining))
         {
-            try
+            LogAlbumTracklistResolutionUnavailable(0, metadata.Count, expectedTracks, "rate_limited", rateLimitRemaining);
+            return CreateDeezerBackedTracklist(metadata, new YouTubeCatalogTrack?[metadata.Count], albumTitle, albumCoverUrl, expectedTracks);
+        }
+
+        var matchedTracks = new YouTubeCatalogTrack?[metadata.Count];
+        var albumDiagnostics = AlbumTrackResolutionDiagnostics.Empty;
+        var trackResults = new List<(YouTubeCatalogTrack? Track, AlbumTrackResolutionDiagnostics Diagnostics, bool RateLimited)>(metadata.Count);
+        var tracksToResolve = metadata.Take(maxTracksToResolve).ToArray();
+        for (var batchStart = 0; batchStart < tracksToResolve.Length; batchStart += AlbumTrackResolutionBatchSize)
+        {
+            ct.ThrowIfCancellationRequested();
+            if (_rateLimitCircuit.TryGetRemaining(out rateLimitRemaining))
             {
-                var resolution = await ResolveAlbumTrackCandidatesAsync(artistName, item.Title, item.Duration,
-                    (query, limit, token) => SearchDetailedResultAsync(query, baseUrl, limit, officialOnly: true, token,
-                        expectedArtist: artistName, operation: "youtube_track_search"), ct);
-                return (Track: resolution.Track is null ? null : resolution.Track with
+                var remainingTracks = tracksToResolve.Length - batchStart;
+                LogAlbumTracklistResolutionUnavailable(batchStart, remainingTracks, expectedTracks, "rate_limited", rateLimitRemaining);
+                for (var index = batchStart; index < tracksToResolve.Length; index++)
+                    trackResults.Add((null, AlbumTrackResolutionDiagnostics.Empty, true));
+                break;
+            }
+
+            var batch = tracksToResolve.Skip(batchStart).Take(AlbumTrackResolutionBatchSize).ToArray();
+            var batchResults = await ResolveInBatchesAsync(batch, AlbumTrackResolutionBatchSize, async item =>
+            {
+                if (_rateLimitCircuit.TryGetRemaining(out _))
+                    return (Track: (YouTubeCatalogTrack?)null, Diagnostics: AlbumTrackResolutionDiagnostics.Empty, RateLimited: true);
+                try
                 {
-                    Album = albumTitle,
-                    ArtworkUrl = !string.IsNullOrWhiteSpace(albumCoverUrl) ? albumCoverUrl : resolution.Track.ArtworkUrl
-                }, resolution.Diagnostics);
-            }
-            catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
-            catch
+                    var resolution = await ResolveAlbumTrackCandidatesAsync(item.Artist, item.Title, item.DurationSeconds,
+                        (query, limit, token) => SearchDetailedResultAsync(query, baseUrl, limit, officialOnly: true, token,
+                            expectedArtist: item.Artist, operation: "youtube_track_search"), ct);
+                    return (Track: resolution.Track, resolution.Diagnostics,
+                        RateLimited: _rateLimitCircuit.TryGetRemaining(out _));
+                }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+                catch
+                {
+                    return (Track: (YouTubeCatalogTrack?)null, Diagnostics: AlbumTrackResolutionDiagnostics.Empty,
+                        RateLimited: _rateLimitCircuit.TryGetRemaining(out _));
+                }
+            }, ct);
+            trackResults.AddRange(batchResults);
+            if (batchResults.Any(result => result.RateLimited))
             {
-                Interlocked.Increment(ref failedSearches);
-                return (Track: (YouTubeCatalogTrack?)null, Diagnostics: AlbumTrackResolutionDiagnostics.Empty);
+                var firstRateLimited = 0;
+                while (firstRateLimited < batchResults.Count && !batchResults[firstRateLimited].RateLimited)
+                    firstRateLimited++;
+                var firstUnresolvedIndex = batchStart + firstRateLimited;
+                LogAlbumTracklistResolutionUnavailable(firstUnresolvedIndex, tracksToResolve.Length - firstUnresolvedIndex,
+                    expectedTracks, "rate_limited", _rateLimitCircuit.TryGetRemaining(out var remaining) ? remaining : TimeSpan.Zero);
+                for (var index = batchStart + batchResults.Count; index < tracksToResolve.Length; index++)
+                    trackResults.Add((null, AlbumTrackResolutionDiagnostics.Empty, true));
+                break;
             }
-        }, ct);
+        }
 
         for (var index = 0; index < trackResults.Count; index++)
         {
             var item = trackResults[index];
             albumDiagnostics += item.Diagnostics;
-            if (item.Diagnostics.SearchExceptions > 0) Interlocked.Add(ref failedSearches, item.Diagnostics.SearchExceptions);
             var track = item.Track;
+            if (track is not null && !matchedTracks.Any(existing => existing?.ExternalId.Equals(track.ExternalId, StringComparison.OrdinalIgnoreCase) == true))
+                matchedTracks[index] = track;
+            if (item.RateLimited) continue;
             _logger?.LogInformation("Perf.AlbumTrackCandidateResolution correlation_id={CorrelationId} provider=deezer track_index={TrackIndex} outcome={Outcome} queries={Queries} raw_results={RawResults} filtered_candidates={FilteredCandidates} evaluated_candidates={EvaluatedCandidates} rejected_title={TitleRejections} rejected_artist={ArtistRejections} rejected_duration={DurationRejections} rejected_variant={VariantRejections} searches_without_results={NoResultSearches} search_exceptions={SearchExceptions} deduplicated={Deduplicated}",
-                PerformanceCorrelation.CurrentId, index + 1, track is null ? "unmatched" : "matched",
+                PerformanceCorrelation.CurrentId, index + 1, track is not null ? "matched" : item.RateLimited ? "unresolved_rate_limited" : "unmatched",
                 item.Diagnostics.QueriesAttempted, item.Diagnostics.RawResults, item.Diagnostics.CandidatesAfterFilters,
                 item.Diagnostics.CandidatesEvaluated, item.Diagnostics.TitleRejections, item.Diagnostics.ArtistRejections,
                 item.Diagnostics.DurationRejections, item.Diagnostics.VariantRejections, item.Diagnostics.SearchesWithoutResults,
                 item.Diagnostics.SearchExceptions, item.Diagnostics.DeduplicatedCandidates);
-            if (track is null) continue;
-            if (seenResolvedKeys.Add(BuildCanonicalTrackKey(track.Artist, track.Title)))
-                resolved.Add(track);
         }
 
-        _logger?.LogInformation("Perf.AlbumTrackResolution correlation_id={CorrelationId} provider=deezer outcome={Outcome} tracks={TrackCount} expected={ExpectedTracks} queries={Queries} raw_results={RawResults} filtered_candidates={FilteredCandidates} evaluated_candidates={EvaluatedCandidates} rejected_title={TitleRejections} rejected_artist={ArtistRejections} rejected_duration={DurationRejections} rejected_variant={VariantRejections} searches_without_results={NoResultSearches} search_exceptions={SearchExceptions} deduplicated={Deduplicated}",
-            PerformanceCorrelation.CurrentId, resolved.Count > 0 && resolved.Count < expectedTracks ? "partial" : resolved.Count >= expectedTracks ? "loaded" : "unavailable",
-            resolved.Count, expectedTracks, albumDiagnostics.QueriesAttempted, albumDiagnostics.RawResults, albumDiagnostics.CandidatesAfterFilters,
+        var responseResult = CreateDeezerBackedTracklist(metadata, matchedTracks, albumTitle, albumCoverUrl, expectedTracks);
+
+        _logger?.LogInformation("Perf.AlbumTrackResolution correlation_id={CorrelationId} provider=deezer outcome={Outcome} tracks={TrackCount} expected={ExpectedTracks} queries={Queries} raw_results={RawResults} filtered_candidates={FilteredCandidates} evaluated_candidates={EvaluatedCandidates} rejected_title={TitleRejections} rejected_artist={ArtistRejections} rejected_duration={DurationRejections} rejected_variant={VariantRejections} searches_without_results={NoResultSearches} search_exceptions={SearchExceptions} deduplicated={Deduplicated} rate_limited_tracks={RateLimitedTracks}",
+            PerformanceCorrelation.CurrentId, responseResult.Status,
+            responseResult.Tracks.Count, expectedTracks, albumDiagnostics.QueriesAttempted, albumDiagnostics.RawResults, albumDiagnostics.CandidatesAfterFilters,
             albumDiagnostics.CandidatesEvaluated, albumDiagnostics.TitleRejections, albumDiagnostics.ArtistRejections,
             albumDiagnostics.DurationRejections, albumDiagnostics.VariantRejections, albumDiagnostics.SearchesWithoutResults,
-            albumDiagnostics.SearchExceptions, albumDiagnostics.DeduplicatedCandidates);
+            albumDiagnostics.SearchExceptions, albumDiagnostics.DeduplicatedCandidates, trackResults.Count(result => result.RateLimited));
 
-        if (resolved.Count == 0 && failedSearches > 0)
-            throw new HttpRequestException("Não foi possível resolver as faixas nos provedores disponíveis.");
-        if (resolved.Count == 0)
-            return new AlbumTracklistResponse("unavailable", expectedTracks, []);
-        return new AlbumTracklistResponse(resolved.Count >= expectedTracks ? "loaded" : "partial", expectedTracks, resolved);
+        return responseResult;
+    }
+
+    private static AlbumTracklistResponse CreateDeezerBackedTracklist(
+        IReadOnlyList<DeezerAlbumTrack> metadata,
+        IReadOnlyList<YouTubeCatalogTrack?> matchedTracks,
+        string albumTitle,
+        string? albumArtworkUrl,
+        int expectedTracks)
+    {
+        var tracks = new List<YouTubeCatalogTrack>(metadata.Count);
+        for (var index = 0; index < metadata.Count; index++)
+        {
+            var source = index < matchedTracks.Count ? matchedTracks[index] : null;
+            if (source is not null)
+            {
+                tracks.Add(source with
+                {
+                    Album = albumTitle,
+                    ArtworkUrl = !string.IsNullOrWhiteSpace(albumArtworkUrl) ? albumArtworkUrl : source.ArtworkUrl,
+                    TrackNumber = metadata[index].TrackNumber
+                });
+                continue;
+            }
+
+            var item = metadata[index];
+            tracks.Add(new YouTubeCatalogTrack(
+                "deezer",
+                item.ExternalId,
+                item.Title,
+                item.Artist,
+                albumTitle,
+                item.DurationSeconds,
+                albumArtworkUrl ?? string.Empty,
+                string.Empty,
+                item.TrackNumber));
+        }
+
+        var complete = tracks.Count >= expectedTracks
+            && tracks.All(track => string.Equals(track.Provider, "youtube", StringComparison.OrdinalIgnoreCase));
+        return new AlbumTracklistResponse(complete ? "loaded" : "partial", expectedTracks, tracks);
+    }
+
+    private void LogAlbumTracklistResolutionUnavailable(int firstTrackIndex, int trackCount, int expectedTracks, string reason, TimeSpan retryAfter)
+    {
+        for (var index = 0; index < trackCount; index++)
+        {
+            _logger?.LogInformation("Perf.AlbumTrackCandidateResolution correlation_id={CorrelationId} provider=deezer track_index={TrackIndex} outcome=unresolved_rate_limited queries=0 raw_results=0 filtered_candidates=0 evaluated_candidates=0 rejected_title=0 rejected_artist=0 rejected_duration=0 rejected_variant=0 searches_without_results=0 search_exceptions=0 deduplicated=0",
+                PerformanceCorrelation.CurrentId, firstTrackIndex + index + 1);
+        }
+        _logger?.LogInformation("Perf.AlbumTrackResolution correlation_id={CorrelationId} provider=deezer outcome=partial reason={Reason} tracks={TrackCount} expected={ExpectedTracks} queries=0 raw_results=0 filtered_candidates=0 evaluated_candidates=0 searches_without_results=0 search_exceptions=0 rate_limited_tracks={RateLimitedTracks} retry_after_seconds={RetryAfterSeconds:F0}",
+            PerformanceCorrelation.CurrentId, reason, trackCount, expectedTracks, trackCount, retryAfter.TotalSeconds);
     }
 
     internal static async Task<IReadOnlyList<TOutput>> ResolveInBatchesAsync<TInput, TOutput>(

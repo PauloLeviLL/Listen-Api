@@ -161,7 +161,7 @@ public static partial class PlaybackResolutionEndpoints
         string externalId,
         string? streamUrl)
     {
-        if (string.Equals(provider, "local", StringComparison.OrdinalIgnoreCase))
+        if (!string.Equals(provider, "youtube", StringComparison.OrdinalIgnoreCase))
         {
             return null;
         }
