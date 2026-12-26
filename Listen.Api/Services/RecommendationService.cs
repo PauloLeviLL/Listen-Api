@@ -725,7 +725,9 @@ public sealed class RecommendationService(
     /// </summary>
     public IReadOnlyList<TrackRadioDiscoveryCandidate> RankTrackRadioCandidates(
         YouTubeCatalogTrack seed,
-        IEnumerable<TrackRadioDiscoveryCandidate> candidates)
+        IEnumerable<TrackRadioDiscoveryCandidate> candidates,
+        IReadOnlyList<UserTrackSignal>? userSignals = null,
+        IReadOnlySet<string>? playlistTrackKeys = null)
     {
         var seedKey = YouTubeProvider.BuildCanonicalTrackKey(seed.Artist, seed.Title);
         var inputCandidates = candidates.ToArray();
@@ -735,9 +737,53 @@ public sealed class RecommendationService(
                 && !string.IsNullOrWhiteSpace(candidate.Track.Title)
                 && YouTubeProvider.BuildCanonicalTrackKey(candidate.Track.Artist, candidate.Track.Title) != seedKey)
             .ToArray();
+
+        var artistAffinity = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
+        var trackAffinity = new Dictionary<string, (double Score, bool MostlySkippedEarly)>(StringComparer.OrdinalIgnoreCase);
+        if (userSignals is { Count: > 0 })
+        {
+            foreach (var signal in userSignals)
+            {
+                var listens = Math.Max(signal.PlayCount, signal.CompletedCount + signal.EarlySkipCount);
+                var skipRate = listens > 0 ? (double)signal.EarlySkipCount / listens : 0.0;
+                var mostlySkipped = !signal.IsLiked && skipRate >= 0.65 && signal.CompletedCount == 0;
+                var score = Math.Min(signal.CompletedCount, 10) * 1.2
+                    + Math.Min(signal.PlayCount, 10) * 0.5
+                    + Math.Min(signal.PlaylistAddCount, 5) * 1.0
+                    + (signal.IsLiked ? 4.0 : 0.0)
+                    - Math.Min(signal.EarlySkipCount, 10) * 2.0;
+
+                var artistKey = YouTubeProvider.BuildCanonicalTrackKey(signal.Artist, string.Empty);
+                if (!string.IsNullOrWhiteSpace(artistKey))
+                    artistAffinity[artistKey] = artistAffinity.TryGetValue(artistKey, out var cur) ? cur + score * 0.4 : score * 0.4;
+
+                var trackKey = YouTubeProvider.BuildCanonicalTrackKey(signal.Artist, signal.Title);
+                if (!string.IsNullOrWhiteSpace(trackKey))
+                    trackAffinity[trackKey] = (score, mostlySkipped);
+            }
+        }
+
+        var ordered = validCandidates
+            .Select((candidate, index) =>
+            {
+                var trackKey = YouTubeProvider.BuildCanonicalTrackKey(candidate.Track.Artist, candidate.Track.Title);
+                var artistKey = YouTubeProvider.BuildCanonicalTrackKey(candidate.Track.Artist, string.Empty);
+                var hasSignal = trackAffinity.TryGetValue(trackKey, out var sig);
+                var isSkippedTrack = hasSignal && sig.MostlySkippedEarly;
+                var personalScore = (hasSignal ? sig.Score : 0.0)
+                    + (artistAffinity.TryGetValue(artistKey, out var aScore) ? Math.Clamp(aScore, -4.0, 6.0) : 0.0)
+                    + (playlistTrackKeys is not null && playlistTrackKeys.Contains(trackKey) ? 1.5 : 0.0);
+                return (candidate, index, isSkippedTrack, personalScore);
+            })
+            .Where(item => !item.isSkippedTrack)
+            .OrderByDescending(item => item.candidate.Source)
+            .ThenByDescending(item => item.personalScore)
+            .ThenBy(item => item.index)
+            .Select(item => item.candidate);
+
         var artistCounts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
         var result = new List<TrackRadioDiscoveryCandidate>();
-        foreach (var candidate in validCandidates.OrderByDescending(candidate => candidate.Source))
+        foreach (var candidate in ordered)
         {
             var artistKey = YouTubeProvider.BuildCanonicalTrackKey(candidate.Track.Artist, string.Empty);
             artistCounts.TryGetValue(artistKey, out var count);

@@ -22,7 +22,8 @@ public sealed class ListenBrainzTrackRadioDiscovery(
     IYouTubeProvider youtube,
     TrackRadioDiscoverySessionStore sessions,
     IOptions<ListenBrainzOptions> options,
-    ILogger<ListenBrainzTrackRadioDiscovery> logger) : IListenBrainzTrackRadioSource
+    ILogger<ListenBrainzTrackRadioDiscovery> logger,
+    ITrackRadioCatalogLookup? catalogLookup = null) : IListenBrainzTrackRadioSource
 {
     public Task<ListenBrainzTrackRadioSourceResult> DiscoverAsync(
         string? seedArtistMbid,
@@ -108,6 +109,8 @@ public sealed class ListenBrainzTrackRadioDiscovery(
             }
             var diagnostics = new DiscoveryDiagnostics(rawCandidates.Count, rawCandidates.Count, rawCandidates.Count, batch.Length);
             var temporarilyUnavailable = false;
+            var youtubeRateLimited = false;
+            var deferredBeforeBreak = false;
             string? temporaryReason = null;
             TimeSpan? retryAfter = null;
 
@@ -117,7 +120,8 @@ public sealed class ListenBrainzTrackRadioDiscovery(
                 var candidate = batch[index];
                 if (state.ProcessedRecordingMbids.Contains(candidate.RecordingMbid!))
                 {
-                    state.NextCandidateIndex = start + index + 1;
+                    if (!deferredBeforeBreak)
+                        state.NextCandidateIndex = start + index + 1;
                     continue;
                 }
                 if (!metadata.TryGetValue(candidate.RecordingMbid!, out var details)
@@ -126,14 +130,16 @@ public sealed class ListenBrainzTrackRadioDiscovery(
                 {
                     diagnostics.MetadataRejected++;
                     MarkProcessed(state, candidate);
-                    state.NextCandidateIndex = start + index + 1;
+                    if (!deferredBeforeBreak)
+                        state.NextCandidateIndex = start + index + 1;
                     continue;
                 }
                 if (credits.Any(a => string.Equals(a.ArtistMbid, seed, StringComparison.OrdinalIgnoreCase)))
                 {
                     diagnostics.SeedRecordingRejected++;
                     MarkProcessed(state, candidate);
-                    state.NextCandidateIndex = start + index + 1;
+                    if (!deferredBeforeBreak)
+                        state.NextCandidateIndex = start + index + 1;
                     continue;
                 }
                 var relatedCredit = credits.FirstOrDefault(a =>
@@ -142,7 +148,8 @@ public sealed class ListenBrainzTrackRadioDiscovery(
                 {
                     diagnostics.RelatedArtistRejected++;
                     MarkProcessed(state, candidate);
-                    state.NextCandidateIndex = start + index + 1;
+                    if (!deferredBeforeBreak)
+                        state.NextCandidateIndex = start + index + 1;
                     continue;
                 }
 
@@ -151,61 +158,99 @@ public sealed class ListenBrainzTrackRadioDiscovery(
                 {
                     diagnostics.EquivalentSearchSuppressed++;
                     MarkProcessed(state, candidate);
-                    state.NextCandidateIndex = start + index + 1;
+                    if (!deferredBeforeBreak)
+                        state.NextCandidateIndex = start + index + 1;
                     continue;
                 }
 
-                IReadOnlyList<YouTubeCatalogTrack> matches;
-                try
-                {
-                    matches = await youtube.SearchAsync($"{relatedCredit.Name} {details.Recording.Name}", baseUrl,
-                        limit: 8, officialOnly: true, cancellationToken);
-                }
-                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
-                catch (YoutubeExplode.Exceptions.RequestLimitExceededException ex)
-                {
-                    temporarilyUnavailable = true;
-                    temporaryReason = "youtube-rate-limited";
-                    logger.LogWarning(ex, "TrackRadio YouTube candidate search was rate limited; remaining candidates were deferred. sessionId={SessionId}", sessionId);
-                    break;
-                }
-                catch (YouTubeTemporarilyUnavailableException ex)
-                {
-                    temporarilyUnavailable = true;
-                    temporaryReason = "youtube-rate-limited";
-                    retryAfter = ex.RetryAfter;
-                    logger.LogWarning(ex, "TrackRadio YouTube candidate search was temporarily unavailable; remaining candidates were deferred. sessionId={SessionId}", sessionId);
-                    break;
-                }
-                catch (YouTubeRateLimitCircuitOpenException ex)
-                {
-                    temporarilyUnavailable = true;
-                    temporaryReason = "youtube-rate-limited";
-                    retryAfter = ex.RetryAfter;
-                    logger.LogWarning(ex, "TrackRadio YouTube candidate search was deferred by the provider rate-limit circuit. sessionId={SessionId}", sessionId);
-                    break;
-                }
-                catch (Exception ex)
-                {
-                    diagnostics.YouTubeSearchFailed++;
-                    temporarilyUnavailable = true;
-                    logger.LogWarning(ex, "TrackRadio YouTube candidate search failed temporarily; remaining candidates were deferred. sessionId={SessionId}", sessionId);
-                    break;
-                }
+                YouTubeCatalogTrack? exact = catalogLookup is not null
+                    ? await catalogLookup.FindPlayableMatchAsync(
+                        relatedCredit.Name,
+                        details.Recording.Name,
+                        details.Recording.LengthMilliseconds,
+                        baseUrl,
+                        cancellationToken)
+                    : null;
 
-                state.SearchedTrackKeys.Add(equivalentKey);
-                MarkProcessed(state, candidate);
-                state.NextCandidateIndex = start + index + 1;
-                var exact = matches.FirstOrDefault(track =>
-                    string.Equals(track.Provider, "youtube", StringComparison.OrdinalIgnoreCase)
-                    && MatchesStrictIdentity(track, relatedCredit.Name, details.Recording.Name!)
-                    && !YouTubeProvider.IsOfficialOrVariantNoise(track.Title, track.Artist, track.DurationSeconds, string.Empty)
-                    && (details.Recording.LengthMilliseconds is not > 0
-                        || track.DurationSeconds > 0 && Math.Abs(track.DurationSeconds - details.Recording.LengthMilliseconds.Value / 1000d) <= 12));
-                if (exact is null)
+                if (exact is not null)
                 {
-                    diagnostics.NoStrictYouTubeMatch++;
-                    continue;
+                    state.SearchedTrackKeys.Add(equivalentKey);
+                    MarkProcessed(state, candidate);
+                    if (!deferredBeforeBreak)
+                        state.NextCandidateIndex = start + index + 1;
+                }
+                else
+                {
+                    if (youtubeRateLimited)
+                    {
+                        deferredBeforeBreak = true;
+                        continue;
+                    }
+
+                    IReadOnlyList<YouTubeCatalogTrack> matches;
+                    try
+                    {
+                        matches = await youtube.SearchAsync($"{relatedCredit.Name} {details.Recording.Name}", baseUrl,
+                            limit: 8, officialOnly: true, cancellationToken);
+                    }
+                    catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
+                    catch (YoutubeExplode.Exceptions.RequestLimitExceededException ex)
+                    {
+                        temporarilyUnavailable = true;
+                        youtubeRateLimited = true;
+                        temporaryReason = "youtube-rate-limited";
+                        deferredBeforeBreak = true;
+                        logger.LogWarning(ex, "TrackRadio YouTube candidate search was rate limited; remaining candidates were deferred. sessionId={SessionId}", sessionId);
+                        if (catalogLookup is null) break;
+                        continue;
+                    }
+                    catch (YouTubeTemporarilyUnavailableException ex)
+                    {
+                        temporarilyUnavailable = true;
+                        youtubeRateLimited = true;
+                        temporaryReason = "youtube-rate-limited";
+                        retryAfter = ex.RetryAfter;
+                        deferredBeforeBreak = true;
+                        logger.LogWarning(ex, "TrackRadio YouTube candidate search was temporarily unavailable; remaining candidates were deferred. sessionId={SessionId}", sessionId);
+                        if (catalogLookup is null) break;
+                        continue;
+                    }
+                    catch (YouTubeRateLimitCircuitOpenException ex)
+                    {
+                        temporarilyUnavailable = true;
+                        youtubeRateLimited = true;
+                        temporaryReason = "youtube-rate-limited";
+                        retryAfter = ex.RetryAfter;
+                        deferredBeforeBreak = true;
+                        logger.LogWarning(ex, "TrackRadio YouTube candidate search was deferred by the provider rate-limit circuit. sessionId={SessionId}", sessionId);
+                        if (catalogLookup is null) break;
+                        continue;
+                    }
+                    catch (Exception ex)
+                    {
+                        diagnostics.YouTubeSearchFailed++;
+                        MarkProcessed(state, candidate);
+                        if (!deferredBeforeBreak)
+                            state.NextCandidateIndex = start + index + 1;
+                        logger.LogWarning(ex, "TrackRadio YouTube candidate search failed for recording {RecordingMbid}; continuing with remaining candidates. sessionId={SessionId}", candidate.RecordingMbid, sessionId);
+                        continue;
+                    }
+
+                    state.SearchedTrackKeys.Add(equivalentKey);
+                    MarkProcessed(state, candidate);
+                    if (!deferredBeforeBreak)
+                        state.NextCandidateIndex = start + index + 1;
+                    exact = matches.FirstOrDefault(track =>
+                        string.Equals(track.Provider, "youtube", StringComparison.OrdinalIgnoreCase)
+                        && MatchesStrictIdentity(track, relatedCredit.Name, details.Recording.Name!)
+                        && !YouTubeProvider.IsOfficialOrVariantNoise(track.Title, track.Artist, track.DurationSeconds, string.Empty)
+                        && (details.Recording.LengthMilliseconds is not > 0
+                            || track.DurationSeconds > 0 && Math.Abs(track.DurationSeconds - details.Recording.LengthMilliseconds.Value / 1000d) <= 12));
+                    if (exact is null)
+                    {
+                        diagnostics.NoStrictYouTubeMatch++;
+                        continue;
+                    }
                 }
 
                 var normalizedTrack = exact with { Artist = relatedCredit.Name, Title = details.Recording.Name! };

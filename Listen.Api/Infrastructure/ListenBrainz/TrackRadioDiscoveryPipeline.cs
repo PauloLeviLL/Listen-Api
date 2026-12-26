@@ -7,7 +7,8 @@ namespace Listen.Api.Infrastructure.ListenBrainz;
 public sealed class TrackRadioDiscoveryPipeline(
     IListenBrainzTrackRadioSource listenBrainz,
     IOptions<ListenBrainzOptions> options,
-    ILogger<TrackRadioDiscoveryPipeline> logger)
+    ILogger<TrackRadioDiscoveryPipeline> logger,
+    ITrackRadioCatalogLookup? catalogLookup = null)
 {
     public Task<TrackRadioDiscoveryResult> DiscoverAsync(
         YouTubeCatalogTrack seed,
@@ -97,6 +98,43 @@ public sealed class TrackRadioDiscoveryPipeline(
                 reason = "listenbrainz-temporarily-unavailable";
                 temporarilyUnavailable = true;
                 logger.LogWarning(ex, "TrackRadio ListenBrainz discovery failed; no textual fallback will be used. seedArtistMbid={SeedArtistMbid}", seedArtistMbid);
+            }
+        }
+
+        if (options.Value.TrackRadioEnabled && candidates.Length == 0 && catalogLookup is not null)
+        {
+            try
+            {
+                var fallbackCandidates = await catalogLookup.FindFallbackCandidatesAsync(
+                    userId, seed, seedArtistName, excludedIdentifiers, desired, baseUrl, cancellationToken);
+                if (fallbackCandidates.Count > 0)
+                {
+                    var uniqueFallback = fallbackCandidates
+                        .Where(candidate => TrackRadioProviderReference.HasValidShape(candidate.Track))
+                        .Where(candidate => !IsSeedOrExcluded(
+                            candidate.Track, candidate.RelatedArtistMbid, seedKey, seedArtistMbid, excludedIdentifiers))
+                        .GroupBy(candidate => YouTubeProvider.BuildCanonicalTrackKey(candidate.Track.Artist, candidate.Track.Title), StringComparer.OrdinalIgnoreCase)
+                        .Select(group => group.First())
+                        .ToArray();
+                    var fallbackArtistCounts = new Dictionary<string, int>(StringComparer.Ordinal);
+                    candidates = uniqueFallback.Where(candidate =>
+                    {
+                        var artist = NormalizeArtist(candidate.Track.Artist);
+                        fallbackArtistCounts.TryGetValue(artist, out var count);
+                        if (count >= 2) return false;
+                        fallbackArtistCounts[artist] = count + 1;
+                        return true;
+                    }).ToArray();
+                    if (candidates.Length > 0)
+                    {
+                        reason = candidates[0].DiscoverySource ?? "catalog-fallback";
+                    }
+                }
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
+            catch (Exception ex)
+            {
+                logger.LogWarning(ex, "TrackRadio catalog fallback failed. seedArtist={SeedArtist}", seedArtistName);
             }
         }
 

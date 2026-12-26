@@ -38,7 +38,8 @@ public sealed record ListenBrainzResolvedTrackCandidate(
 
 public enum TrackRadioCandidateSource
 {
-    ListenBrainz = 0
+    CatalogFallback = 0,
+    ListenBrainz = 1
 }
 
 public sealed record TrackRadioDiscoveryCandidate(

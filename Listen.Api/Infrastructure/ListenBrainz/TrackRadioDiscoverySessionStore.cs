@@ -67,8 +67,27 @@ public sealed class TrackRadioDiscoverySessionStore(TimeProvider timeProvider)
             root.ExpiresAt = now + SessionLifetime;
             var seedAllowed = string.Equals(seedArtistMbid, root.RootSeedArtistMbid, StringComparison.OrdinalIgnoreCase)
                 || root.RelatedArtistMbids.Contains(seedArtistMbid);
-            return new TrackRadioSessionSeedScope(seedAllowed, root.RootSeedArtistMbid,
-                root.RelatedArtistMbids, null, seedAllowed ? null : "seed-outside-root-neighborhood");
+            if (!seedAllowed)
+            {
+                return new TrackRadioSessionSeedScope(false, root.RootSeedArtistMbid,
+                    root.RelatedArtistMbids, null, "seed-outside-root-neighborhood");
+            }
+
+            IReadOnlyList<ListenBrainzRadioCandidate>? expandedCandidates = null;
+            if (!string.Equals(seedArtistMbid, root.RootSeedArtistMbid, StringComparison.OrdinalIgnoreCase))
+            {
+                expandedCandidates = await loadRootCandidates();
+                foreach (var relatedMbid in expandedCandidates
+                    .Select(c => c.SimilarArtistMbid)
+                    .OfType<string>()
+                    .Where(mbid => Guid.TryParse(mbid, out _) && !string.Equals(mbid, seedArtistMbid, StringComparison.OrdinalIgnoreCase)))
+                {
+                    root.RelatedArtistMbids.Add(relatedMbid);
+                }
+            }
+
+            return new TrackRadioSessionSeedScope(true, root.RootSeedArtistMbid,
+                root.RelatedArtistMbids, expandedCandidates);
         }
         finally
         {

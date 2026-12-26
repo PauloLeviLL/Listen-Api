@@ -101,6 +101,7 @@ builder.Services.AddHttpClient<ListenBrainzClient>((services, client) =>
     .ConfigurePrimaryHttpMessageHandler(CreatePooledHandler)
     .AddHttpMessageHandler<ExternalHttpMetricsHandler>();
 builder.Services.AddTransient<IListenBrainzClient>(sp => sp.GetRequiredService<ListenBrainzClient>());
+builder.Services.AddScoped<ITrackRadioCatalogLookup, EfTrackRadioCatalogLookup>();
 builder.Services.AddScoped<ListenBrainzTrackRadioDiscovery>();
 builder.Services.AddScoped<IListenBrainzTrackRadioSource>(sp => sp.GetRequiredService<ListenBrainzTrackRadioDiscovery>());
 builder.Services.AddSingleton<TrackRadioDiscoverySessionStore>();

@@ -85,6 +85,61 @@ public class PlaybackResolutionEndpointsTests
         Assert.True(IsNull(body, "downloadReason", "DownloadReason"));
     }
 
+    [Theory]
+    [InlineData("https://attacker.example/audio.mp3")]
+    [InlineData("https://listen.example/api/catalog/stream/dQw4w9WgXcQ")]
+    public async Task Resolve_ClientProvidedStreamUrlIsNeverClassifiedAsLicensed(string streamUrl)
+    {
+        var (status, body) = await ExecuteAsync(
+            PlaybackResolutionEndpoints.ResolvePlayback(Request("deezer", "12345678901", streamUrl)));
+
+        Assert.Equal(StatusCodes.Status200OK, status);
+        Assert.False(GetBool(body, "available", "Available"));
+        Assert.Equal("UNAVAILABLE", GetString(body, "modality", "Modality"));
+        Assert.True(IsNull(body, "streamUrl", "StreamUrl"));
+        Assert.Equal("Nenhuma fonte reproduzível autorizada ou vídeo incorporado disponível para esta faixa.",
+            GetString(body, "reason", "Reason"));
+    }
+
+    [Fact]
+    public async Task Resolve_ValidYouTubeIdentityRemainsEmbedWhenCatalogProxyUrlIsSent()
+    {
+        var (status, body) = await ExecuteAsync(
+            PlaybackResolutionEndpoints.ResolvePlayback(
+                Request("youtube", "dQw4w9WgXcQ", "https://listen.example/api/catalog/stream/dQw4w9WgXcQ")));
+
+        Assert.Equal(StatusCodes.Status200OK, status);
+        Assert.True(GetBool(body, "available", "Available"));
+        Assert.Equal("YOUTUBE EMBED", GetString(body, "modality", "Modality"));
+        Assert.Equal("dQw4w9WgXcQ", GetString(body, "embedVideoId", "EmbedVideoId"));
+        Assert.True(IsNull(body, "streamUrl", "StreamUrl"));
+    }
+
+    [Fact]
+    public async Task Resolve_StreamUrlCannotSupplyIdentityForYouTubeEmbed()
+    {
+        var (status, body) = await ExecuteAsync(
+            PlaybackResolutionEndpoints.ResolvePlayback(
+                Request("youtube", "not-a-video-id", "https://youtube.com/watch?v=dQw4w9WgXcQ")));
+
+        Assert.Equal(StatusCodes.Status200OK, status);
+        Assert.False(GetBool(body, "available", "Available"));
+        Assert.Equal("UNAVAILABLE", GetString(body, "modality", "Modality"));
+        Assert.True(IsNull(body, "embedVideoId", "EmbedVideoId"));
+    }
+
+    [Fact]
+    public async Task Availability_StreamUrlCannotSupplyIdentityOrAvailability()
+    {
+        var (status, body) = await ExecuteAsync(
+            PlaybackResolutionEndpoints.CheckAvailability(
+                Request("deezer", "12345678901", "https://youtube.com/watch?v=dQw4w9WgXcQ")));
+
+        Assert.Equal(StatusCodes.Status200OK, status);
+        Assert.False(GetBool(body, "available", "Available"));
+        Assert.Equal("UNAVAILABLE", GetString(body, "modality", "Modality"));
+    }
+
     [Fact]
     public async Task Resolve_DeezerCatalogIdIsNotMisidentifiedAsYouTubeVideoId()
     {

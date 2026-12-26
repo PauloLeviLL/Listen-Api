@@ -32,40 +32,15 @@ public static partial class PlaybackResolutionEndpoints
 
         if (string.IsNullOrWhiteSpace(externalId))
         {
-            return Results.Ok(new PlaybackResolutionDto(
-                Provider: provider,
-                ExternalId: externalId,
-                Available: false,
-                Modality: "UNAVAILABLE",
-                StreamUrl: null,
-                EmbedVideoId: null,
-                ExpiresAtUtc: null,
-                Reason: "Identificador da faixa ausente.",
-                DownloadAvailable: false,
-                DownloadReason: "Identificador da faixa ausente."
-            ));
+            return Results.Ok(UnavailableResolution(
+                provider,
+                externalId,
+                "Identificador da faixa ausente."));
         }
 
-        // 1. Verifica se há uma streamUrl direta e válida (que não seja o redirect quebrado de /api/catalog/stream/)
-        var directStream = NormalizeDirectLicensedStreamUrl(request.StreamUrl);
-        if (!string.IsNullOrEmpty(directStream))
-        {
-            return Results.Ok(new PlaybackResolutionDto(
-                Provider: provider,
-                ExternalId: externalId,
-                Available: true,
-                Modality: "LICENSED STREAM",
-                StreamUrl: directStream,
-                EmbedVideoId: null,
-                ExpiresAtUtc: null,
-                Reason: null,
-                DownloadAvailable: true,
-                DownloadReason: null
-            ));
-        }
-
-        // 2. Verifica se a faixa pode ser reproduzida via YouTube Embed oficial
-        var videoId = ExtractYouTubeVideoId(provider, externalId, request.StreamUrl);
+        // StreamUrl é legado e vem do cliente; não comprova autorização nem identidade.
+        // A API não possui uma fonte licenciada integrada para resolver uma stream direta.
+        var videoId = ExtractYouTubeVideoId(provider, externalId);
         if (!string.IsNullOrEmpty(videoId))
         {
             return Results.Ok(new PlaybackResolutionDto(
@@ -82,8 +57,16 @@ public static partial class PlaybackResolutionEndpoints
             ));
         }
 
-        // 3. Sem stream autorizado nem vídeo incorporado válido
-        return Results.Ok(new PlaybackResolutionDto(
+        return Results.Ok(UnavailableResolution(
+            provider,
+            externalId,
+            "Nenhuma fonte reproduzível autorizada ou vídeo incorporado disponível para esta faixa."));
+    }
+
+    private static PlaybackResolutionDto UnavailableResolution(
+        string provider,
+        string externalId,
+        string reason) => new(
             Provider: provider,
             ExternalId: externalId,
             Available: false,
@@ -91,18 +74,16 @@ public static partial class PlaybackResolutionEndpoints
             StreamUrl: null,
             EmbedVideoId: null,
             ExpiresAtUtc: null,
-            Reason: "Nenhuma fonte reproduzível autorizada ou vídeo incorporado disponível para esta faixa.",
+            Reason: reason,
             DownloadAvailable: false,
-            DownloadReason: "Nenhuma fonte reproduzível autorizada ou vídeo incorporado disponível para esta faixa."
-        ));
-    }
+            DownloadReason: reason);
 
     internal static IResult CheckAvailability(PlaybackResolveRequest request)
     {
         var provider = (request.Provider ?? string.Empty).Trim();
         var externalId = (request.ExternalId ?? string.Empty).Trim();
 
-        var videoId = ExtractYouTubeVideoId(provider, externalId, request.StreamUrl);
+        var videoId = ExtractYouTubeVideoId(provider, externalId);
         if (!string.IsNullOrEmpty(videoId))
         {
             return Results.Ok(new TrackAvailabilityDto(
@@ -129,44 +110,16 @@ public static partial class PlaybackResolutionEndpoints
         ));
     }
 
-    private static string? NormalizeDirectLicensedStreamUrl(string? rawUrl)
-    {
-        if (string.IsNullOrWhiteSpace(rawUrl))
-        {
-            return null;
-        }
-
-        var trimmed = rawUrl.Trim();
-        if (!Uri.TryCreate(trimmed, UriKind.Absolute, out var uri))
-        {
-            return null;
-        }
-
-        if (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps)
-        {
-            return null;
-        }
-
-        // Ignora URLs internas que apenas redirecionam para o stream bloqueado/instável do YouTube
-        if (uri.AbsolutePath.Contains("/api/catalog/stream/", StringComparison.OrdinalIgnoreCase))
-        {
-            return null;
-        }
-
-        return uri.ToString();
-    }
-
     private static string? ExtractYouTubeVideoId(
         string provider,
-        string externalId,
-        string? streamUrl)
+        string externalId)
     {
         if (!string.Equals(provider, "youtube", StringComparison.OrdinalIgnoreCase))
         {
             return null;
         }
 
-        var candidates = new[] { externalId, streamUrl ?? string.Empty };
+        var candidates = new[] { externalId };
 
         foreach (var raw in candidates)
         {
