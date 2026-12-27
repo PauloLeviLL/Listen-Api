@@ -39,6 +39,309 @@ public sealed class CatalogRepositoryServiceTests
     }
 
     [Fact]
+    public async Task PersistsCanonicalSearchNormalizedNameWithoutChangingLegacyNormalizedName()
+    {
+        await using var db = NewDb();
+        var service = new CatalogRepositoryService(db);
+
+        await service.PersistRankedCandidatesAsync(
+        [
+            Candidate("Halo", "  Beyoncé  ", "Album One", "video000021"),
+            Candidate("Highway to Hell", "AC/DC", "Album Two", "video000022")
+        ]);
+
+        var artists = await db.CatalogArtists.ToListAsync();
+        var beyonce = Assert.Single(artists, artist => artist.Name == "Beyoncé");
+        Assert.Equal("beyoncé", beyonce.NormalizedName);
+        Assert.Equal("beyonce", beyonce.SearchNormalizedName);
+
+        var acdc = Assert.Single(artists, artist => artist.Name == "AC/DC");
+        Assert.Equal("ac/dc", acdc.NormalizedName);
+        Assert.Equal("ac dc", acdc.SearchNormalizedName);
+
+        var found = await service.SearchCatalogArtistsAsync("BEYONCE");
+        Assert.Equal($"catalog-artist-{beyonce.Id:N}", Assert.Single(found).Id);
+    }
+
+    [Fact]
+    public async Task PersistCorrectsStaleSearchNormalizedNameWithoutChangingLegacyNormalizedName()
+    {
+        await using var db = NewDb();
+        var beyonce = new CatalogArtist
+        {
+            Name = "Beyoncé",
+            NormalizedName = "beyoncé",
+            SearchNormalizedName = "beyonce wrong"
+        };
+        var acdc = new CatalogArtist
+        {
+            Name = "AC/DC",
+            NormalizedName = "ac/dc",
+            SearchNormalizedName = string.Empty
+        };
+        db.CatalogArtists.AddRange(beyonce, acdc);
+        await db.SaveChangesAsync();
+        var service = new CatalogRepositoryService(db);
+
+        await service.PersistRankedCandidatesAsync(
+        [
+            Candidate("Halo", "Beyoncé", "Album One", "video000031"),
+            Candidate("Highway to Hell", "AC/DC", "Album Two", "video000032")
+        ]);
+
+        Assert.Equal(2, await db.CatalogArtists.CountAsync());
+        var reloadedBeyonce = await db.CatalogArtists.AsNoTracking().SingleAsync(artist => artist.Id == beyonce.Id);
+        Assert.Equal("beyonce", reloadedBeyonce.SearchNormalizedName);
+        Assert.Equal("beyoncé", reloadedBeyonce.NormalizedName);
+        var reloadedAcdc = await db.CatalogArtists.AsNoTracking().SingleAsync(artist => artist.Id == acdc.Id);
+        Assert.Equal("ac dc", reloadedAcdc.SearchNormalizedName);
+        Assert.Equal("ac/dc", reloadedAcdc.NormalizedName);
+    }
+
+    [Fact]
+    public async Task PersistReusesLegacyCanonicalTrackForSameNonLatinIdentity()
+    {
+        await using var db = NewDb();
+        var artist = new CatalogArtist
+        {
+            Name = "Кино",
+            NormalizedName = "кино",
+            SearchNormalizedName = "кино"
+        };
+        var legacyKey = YouTubeProvider.BuildLegacyCanonicalTrackKey("Кино", "Песня");
+        Assert.Equal("::", legacyKey);
+        var legacyTrack = new CatalogTrackItem
+        {
+            Artist = artist,
+            Title = "Песня",
+            CanonicalKey = legacyKey,
+            DurationSeconds = 200
+        };
+        db.CatalogArtists.Add(artist);
+        db.CatalogTrackItems.Add(legacyTrack);
+        await db.SaveChangesAsync();
+        var legacyTrackId = legacyTrack.Id;
+
+        var service = new CatalogRepositoryService(db);
+        var candidate = Candidate("Песня", "Кино", "Альбом", "videoLegacy01");
+        Assert.Equal("кино::песня", candidate.CanonicalKey);
+        await service.PersistRankedCandidatesAsync([candidate]);
+
+        var track = Assert.Single(await db.CatalogTrackItems.Include(item => item.Artist).AsNoTracking().ToListAsync());
+        Assert.Equal(legacyTrackId, track.Id);
+        Assert.Equal(legacyKey, track.CanonicalKey);
+        Assert.Equal("Кино", track.Artist.Name);
+        var source = await db.CatalogTrackSources.AsNoTracking().SingleAsync();
+        Assert.Equal(legacyTrackId, source.TrackId);
+        Assert.Equal("videoLegacy01", source.ProviderTrackId);
+    }
+
+    [Fact]
+    public async Task PersistReusesLegacyTrackWhenCandidateCarriesLegacyKey()
+    {
+        await using var db = NewDb();
+        var artist = new CatalogArtist
+        {
+            Name = "Кино",
+            NormalizedName = "кино",
+            SearchNormalizedName = "кино"
+        };
+        var legacyTrack = new CatalogTrackItem
+        {
+            Artist = artist,
+            Title = "Песня",
+            CanonicalKey = "::",
+            DurationSeconds = 200
+        };
+        db.CatalogArtists.Add(artist);
+        db.CatalogTrackItems.Add(legacyTrack);
+        await db.SaveChangesAsync();
+        var legacyTrackId = legacyTrack.Id;
+
+        var service = new CatalogRepositoryService(db);
+        var candidate = Candidate("Песня", "Кино", "Альбом", "videoLegacy02") with
+        {
+            CanonicalKey = "::"
+        };
+        await service.PersistRankedCandidatesAsync([candidate]);
+
+        var track = Assert.Single(await db.CatalogTrackItems.AsNoTracking().ToListAsync());
+        Assert.Equal(legacyTrackId, track.Id);
+        Assert.Equal("::", track.CanonicalKey);
+        var source = await db.CatalogTrackSources.AsNoTracking().SingleAsync();
+        Assert.Equal(legacyTrackId, source.TrackId);
+    }
+
+    [Fact]
+    public async Task PersistDoesNotAttachLegacyRequestedCandidateToCollidingTrackOfDifferentArtist()
+    {
+        await using var db = NewDb();
+        var kino = new CatalogArtist
+        {
+            Name = "Кино",
+            NormalizedName = "кино",
+            SearchNormalizedName = "кино"
+        };
+        var legacyTrack = new CatalogTrackItem
+        {
+            Artist = kino,
+            Title = "Песня",
+            CanonicalKey = "::",
+            DurationSeconds = 200
+        };
+        db.CatalogArtists.Add(kino);
+        db.CatalogTrackItems.Add(legacyTrack);
+        await db.SaveChangesAsync();
+        var legacyTrackId = legacyTrack.Id;
+
+        var service = new CatalogRepositoryService(db);
+        var collidingCandidate = Candidate("Владивосток", "Мумий Тролль", "Альбом", "videoMumiy02") with
+        {
+            CanonicalKey = "::"
+        };
+        await service.PersistRankedCandidatesAsync([collidingCandidate]);
+
+        var tracks = await db.CatalogTrackItems
+            .Include(track => track.Artist)
+            .AsNoTracking()
+            .ToListAsync();
+        Assert.Equal(2, tracks.Count);
+        var preserved = Assert.Single(tracks, track => track.Id == legacyTrackId);
+        Assert.Equal("::", preserved.CanonicalKey);
+        Assert.Equal("Песня", preserved.Title);
+        var created = Assert.Single(tracks, track => track.Id != legacyTrackId);
+        Assert.Equal("мумии тролль::владивосток", created.CanonicalKey);
+        Assert.Equal("Владивосток", created.Title);
+        Assert.Equal("Мумий Тролль", created.Artist.Name);
+        var source = await db.CatalogTrackSources.AsNoTracking().SingleAsync();
+        Assert.Equal(created.Id, source.TrackId);
+    }
+
+    [Fact]
+    public async Task PersistDoesNotDuplicateTrackWhenBatchContainsCurrentAndLegacyRepresentations()
+    {
+        await using var db = NewDb();
+        var artist = new CatalogArtist
+        {
+            Name = "Кино",
+            NormalizedName = "кино",
+            SearchNormalizedName = "кино"
+        };
+        var legacyTrack = new CatalogTrackItem
+        {
+            Artist = artist,
+            Title = "Песня",
+            CanonicalKey = "::",
+            DurationSeconds = 200
+        };
+        db.CatalogArtists.Add(artist);
+        db.CatalogTrackItems.Add(legacyTrack);
+        await db.SaveChangesAsync();
+        var legacyTrackId = legacyTrack.Id;
+
+        var service = new CatalogRepositoryService(db);
+        var currentCandidate = Candidate("Песня", "Кино", "Альбом", "videoDual01");
+        var legacyCandidate = Candidate("Песня", "Кино", "Альбом", "videoDual02") with
+        {
+            CanonicalKey = "::"
+        };
+        await service.PersistRankedCandidatesAsync([currentCandidate, legacyCandidate]);
+
+        var track = Assert.Single(await db.CatalogTrackItems.AsNoTracking().ToListAsync());
+        Assert.Equal(legacyTrackId, track.Id);
+        Assert.Equal("::", track.CanonicalKey);
+        var sources = await db.CatalogTrackSources.AsNoTracking().ToListAsync();
+        Assert.Equal(2, sources.Count);
+        Assert.All(sources, source => Assert.Equal(legacyTrackId, source.TrackId));
+    }
+
+    [Fact]
+    public async Task PersistDoesNotAttachDifferentNonLatinTrackToCollidingLegacyKey()
+    {
+        await using var db = NewDb();
+        var kino = new CatalogArtist
+        {
+            Name = "Кино",
+            NormalizedName = "кино",
+            SearchNormalizedName = "кино"
+        };
+        var legacyTrack = new CatalogTrackItem
+        {
+            Artist = kino,
+            Title = "Песня",
+            CanonicalKey = "::",
+            DurationSeconds = 200
+        };
+        db.CatalogArtists.Add(kino);
+        db.CatalogTrackItems.Add(legacyTrack);
+        await db.SaveChangesAsync();
+        var legacyTrackId = legacyTrack.Id;
+
+        var service = new CatalogRepositoryService(db);
+        var candidate = Candidate("Владивосток", "Мумий Тролль", "Альбом", "videoMumiy01");
+        Assert.Equal("::", YouTubeProvider.BuildLegacyCanonicalTrackKey("Мумий Тролль", "Владивосток"));
+        Assert.Equal("мумии тролль::владивосток", candidate.CanonicalKey);
+        await service.PersistRankedCandidatesAsync([candidate]);
+
+        var tracks = await db.CatalogTrackItems
+            .Include(track => track.Artist)
+            .AsNoTracking()
+            .ToListAsync();
+        Assert.Equal(2, tracks.Count);
+        var preserved = Assert.Single(tracks, track => track.Id == legacyTrackId);
+        Assert.Equal("::", preserved.CanonicalKey);
+        Assert.Equal("Песня", preserved.Title);
+        var created = Assert.Single(tracks, track => track.Id != legacyTrackId);
+        Assert.Equal("мумии тролль::владивосток", created.CanonicalKey);
+        Assert.Equal("Владивосток", created.Title);
+        Assert.Equal("Мумий Тролль", created.Artist.Name);
+        var source = await db.CatalogTrackSources.AsNoTracking().SingleAsync();
+        Assert.Equal(created.Id, source.TrackId);
+    }
+
+    [Fact]
+    public async Task PersistPrefersExistingCurrentKeyRepresentationOverLegacyRow()
+    {
+        await using var db = NewDb();
+        var artist = new CatalogArtist
+        {
+            Name = "Кино",
+            NormalizedName = "кино",
+            SearchNormalizedName = "кино"
+        };
+        var legacyTrack = new CatalogTrackItem
+        {
+            Artist = artist,
+            Title = "Песня",
+            CanonicalKey = "::",
+            DurationSeconds = 190
+        };
+        var currentTrack = new CatalogTrackItem
+        {
+            Artist = artist,
+            Title = "Песня",
+            CanonicalKey = "кино::песня",
+            DurationSeconds = 205
+        };
+        db.CatalogArtists.Add(artist);
+        db.CatalogTrackItems.AddRange(legacyTrack, currentTrack);
+        await db.SaveChangesAsync();
+        var legacyId = legacyTrack.Id;
+        var currentId = currentTrack.Id;
+
+        var service = new CatalogRepositoryService(db);
+        await service.PersistRankedCandidatesAsync([Candidate("Песня", "Кино", "Альбом", "videoDual01")]);
+
+        var tracks = await db.CatalogTrackItems.AsNoTracking().ToListAsync();
+        Assert.Equal(2, tracks.Count);
+        Assert.Equal("::", Assert.Single(tracks, track => track.Id == legacyId).CanonicalKey);
+        var current = Assert.Single(tracks, track => track.Id == currentId);
+        Assert.Equal("кино::песня", current.CanonicalKey);
+        var source = await db.CatalogTrackSources.AsNoTracking().SingleAsync();
+        Assert.Equal(currentId, source.TrackId);
+    }
+
+    [Fact]
     public async Task PersistsDifferentArtistsAndAlbumsInTheSameBatch()
     {
         await using var db = NewDb();

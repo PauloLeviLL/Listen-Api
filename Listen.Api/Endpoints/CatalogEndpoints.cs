@@ -269,18 +269,16 @@ public static class CatalogEndpoints
             {
                 try
                 {
-                    await CatalogArtistSearchFlow.StreamAsync(
+                    await CatalogArtistSearchFlow.StreamProgressiveAsync(
                         trimmed,
                         catalogArtistsTask,
+                        () => deezerArtistsTask,
                         async () =>
                         {
                             var tracksForArtists = await tracksTask;
-                            var trackArtists = ct.IsCancellationRequested
+                            return ct.IsCancellationRequested
                                 ? (IReadOnlyList<ArtistCardDto>)[]
                                 : await youtube.BuildArtistCardsFromTracksAsync(trimmed, tracksForArtists, ct);
-                            var deezerArtists = await deezerArtistsTask;
-                            return CatalogRepositoryService.MergeArtistSearchResults(
-                                trimmed, [], deezerArtists.Concat(trackArtists), limit: 12);
                         },
                         artists => SafeEmitAsync("artists", artists),
                         logger,

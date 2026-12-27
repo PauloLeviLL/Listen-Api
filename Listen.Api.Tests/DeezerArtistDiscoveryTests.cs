@@ -125,4 +125,70 @@ public sealed class DeezerArtistDiscoveryTests
         Assert.Equal("https://img.test/daft.jpg", merged[0].AvatarUrl);
         Assert.Equal("Daft Punk Tribute", merged[1].Name);
     }
+
+    [Fact]
+    public async Task DeezerArtistSearch_CacheUsesCanonicalNormalizationAndSeparatesLimits()
+    {
+        var requests = new List<string>();
+        const string deezerJson = """
+            {
+              "data": [
+                { "id": 77, "name": "Coldplay", "picture_medium": "https://img.test/coldplay.jpg" }
+              ]
+            }
+            """;
+
+        var factory = new StubHttpClientFactory(new StubHttpMessageHandler((request, _) =>
+        {
+            requests.Add(request.RequestUri!.AbsoluteUri);
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(deezerJson, Encoding.UTF8, "application/json")
+            };
+        }));
+
+        using var cache = new MemoryCache(new MemoryCacheOptions());
+        using var provider = new YouTubeProvider(cache, factory);
+
+        Assert.Single(await provider.SearchArtistMetadataAsync("Beyoncé", limit: 8));
+        Assert.Single(await provider.SearchArtistMetadataAsync("  BEYONCE  ", limit: 8));
+        Assert.Single(requests);
+        Assert.Contains("q=Beyonc%C3%A9", requests[0], StringComparison.Ordinal);
+        Assert.Contains("limit=8", requests[0], StringComparison.Ordinal);
+
+        Assert.Single(await provider.SearchArtistMetadataAsync("AC/DC", limit: 8));
+        Assert.Single(await provider.SearchArtistMetadataAsync("ac dc", limit: 8));
+        Assert.Equal(2, requests.Count);
+        Assert.Contains("q=AC%2FDC", requests[1], StringComparison.Ordinal);
+
+        Assert.Single(await provider.SearchArtistMetadataAsync("Beyoncé", limit: 5));
+        Assert.Single(await provider.SearchArtistMetadataAsync("beyonce", limit: 5));
+        Assert.Equal(3, requests.Count);
+        Assert.Contains("limit=5", requests[2], StringComparison.Ordinal);
+
+        await provider.SearchArtistMetadataAsync("Beyoncé", limit: 30);
+        Assert.Equal(4, requests.Count);
+        Assert.Contains("limit=25", requests[3], StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task BuildArtistCardsFromTracks_DoesNotInventArtistWithoutTextualEvidence()
+    {
+        var httpCalls = 0;
+        var factory = new StubHttpClientFactory(new StubHttpMessageHandler((_, _) =>
+        {
+            Interlocked.Increment(ref httpCalls);
+            return new HttpResponseMessage(HttpStatusCode.InternalServerError);
+        }));
+
+        using var cache = new MemoryCache(new MemoryCacheOptions());
+        using var provider = new YouTubeProvider(cache, factory);
+        var track = new YouTubeCatalogTrack(
+            "youtube", "video0001", "Random Song", "Unrelated Band", "Album", 200, string.Empty, string.Empty);
+
+        var cards = await provider.BuildArtistCardsFromTracksAsync("Radiohead", [track]);
+
+        Assert.Empty(cards);
+        Assert.Equal(0, httpCalls);
+    }
 }

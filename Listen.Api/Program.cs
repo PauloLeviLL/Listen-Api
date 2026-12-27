@@ -205,6 +205,7 @@ using (var scope = app.Services.CreateScope())
     var db = scope.ServiceProvider.GetRequiredService<ListenDbContext>();
     await db.Database.MigrateAsync();
     app.Logger.LogInformation("Perf.Startup milestone=database_migration_complete elapsed_ms={ElapsedMs:F1}", startupTimer.Elapsed.TotalMilliseconds);
+    await CatalogArtistSearchNormalizedNameBackfill.RunAsync(db, app.Logger);
 }
 
 app.UseCors();

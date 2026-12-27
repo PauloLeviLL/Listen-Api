@@ -1,6 +1,3 @@
-using System.Globalization;
-using System.Text;
-using System.Text.RegularExpressions;
 using Listen.Api.Contracts;
 using Listen.Api.Domain;
 using Listen.Api.Infrastructure.Persistence;
@@ -17,7 +14,7 @@ public sealed class CatalogRepositoryService(ListenDbContext db)
         int limit = 8,
         CancellationToken ct = default)
     {
-        var normalizedQuery = NormalizeCatalogArtistName(query);
+        var normalizedQuery = ArtistNameNormalizer.NormalizeKey(query);
         if (normalizedQuery.Length < 2 || limit <= 0)
             return [];
 
@@ -27,19 +24,26 @@ public sealed class CatalogRepositoryService(ListenDbContext db)
             .Take(12)
             .ToArray();
         var queryPhrases = BuildQueryPhrases(queryTokens);
+        var fuzzyPrefix = normalizedQuery.Length >= ArtistNameNormalizer.MinimumFuzzyLength
+            ? normalizedQuery[..1]
+            : string.Empty;
+        var candidatePoolLimit = Math.Clamp(limit * 8, 32, 160);
 
         var matches = await db.CatalogArtists
             .AsNoTracking()
-            .Where(artist => artist.NormalizedName == normalizedQuery
-                || artist.NormalizedName.StartsWith(normalizedQuery)
-                || artist.NormalizedName.Contains(normalizedQuery)
-                || queryPhrases.Contains(artist.NormalizedName))
-            .OrderByDescending(artist => artist.NormalizedName == normalizedQuery)
-            .ThenByDescending(artist => artist.NormalizedName.StartsWith(normalizedQuery))
-            .ThenByDescending(artist => artist.NormalizedName.Contains(normalizedQuery))
-            .ThenByDescending(artist => queryPhrases.Contains(artist.NormalizedName))
-            .ThenBy(artist => artist.NormalizedName)
-            .Take(Math.Clamp(limit * 8, 32, 160))
+            .Where(artist => artist.SearchNormalizedName == normalizedQuery
+                || artist.SearchNormalizedName.StartsWith(normalizedQuery)
+                || artist.SearchNormalizedName.Contains(normalizedQuery)
+                || queryPhrases.Contains(artist.SearchNormalizedName)
+                || (fuzzyPrefix != string.Empty && artist.SearchNormalizedName.StartsWith(fuzzyPrefix)))
+            .OrderByDescending(artist => artist.SearchNormalizedName == normalizedQuery)
+            .ThenByDescending(artist => artist.SearchNormalizedName.StartsWith(normalizedQuery))
+            .ThenByDescending(artist => artist.SearchNormalizedName.Contains(normalizedQuery))
+            .ThenByDescending(artist => queryPhrases.Contains(artist.SearchNormalizedName))
+            .ThenByDescending(artist => fuzzyPrefix != string.Empty && artist.SearchNormalizedName.StartsWith(fuzzyPrefix))
+            .ThenBy(artist => artist.SearchNormalizedName)
+            .ThenBy(artist => artist.Id)
+            .Take(candidatePoolLimit)
             .Select(artist => new ArtistCardDto(
                 $"catalog-artist-{artist.Id:N}",
                 artist.Name,
@@ -49,9 +53,10 @@ public sealed class CatalogRepositoryService(ListenDbContext db)
 
         return matches
             .Select(card => (Card: card, Relevance: GetArtistSearchRelevance(card.Name, query)))
-            .Where(item => item.Relevance >= MinimumArtistRelevance)
+            .Where(item => IsAcceptedArtistRelevance(item.Relevance))
             .OrderByDescending(item => item.Relevance)
             .ThenBy(item => item.Card.Name, StringComparer.OrdinalIgnoreCase)
+            .ThenBy(item => item.Card.Id, StringComparer.Ordinal)
             .Take(limit)
             .Select(item => item.Card)
             .ToList();
@@ -66,36 +71,40 @@ public sealed class CatalogRepositoryService(ListenDbContext db)
         if (limit <= 0)
             return [];
 
-        var ranked = localArtists.Select(card => (Card: card, IsLocal: true))
+        var ranked = new List<(ArtistCardDto Card, int Relevance)>();
+        var groups = localArtists.Select(card => (Card: card, IsLocal: true))
             .Concat(externalArtists.Select(card => (Card: card, IsLocal: false)))
             .Select(item => (item.Card, item.IsLocal, Relevance: GetArtistSearchRelevance(item.Card.Name, query)))
-            .Where(item => item.Relevance >= MinimumArtistRelevance)
-            .GroupBy(item => NormalizeComparableArtistName(item.Card.Name), StringComparer.OrdinalIgnoreCase)
-            .Select(group => MergeArtistCards(group.ToList()))
+            .Where(item => IsAcceptedArtistRelevance(item.Relevance))
+            .GroupBy(item => ArtistNameNormalizer.NormalizeKey(item.Card.Name), StringComparer.Ordinal);
+
+        foreach (var group in groups)
+            ranked.AddRange(MergeArtistGroup(group.ToList()));
+
+        return ranked
             .OrderByDescending(item => item.Relevance)
             .ThenBy(item => item.Card.Name, StringComparer.OrdinalIgnoreCase)
+            .ThenBy(item => item.Card.Id, StringComparer.Ordinal)
             .Take(limit)
             .Select(item => item.Card)
             .ToList();
-
-        return ranked;
     }
 
     internal static int GetArtistSearchRelevance(string artistName, string query)
     {
-        var artist = NormalizeComparableArtistName(artistName);
-        var normalizedQuery = NormalizeComparableArtistName(query);
+        var artist = ArtistNameNormalizer.NormalizeKey(artistName);
+        var normalizedQuery = ArtistNameNormalizer.NormalizeKey(query);
         if (artist.Length < 2 || normalizedQuery.Length < 2)
             return 0;
 
         if (artist.Equals(normalizedQuery, StringComparison.Ordinal))
-            return 1000;
+            return ExactArtistRelevance;
         if (artist.StartsWith(normalizedQuery, StringComparison.Ordinal))
-            return 900;
+            return PrefixArtistRelevance;
         if (artist.Contains(normalizedQuery, StringComparison.Ordinal))
-            return 800;
+            return ContainsArtistRelevance;
         if (ContainsPhrase(normalizedQuery, artist))
-            return 750;
+            return PhraseArtistRelevance;
 
         var queryTokens = normalizedQuery.Split(' ', StringSplitOptions.RemoveEmptyEntries)
             .ToHashSet(StringComparer.Ordinal);
@@ -103,12 +112,179 @@ public sealed class CatalogRepositoryService(ListenDbContext db)
             .Where(token => !ArtistNameStopWords.Contains(token))
             .ToArray();
         if (artistTokens.Length > 0 && artistTokens.All(queryTokens.Contains))
-            return 650;
+            return TokensArtistRelevance;
+
+        if (ArtistNameNormalizer.IsFuzzyMatch(artist, normalizedQuery))
+            return FuzzyArtistRelevance;
 
         return 0;
     }
 
-    private const int MinimumArtistRelevance = 650;
+    internal const int ExactArtistRelevance = 1000;
+    internal const int PrefixArtistRelevance = 900;
+    internal const int ContainsArtistRelevance = 800;
+    internal const int PhraseArtistRelevance = 750;
+    internal const int TokensArtistRelevance = 650;
+    internal const int FuzzyArtistRelevance = 500;
+    private const int MinimumArtistRelevance = TokensArtistRelevance;
+
+    private static bool IsAcceptedArtistRelevance(int relevance) =>
+        relevance >= MinimumArtistRelevance || relevance == FuzzyArtistRelevance;
+
+    private enum ArtistSourceKind
+    {
+        Local,
+        Deezer,
+        Synthetic,
+        External
+    }
+
+    private readonly record struct ArtistMergeEntry(
+        ArtistCardDto Card,
+        bool IsLocal,
+        int Relevance,
+        ArtistSourceKind Kind);
+
+    private static IReadOnlyList<(ArtistCardDto Card, int Relevance)> MergeArtistGroup(
+        IReadOnlyList<(ArtistCardDto Card, bool IsLocal, int Relevance)> group)
+    {
+        var identities = group
+            .GroupBy(item => (Kind: ClassifyArtistSource(item.Card, item.IsLocal), item.Card.Id))
+            .Select(identityGroup => CombineIdentity(
+                identityGroup.Key.Kind,
+                identityGroup.Key.Id,
+                identityGroup.ToList()))
+            .ToList();
+
+        var results = new List<(ArtistCardDto Card, int Relevance)>();
+        var locals = identities.Where(item => item.Kind == ArtistSourceKind.Local)
+            .OrderBy(item => item.Card.Id, StringComparer.Ordinal)
+            .ToList();
+        var deezers = identities.Where(item => item.Kind == ArtistSourceKind.Deezer)
+            .OrderBy(item => item.Card.Id, StringComparer.Ordinal)
+            .ToList();
+        var synthetics = identities.Where(item => item.Kind == ArtistSourceKind.Synthetic)
+            .OrderBy(item => item.Card.Id, StringComparer.Ordinal)
+            .ToList();
+        var external = identities.Where(item => item.Kind == ArtistSourceKind.External)
+            .OrderBy(item => item.Card.Id, StringComparer.Ordinal)
+            .ToList();
+
+        if (locals.Count > 0)
+        {
+            var hasSingleLocal = locals.Count == 1;
+            var localBase = locals[0];
+            var mergedEntries = new List<ArtistMergeEntry> { localBase };
+            if (hasSingleLocal && deezers.Count == 1) mergedEntries.Add(deezers[0]);
+            if (hasSingleLocal && synthetics.Count == 1) mergedEntries.Add(synthetics[0]);
+            if (hasSingleLocal && external.Count == 1) mergedEntries.Add(external[0]);
+
+            results.Add((BuildMergedCard(localBase.Card.Id, mergedEntries),
+                mergedEntries.Max(item => item.Relevance)));
+            AddSeparate(results, locals.Skip(1));
+            if (deezers.Count != 1 || !hasSingleLocal) AddSeparate(results, deezers);
+            if (synthetics.Count != 1 || !hasSingleLocal) AddSeparate(results, synthetics);
+            if (external.Count != 1 || !hasSingleLocal) AddSeparate(results, external);
+            return results;
+        }
+
+        if (deezers.Count > 0)
+        {
+            var deezerBase = deezers[0];
+            var mergedEntries = new List<ArtistMergeEntry> { deezerBase };
+            if (synthetics.Count == 1) mergedEntries.Add(synthetics[0]);
+
+            results.Add((BuildMergedCard(deezerBase.Card.Id, mergedEntries),
+                mergedEntries.Max(item => item.Relevance)));
+            AddSeparate(results, deezers.Skip(1));
+            if (synthetics.Count != 1) AddSeparate(results, synthetics);
+            AddSeparate(results, external);
+            return results;
+        }
+
+        AddSeparate(results, synthetics);
+        AddSeparate(results, external);
+        return results;
+    }
+
+    private static void AddSeparate(
+        List<(ArtistCardDto Card, int Relevance)> results,
+        IEnumerable<ArtistMergeEntry> entries)
+    {
+        foreach (var entry in entries)
+            results.Add((entry.Card, entry.Relevance));
+    }
+
+    private static ArtistMergeEntry CombineIdentity(
+        ArtistSourceKind kind,
+        string id,
+        IReadOnlyList<(ArtistCardDto Card, bool IsLocal, int Relevance)> entries)
+    {
+        var mergeEntries = entries
+            .Select(item => new ArtistMergeEntry(item.Card, item.IsLocal, item.Relevance, kind))
+            .ToList();
+        return new ArtistMergeEntry(
+            BuildMergedCard(id, mergeEntries),
+            kind == ArtistSourceKind.Local,
+            entries.Max(item => item.Relevance),
+            kind);
+    }
+
+    private static ArtistCardDto BuildMergedCard(string id, IReadOnlyList<ArtistMergeEntry> entries)
+    {
+        var name = entries
+            .Where(entry => !string.IsNullOrWhiteSpace(entry.Card.Name))
+            .OrderByDescending(entry => entry.Card.Name.Length)
+            .ThenBy(entry => entry.IsLocal ? 0 : 1)
+            .ThenBy(entry => entry.Card.Name, StringComparer.Ordinal)
+            .ThenBy(entry => entry.Card.Id, StringComparer.Ordinal)
+            .Select(entry => entry.Card.Name)
+            .FirstOrDefault() ?? entries[0].Card.Name;
+
+        var avatar = entries
+            .Where(entry => !string.IsNullOrWhiteSpace(entry.Card.AvatarUrl))
+            .OrderBy(entry => GetAvatarPriority(entry.Card, entry.IsLocal))
+            .ThenBy(entry => entry.Card.Id, StringComparer.Ordinal)
+            .ThenBy(entry => entry.Card.AvatarUrl, StringComparer.Ordinal)
+            .Select(entry => entry.Card.AvatarUrl)
+            .FirstOrDefault() ?? string.Empty;
+
+        var subtitle = entries
+            .Select(entry => entry.Card.Subtitle)
+            .Where(value => !string.IsNullOrWhiteSpace(value))
+            .OrderByDescending(value => value.Length)
+            .ThenBy(value => value, StringComparer.Ordinal)
+            .FirstOrDefault() ?? "Artista";
+
+        return new ArtistCardDto(id, name, subtitle, avatar);
+    }
+
+    private static int GetAvatarPriority(ArtistCardDto card, bool isLocal)
+    {
+        if (isLocal)
+            return 3;
+
+        return ClassifyArtistSource(card, false) switch
+        {
+            ArtistSourceKind.Deezer => 0,
+            ArtistSourceKind.Synthetic => 1,
+            _ => 2
+        };
+    }
+
+    private static ArtistSourceKind ClassifyArtistSource(ArtistCardDto card, bool isLocal)
+    {
+        if (isLocal)
+            return ArtistSourceKind.Local;
+
+        var id = card.Id ?? string.Empty;
+        if (id.StartsWith("deezer-artist-", StringComparison.OrdinalIgnoreCase))
+            return ArtistSourceKind.Deezer;
+        if (id.StartsWith("artist-", StringComparison.OrdinalIgnoreCase)
+            || id.StartsWith("related-", StringComparison.OrdinalIgnoreCase))
+            return ArtistSourceKind.Synthetic;
+        return ArtistSourceKind.External;
+    }
 
     private static string[] BuildQueryPhrases(string[] tokens)
     {
@@ -122,27 +298,6 @@ public sealed class CatalogRepositoryService(ListenDbContext db)
         return phrases.ToArray();
     }
 
-    private static (ArtistCardDto Card, int Relevance) MergeArtistCards(
-        IReadOnlyList<(ArtistCardDto Card, bool IsLocal, int Relevance)> group)
-    {
-        var local = group.FirstOrDefault(item => item.IsLocal).Card;
-        var external = group.FirstOrDefault(item => !item.IsLocal).Card;
-        var preferred = local ?? external ?? group[0].Card;
-        var mostCompleteName = group.Select(item => item.Card.Name)
-            .OrderByDescending(name => name.Length)
-            .First();
-        var avatar = group.OrderBy(item => item.IsLocal)
-            .Select(item => item.Card.AvatarUrl)
-            .FirstOrDefault(url => !string.IsNullOrWhiteSpace(url)) ?? string.Empty;
-        var subtitle = group.Select(item => item.Card.Subtitle)
-            .Where(value => !string.IsNullOrWhiteSpace(value))
-            .OrderByDescending(value => value.Length)
-            .FirstOrDefault() ?? "Artista";
-
-        return (preferred with { Name = mostCompleteName, Subtitle = subtitle, AvatarUrl = avatar },
-            group.Max(item => item.Relevance));
-    }
-
     private static readonly HashSet<string> ArtistNameStopWords = new(StringComparer.Ordinal)
     {
         "the", "a", "an", "and", "of", "da", "de", "do", "das", "dos", "e"
@@ -153,22 +308,6 @@ public sealed class CatalogRepositoryService(ListenDbContext db)
         || text.StartsWith(phrase + " ", StringComparison.Ordinal)
         || text.EndsWith(" " + phrase, StringComparison.Ordinal)
         || text.Contains(" " + phrase + " ", StringComparison.Ordinal);
-
-    private static string NormalizeCatalogArtistName(string? value) =>
-        (value ?? string.Empty).Trim().ToLowerInvariant();
-
-    private static string NormalizeComparableArtistName(string? value)
-    {
-        var decomposed = (value ?? string.Empty).Normalize(NormalizationForm.FormD);
-        var builder = new StringBuilder(decomposed.Length);
-        foreach (var character in decomposed)
-        {
-            if (CharUnicodeInfo.GetUnicodeCategory(character) != UnicodeCategory.NonSpacingMark)
-                builder.Append(character);
-        }
-
-        return Regex.Replace(builder.ToString().ToLowerInvariant(), @"[^\p{L}\p{N}]+", " ").Trim();
-    }
 
     public async Task<IReadOnlyList<YouTubeCatalogTrack>> GetCachedTracksAsync(
         string query,
@@ -318,6 +457,7 @@ public sealed class CatalogRepositoryService(ListenDbContext db)
 
             var artistName = string.IsNullOrWhiteSpace(trackDto.Artist) ? "Artista" : trackDto.Artist.Trim();
             var normArtist = artistName.ToLowerInvariant();
+            var searchNormArtist = ArtistNameNormalizer.NormalizeKey(artistName);
 
             if (!artistsByName.TryGetValue(normArtist, out var artist))
             {
@@ -330,12 +470,17 @@ public sealed class CatalogRepositoryService(ListenDbContext db)
                     {
                         Name = artistName,
                         NormalizedName = normArtist,
+                        SearchNormalizedName = searchNormArtist,
                         OfficialChannelId = string.IsNullOrWhiteSpace(item.ChannelId) ? null : item.ChannelId,
                         AvatarUrl = string.IsNullOrWhiteSpace(trackDto.ArtworkUrl) ? null : trackDto.ArtworkUrl,
                         Verified = item.TrustLevel == OfficialTrustLevel.ConfirmedOfficial,
                         UpdatedAtUtc = nowUtc
                     };
                     db.CatalogArtists.Add(artist);
+                }
+                else if (!string.Equals(artist.SearchNormalizedName, searchNormArtist, StringComparison.Ordinal))
+                {
+                    artist.SearchNormalizedName = searchNormArtist;
                 }
 
                 artistsByName.Add(normArtist, artist);
@@ -348,6 +493,8 @@ public sealed class CatalogRepositoryService(ListenDbContext db)
                     artist.OfficialChannelId = item.ChannelId;
                 if (string.IsNullOrWhiteSpace(artist.AvatarUrl) && !string.IsNullOrWhiteSpace(trackDto.ArtworkUrl))
                     artist.AvatarUrl = trackDto.ArtworkUrl;
+                if (!string.Equals(artist.SearchNormalizedName, searchNormArtist, StringComparison.Ordinal))
+                    artist.SearchNormalizedName = searchNormArtist;
                 artist.UpdatedAtUtc = nowUtc;
             }
 
@@ -381,10 +528,61 @@ public sealed class CatalogRepositoryService(ListenDbContext db)
                 }
             }
 
-            if (!tracksByCanonicalKey.TryGetValue(item.CanonicalKey, out var catalogTrack))
+            var expectedCanonicalKey = YouTubeProvider.BuildCanonicalTrackKey(artistName, trackDto.Title);
+            var requestedCanonicalKey = string.IsNullOrWhiteSpace(item.CanonicalKey)
+                ? expectedCanonicalKey
+                : item.CanonicalKey;
+            var hasRequestedTrack = tracksByCanonicalKey.TryGetValue(requestedCanonicalKey, out var catalogTrack);
+            if (!hasRequestedTrack
+                && !string.Equals(expectedCanonicalKey, requestedCanonicalKey, StringComparison.Ordinal))
             {
-                catalogTrack = await db.CatalogTrackItems
-                    .FirstOrDefaultAsync(t => t.CanonicalKey == item.CanonicalKey, ct);
+                catalogTrack = tracksByCanonicalKey.GetValueOrDefault(expectedCanonicalKey);
+            }
+
+            if (catalogTrack is null)
+            {
+                if (!string.Equals(requestedCanonicalKey, expectedCanonicalKey, StringComparison.Ordinal))
+                {
+                    var requestedCandidate = await db.CatalogTrackItems
+                        .Include(t => t.Artist)
+                        .FirstOrDefaultAsync(t => t.CanonicalKey == requestedCanonicalKey, ct);
+                    if (requestedCandidate is not null
+                        && YouTubeProvider.MatchesCanonicalTrackKey(
+                            requestedCandidate.Artist.Name,
+                            requestedCandidate.Title,
+                            expectedCanonicalKey))
+                    {
+                        catalogTrack = requestedCandidate;
+                    }
+                }
+
+                if (catalogTrack is null)
+                {
+                    catalogTrack = await db.CatalogTrackItems
+                        .FirstOrDefaultAsync(t => t.CanonicalKey == expectedCanonicalKey, ct);
+                }
+
+                if (catalogTrack is null)
+                {
+                    var legacyKey = YouTubeProvider.BuildLegacyCanonicalTrackKey(artistName, trackDto.Title);
+                    if (!string.IsNullOrWhiteSpace(legacyKey)
+                        && !string.Equals(legacyKey, requestedCanonicalKey, StringComparison.Ordinal)
+                        && !string.Equals(legacyKey, expectedCanonicalKey, StringComparison.Ordinal))
+                    {
+                        var legacyCandidate = await db.CatalogTrackItems
+                            .Include(t => t.Artist)
+                            .FirstOrDefaultAsync(t => t.CanonicalKey == legacyKey, ct);
+
+                        if (legacyCandidate is not null
+                            && YouTubeProvider.MatchesCanonicalTrackKey(
+                                legacyCandidate.Artist.Name,
+                                legacyCandidate.Title,
+                                expectedCanonicalKey))
+                        {
+                            catalogTrack = legacyCandidate;
+                        }
+                    }
+                }
 
                 if (catalogTrack is null)
                 {
@@ -393,7 +591,7 @@ public sealed class CatalogRepositoryService(ListenDbContext db)
                         Artist = artist,
                         Album = album,
                         Title = trackDto.Title.Trim(),
-                        CanonicalKey = item.CanonicalKey,
+                        CanonicalKey = expectedCanonicalKey,
                         DurationSeconds = trackDto.DurationSeconds,
                         CoverUrl = string.IsNullOrWhiteSpace(trackDto.ArtworkUrl) ? null : trackDto.ArtworkUrl,
                         UpdatedAtUtc = nowUtc
@@ -411,7 +609,8 @@ public sealed class CatalogRepositoryService(ListenDbContext db)
                     catalogTrack.UpdatedAtUtc = nowUtc;
                 }
 
-                tracksByCanonicalKey.Add(item.CanonicalKey, catalogTrack);
+                tracksByCanonicalKey.TryAdd(requestedCanonicalKey, catalogTrack);
+                tracksByCanonicalKey.TryAdd(expectedCanonicalKey, catalogTrack);
             }
 
             var sourceKey = (trackDto.Provider, trackDto.ExternalId);
@@ -499,5 +698,73 @@ internal static class CatalogArtistSearchFlow
             query, localArtists, externalArtists, limit: 12);
         await emit(merged);
         return merged;
+    }
+
+    public static async Task<IReadOnlyList<ArtistCardDto>> StreamProgressiveAsync(
+        string query,
+        Task<IReadOnlyList<ArtistCardDto>> localArtistsTask,
+        Func<Task<IReadOnlyList<ArtistCardDto>>> independentExternalFactory,
+        Func<Task<IReadOnlyList<ArtistCardDto>>> trackDependentExternalFactory,
+        Func<IReadOnlyList<ArtistCardDto>, Task> emit,
+        ILogger logger,
+        CancellationToken ct)
+    {
+        IReadOnlyList<ArtistCardDto> localArtists = [];
+        try
+        {
+            localArtists = await localArtistsTask;
+            if (localArtists.Count > 0)
+                await emit(localArtists);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            logger.LogWarning("Perf.CatalogArtistSearch correlation_id={CorrelationId} outcome=local_failed error_type={ErrorType}",
+                PerformanceCorrelation.CurrentId, ex.GetType().Name);
+        }
+
+        var independentArtists = await AwaitExternalArtistsAsync(
+            independentExternalFactory, "external_failed", logger, ct);
+        var afterIndependent = CatalogRepositoryService.MergeArtistSearchResults(
+            query, localArtists, independentArtists, limit: 12);
+        var independentEmitted = false;
+        if (independentArtists.Count > 0)
+        {
+            await emit(afterIndependent);
+            independentEmitted = true;
+        }
+
+        var trackArtists = await AwaitExternalArtistsAsync(
+            trackDependentExternalFactory, "track_external_failed", logger, ct);
+        var merged = CatalogRepositoryService.MergeArtistSearchResults(
+            query, localArtists, independentArtists.Concat(trackArtists), limit: 12);
+        if (!independentEmitted || trackArtists.Count > 0)
+            await emit(merged);
+        return merged;
+    }
+
+    private static async Task<IReadOnlyList<ArtistCardDto>> AwaitExternalArtistsAsync(
+        Func<Task<IReadOnlyList<ArtistCardDto>>> factory,
+        string outcome,
+        ILogger logger,
+        CancellationToken ct)
+    {
+        try
+        {
+            return await factory();
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            logger.LogWarning("Perf.CatalogArtistSearch correlation_id={CorrelationId} outcome={Outcome} error_type={ErrorType}",
+                PerformanceCorrelation.CurrentId, outcome, ex.GetType().Name);
+            return [];
+        }
     }
 }

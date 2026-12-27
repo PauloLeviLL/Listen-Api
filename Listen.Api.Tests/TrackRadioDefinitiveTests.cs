@@ -399,6 +399,48 @@ public sealed class TrackRadioDefinitiveTests
         Assert.Empty(batch.Candidates);
     }
 
+    [Fact]
+    public async Task CatalogLookup_PlayableMatch_UsesCanonicalTrackKeyIndependentFromSearchNormalizedName()
+    {
+        await using var db = NewDb();
+        var artist = new CatalogArtist
+        {
+            Name = "Beyoncé",
+            NormalizedName = "beyoncé",
+            SearchNormalizedName = "beyonce"
+        };
+        var trackItem = new CatalogTrackItem
+        {
+            ArtistId = artist.Id,
+            Artist = artist,
+            Title = "Halo",
+            CanonicalKey = YouTubeProvider.BuildCanonicalTrackKey("Beyoncé", "Halo"),
+            DurationSeconds = 261
+        };
+        var source = new CatalogTrackSource
+        {
+            TrackId = trackItem.Id,
+            Track = trackItem,
+            Provider = "youtube",
+            ProviderTrackId = "vidHalo0001",
+            ChannelId = "channel-halo",
+            ChannelTitle = "Beyoncé",
+            TrustLevel = OfficialTrustLevel.ConfirmedOfficial
+        };
+        db.CatalogArtists.Add(artist);
+        db.CatalogTrackItems.Add(trackItem);
+        db.CatalogTrackSources.Add(source);
+        await db.SaveChangesAsync();
+
+        var lookup = new EfTrackRadioCatalogLookup(db);
+        var resolved = await lookup.FindPlayableMatchAsync("Beyonce", "Halo", null, "https://api");
+
+        Assert.NotNull(resolved);
+        Assert.Equal("vidHalo0001", resolved.ExternalId);
+        Assert.Equal("https://api/api/catalog/stream/vidHalo0001", resolved.StreamUrl);
+        Assert.Equal("beyoncé", artist.NormalizedName);
+    }
+
     private sealed class StubListenBrainzClient : IListenBrainzClient
     {
         public IReadOnlyList<ListenBrainzRadioCandidate> Candidates { get; init; } = [];

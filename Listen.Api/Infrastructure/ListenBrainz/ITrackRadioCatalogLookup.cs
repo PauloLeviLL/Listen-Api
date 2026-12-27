@@ -46,12 +46,47 @@ public sealed class EfTrackRadioCatalogLookup(ListenDbContext db) : ITrackRadioC
         if (string.IsNullOrWhiteSpace(canonicalKey))
             return null;
 
+        var currentMatch = await FindPlayableMatchByKeyAsync(
+            artist,
+            title,
+            lengthMs,
+            baseUrl,
+            canonicalKey,
+            expectedCanonicalKey: null,
+            cancellationToken);
+        if (currentMatch is not null)
+            return currentMatch;
+
+        var legacyKey = YouTubeProvider.BuildLegacyCanonicalTrackKey(artist, title);
+        if (string.Equals(legacyKey, canonicalKey, StringComparison.Ordinal)
+            || string.IsNullOrWhiteSpace(legacyKey))
+            return null;
+
+        return await FindPlayableMatchByKeyAsync(
+            artist,
+            title,
+            lengthMs,
+            baseUrl,
+            legacyKey,
+            expectedCanonicalKey: canonicalKey,
+            cancellationToken);
+    }
+
+    private async Task<YouTubeCatalogTrack?> FindPlayableMatchByKeyAsync(
+        string artist,
+        string title,
+        long? lengthMs,
+        string baseUrl,
+        string lookupCanonicalKey,
+        string? expectedCanonicalKey,
+        CancellationToken cancellationToken)
+    {
         var matches = await db.CatalogTrackSources
             .AsNoTracking()
             .Include(s => s.Track).ThenInclude(t => t.Artist)
             .Include(s => s.Track).ThenInclude(t => t.Album)
             .Where(s => s.TrustLevel != OfficialTrustLevel.Rejected
-                && s.Track.CanonicalKey == canonicalKey)
+                && s.Track.CanonicalKey == lookupCanonicalKey)
             .OrderByDescending(s => s.TrustLevel)
             .ThenByDescending(s => s.AuthenticityScore)
             .ThenByDescending(s => s.PopularityScore)
@@ -60,6 +95,15 @@ public sealed class EfTrackRadioCatalogLookup(ListenDbContext db) : ITrackRadioC
 
         foreach (var source in matches)
         {
+            if (expectedCanonicalKey is not null
+                && !YouTubeProvider.MatchesCanonicalTrackKey(
+                    source.Track.Artist.Name,
+                    source.Track.Title,
+                    expectedCanonicalKey))
+            {
+                continue;
+            }
+
             if (lengthMs is > 0 && source.Track.DurationSeconds > 0
                 && Math.Abs(source.Track.DurationSeconds - lengthMs.Value / 1000d) > 12)
                 continue;

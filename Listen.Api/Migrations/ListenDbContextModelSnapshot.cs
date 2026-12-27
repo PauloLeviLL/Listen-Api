@@ -16,7 +16,7 @@ partial class ListenDbContextModelSnapshot : ModelSnapshot
     // If you encounter a merge conflict in the line below, it means you need to
     // discard one of the migration branches and recreate its migrations on top of
     // the other branch. See https://aka.ms/efcore-docs-migrations-conflicts for more info.
-    public override string LastMigrationId => "20261214140000_AddPublicPlaylists";
+    public override string LastMigrationId => "20261227120000_AddCatalogArtistSearchNormalizedName";
 
     protected override void BuildModel(ModelBuilder modelBuilder)
     {
@@ -93,6 +93,11 @@ partial class ListenDbContextModelSnapshot : ModelSnapshot
                     .HasMaxLength(128)
                     .HasColumnType("character varying(128)");
 
+                b.Property<string>("SearchNormalizedName")
+                    .IsRequired()
+                    .HasMaxLength(200)
+                    .HasColumnType("character varying(200)");
+
                 b.Property<DateTime>("UpdatedAtUtc")
                     .HasColumnType("timestamp with time zone");
 
@@ -103,6 +108,8 @@ partial class ListenDbContextModelSnapshot : ModelSnapshot
 
                 b.HasIndex("NormalizedName")
                     .IsUnique();
+
+                b.HasIndex("SearchNormalizedName");
 
                 b.ToTable("CatalogArtists");
             });

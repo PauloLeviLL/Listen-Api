@@ -4,12 +4,12 @@ using System.Diagnostics;
 using System.Net;
 using System.Net.Http.Json;
 using System.Runtime.CompilerServices;
-using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using Listen.Api.Contracts;
 using Listen.Api.Endpoints;
 using Listen.Api.Infrastructure.Performance;
+using Listen.Api.Services;
 using Microsoft.Extensions.Caching.Memory;
 using Microsoft.Extensions.Configuration;
 using YoutubeExplode;
@@ -838,11 +838,13 @@ public sealed partial class YouTubeProvider : IDisposable, Listen.Api.Services.I
         int limit = 8,
         CancellationToken ct = default)
     {
-        var cleanQuery = (query ?? string.Empty).Trim();
-        if (cleanQuery.Length < 2 || limit <= 0)
+        var cleanQuery = ArtistNameNormalizer.NormalizeWhitespace(query);
+        var canonicalQuery = ArtistNameNormalizer.NormalizeKey(cleanQuery);
+        if (cleanQuery.Length < 2 || canonicalQuery.Length < 2 || limit <= 0)
             return [];
 
-        var cacheKey = $"yt:dz-artists:v1:{NormalizeCacheKey(cleanQuery)}:{limit}";
+        var effectiveLimit = Math.Clamp(limit, 1, 25);
+        var cacheKey = $"yt:dz-artists:v2:{canonicalQuery}:{effectiveLimit}";
         if (TryGetCacheItem<IReadOnlyList<ArtistCardDto>>(cacheKey, out var cached) && cached is not null)
             return cached;
 
@@ -860,7 +862,7 @@ public sealed partial class YouTubeProvider : IDisposable, Listen.Api.Services.I
                     using var lookupCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
                     lookupCts.CancelAfter(TimeSpan.FromSeconds(4));
                     var client = CreateClient("Deezer");
-                    var url = $"https://api.deezer.com/search/artist?q={Uri.EscapeDataString(cleanQuery)}&limit={Math.Clamp(limit, 1, 25)}";
+                    var url = $"https://api.deezer.com/search/artist?q={Uri.EscapeDataString(cleanQuery)}&limit={effectiveLimit}";
                     var json = await client.GetStringAsync(url, lookupCts.Token);
 
                     using var doc = JsonDocument.Parse(json);
@@ -886,7 +888,7 @@ public sealed partial class YouTubeProvider : IDisposable, Listen.Api.Services.I
                                 "Artista",
                                 picture ?? string.Empty));
 
-                            if (results.Count >= limit)
+                            if (results.Count >= effectiveLimit)
                                 break;
                         }
                     }
@@ -1954,27 +1956,6 @@ public sealed partial class YouTubeProvider : IDisposable, Listen.Api.Services.I
             if (!artistCandidates.TryGetValue(artistName, out var existing) || relevance > existing.Relevance)
             {
                 artistCandidates[artistName] = (card, relevance);
-            }
-        }
-
-        if (artistCandidates.Count == 0 && tracks.Count > 0)
-        {
-            var firstPlausible = tracks
-                .Select(t => new { Name = CleanArtist(t.Artist).Trim(), t.ArtworkUrl })
-                .FirstOrDefault(x => IsPlausibleArtistName(x.Name));
-
-            if (firstPlausible is not null)
-            {
-                var normFirst = NormalizeForComparison(firstPlausible.Name);
-                artistCandidates[firstPlausible.Name] = (
-                    new ArtistCardDto(
-                        $"artist-{normFirst.Replace(' ', '-')}",
-                        firstPlausible.Name,
-                        "Artista",
-                        firstPlausible.ArtworkUrl
-                    ),
-                    10
-                );
             }
         }
 
@@ -3656,11 +3637,22 @@ public sealed partial class YouTubeProvider : IDisposable, Listen.Api.Services.I
 
     public static string BuildCanonicalTrackKey(string artist, string title)
     {
-        var cleanArtist = NormalizeForComparison(CleanArtist(artist));
+        var cleanArtist = TrackIdentityNormalizer.Normalize(CleanArtist(artist));
         var baseTitle = FeatSuffixRegex().Replace(StripVariantSuffixes(CleanTitle(title)), string.Empty);
-        var cleanTitle = NormalizeForComparison(baseTitle);
+        var cleanTitle = TrackIdentityNormalizer.Normalize(baseTitle);
         return $"{cleanArtist}::{cleanTitle}";
     }
+
+    internal static string BuildLegacyCanonicalTrackKey(string artist, string title)
+    {
+        var cleanArtist = TrackIdentityNormalizer.NormalizeLegacy(CleanArtist(artist));
+        var baseTitle = FeatSuffixRegex().Replace(StripVariantSuffixes(CleanTitle(title)), string.Empty);
+        var cleanTitle = TrackIdentityNormalizer.NormalizeLegacy(baseTitle);
+        return $"{cleanArtist}::{cleanTitle}";
+    }
+
+    internal static bool MatchesCanonicalTrackKey(string artist, string title, string expectedCanonicalKey) =>
+        string.Equals(BuildCanonicalTrackKey(artist, title), expectedCanonicalKey, StringComparison.Ordinal);
 
     public static bool IsOfficialOrVariantNoise(string title, string channelTitle, int durationSeconds, string rawQuery) =>
         IsHardNoise(title, channelTitle, durationSeconds, rawQuery)
@@ -4619,21 +4611,8 @@ public sealed partial class YouTubeProvider : IDisposable, Listen.Api.Services.I
         return MultiSpaceRegex().Replace(cleaned, " ").Trim();
     }
 
-    private static string NormalizeForComparison(string text)
-    {
-        var lower = text.ToLowerInvariant().Normalize(NormalizationForm.FormD);
-        var withoutDiacritics = new StringBuilder(lower.Length);
-        foreach (var ch in lower)
-        {
-            if (System.Globalization.CharUnicodeInfo.GetUnicodeCategory(ch)
-                != System.Globalization.UnicodeCategory.NonSpacingMark)
-            {
-                withoutDiacritics.Append(ch);
-            }
-        }
-
-        return NonAlnumRegex().Replace(withoutDiacritics.ToString(), " ").Trim();
-    }
+    private static string NormalizeForComparison(string text) =>
+        ArtistNameNormalizer.NormalizeKey(text);
 
     [GeneratedRegex(@"\[(\d{1,2}):(\d{2})(?:[.:](\d{1,3}))?\]\s*(.*)")]
     private static partial Regex LrcTimestampRegex();
@@ -4704,6 +4683,4 @@ public sealed partial class YouTubeProvider : IDisposable, Listen.Api.Services.I
     [GeneratedRegex(@"\s*-\s*Topic$", RegexOptions.IgnoreCase)]
     private static partial Regex TopicSuffixRegex();
 
-    [GeneratedRegex(@"[^a-z0-9]+")]
-    private static partial Regex NonAlnumRegex();
 }
