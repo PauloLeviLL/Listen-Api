@@ -1308,7 +1308,8 @@ public sealed partial class YouTubeProvider : IDisposable, Listen.Api.Services.I
                     $"https://api.deezer.com/artist/{bestArtistId}/albums?limit=100",
                     token);
 
-                var rawList = new List<DeezerAlbumInfo>();
+                var rawList = new List<(DeezerAlbumInfo Album, int Priority, int Order)>();
+                var orderIndex = 0;
                 using (var albumsDoc = JsonDocument.Parse(albumsJson))
                 {
                     if (albumsDoc.RootElement.TryGetProperty("data", out var dataArr) && dataArr.ValueKind == JsonValueKind.Array)
@@ -1319,7 +1320,7 @@ public sealed partial class YouTubeProvider : IDisposable, Listen.Api.Services.I
                                 ? parsedId
                                 : 0L;
                             var title = item.TryGetProperty("title", out var titleProp) ? titleProp.GetString() ?? string.Empty : string.Empty;
-                            var recordType = item.TryGetProperty("record_type", out var typeProp) ? typeProp.GetString() ?? "album" : "album";
+                            var recordType = item.TryGetProperty("record_type", out var typeProp) ? typeProp.GetString() ?? string.Empty : string.Empty;
                             var releaseDate = item.TryGetProperty("release_date", out var dateProp) ? dateProp.GetString() ?? string.Empty : string.Empty;
                             var trackCount = item.TryGetProperty("nb_tracks", out var countProp) && countProp.TryGetInt32(out var parsedCount)
                                 ? parsedCount
@@ -1331,49 +1332,47 @@ public sealed partial class YouTubeProvider : IDisposable, Listen.Api.Services.I
                             if (albumId <= 0 || string.IsNullOrWhiteSpace(title))
                                 continue;
 
-                            if (!recordType.Equals("album", StringComparison.OrdinalIgnoreCase)
-                                && !recordType.Equals("ep", StringComparison.OrdinalIgnoreCase))
-                            {
-                                continue;
-                            }
-
-                            rawList.Add(new DeezerAlbumInfo(
+                            var (normalizedType, priority) = ClassifyAlbumRecordType(recordType);
+                            rawList.Add((new DeezerAlbumInfo(
                                 albumId,
                                 title.Trim(),
                                 cover ?? string.Empty,
-                                recordType,
+                                normalizedType,
                                 releaseDate,
                                 trackCount
-                            ));
+                            ), priority, orderIndex++));
                         }
                     }
                 }
 
-                var deduplicated = new List<DeezerAlbumInfo>();
+                var deduplicated = new List<(DeezerAlbumInfo Album, int Priority, int Order)>();
                 var seenKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
                 var orderedCandidates = rawList
-                    .OrderBy(a => HasEditionOrLiveNoise(a.Title) ? 1 : 0)
-                    .ThenBy(a => a.Title.Length)
-                    .ThenByDescending(a => a.ReleaseDate, StringComparer.OrdinalIgnoreCase);
+                    .OrderBy(x => HasEditionOrLiveNoise(x.Album.Title) ? 1 : 0)
+                    .ThenBy(x => x.Album.Title.Length)
+                    .ThenByDescending(x => x.Album.ReleaseDate, StringComparer.OrdinalIgnoreCase);
 
-                foreach (var album in orderedCandidates)
+                foreach (var candidate in orderedCandidates)
                 {
+                    var album = candidate.Album;
                     var dedupKey = BuildAlbumDeduplicationKey(clean, album.Title);
                     if (string.IsNullOrWhiteSpace(dedupKey))
                         continue;
 
-                    if (seenKeys.Add(dedupKey))
+                    if (seenKeys.Add($"{dedupKey}::{album.RecordType}"))
                     {
-                        deduplicated.Add(album with
+                        deduplicated.Add((album with
                         {
                             Title = StripAlbumEditionSuffixes(album.Title)
-                        });
+                        }, candidate.Priority, candidate.Order));
                     }
                 }
 
                 IReadOnlyList<DeezerAlbumInfo> finalDiscography = deduplicated
-                    .OrderByDescending(a => a.ReleaseDate, StringComparer.OrdinalIgnoreCase)
+                    .OrderBy(x => x.Priority)
+                    .ThenBy(x => x.Order)
+                    .Select(x => x.Album)
                     .ToList();
 
                 if (finalDiscography.Count > 0)
@@ -1892,6 +1891,16 @@ public sealed partial class YouTubeProvider : IDisposable, Listen.Api.Services.I
             : $"{normArtist}::{normAlbum}";
     }
 
+    private static (string NormalizedType, int Priority) ClassifyAlbumRecordType(string? recordType) =>
+        (recordType ?? string.Empty).Trim().ToLowerInvariant() switch
+        {
+            "album" => ("album", 0),
+            "ep" => ("ep", 1),
+            "compile" or "compilation" => ("compilation", 2),
+            "single" => ("single", 3),
+            _ => ("unknown", 4)
+        };
+
     public static IReadOnlyList<RecommendedAlbumResponse> MapSearchAlbums(
         IReadOnlyList<YouTubeAlbumSearchResult> rawAlbums) =>
         rawAlbums
@@ -2008,6 +2017,7 @@ public sealed partial class YouTubeProvider : IDisposable, Listen.Api.Services.I
 
             var results = new List<RecommendedAlbumResponse>();
             var seenAlbumKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var seenDeezerAlbumKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             var hasPartialPlaylistSearch = false;
 
             // 1. Primary fast metadata lookup via Deezer album search
@@ -2027,6 +2037,8 @@ public sealed partial class YouTubeProvider : IDisposable, Listen.Api.Services.I
                         dzCts.Token);
 
                     using var doc = JsonDocument.Parse(json);
+                    var deezerRanked = new List<(RecommendedAlbumResponse Album, int Priority, int Order)>();
+                    var orderIndex = 0;
                     if (doc.RootElement.TryGetProperty("data", out var dataArr) && dataArr.ValueKind == JsonValueKind.Array)
                     {
                         foreach (var item in dataArr.EnumerateArray())
@@ -2035,7 +2047,7 @@ public sealed partial class YouTubeProvider : IDisposable, Listen.Api.Services.I
                                 ? parsedId
                                 : 0L;
                             var rawTitle = item.TryGetProperty("title", out var titleProp) ? titleProp.GetString() ?? string.Empty : string.Empty;
-                            var recordType = item.TryGetProperty("record_type", out var typeProp) ? typeProp.GetString() ?? "album" : "album";
+                            var recordType = item.TryGetProperty("record_type", out var typeProp) ? typeProp.GetString() ?? string.Empty : string.Empty;
                             var trackCount = item.TryGetProperty("nb_tracks", out var countProp) && countProp.TryGetInt32(out var parsedCount)
                                 ? parsedCount
                                 : 0;
@@ -2049,19 +2061,19 @@ public sealed partial class YouTubeProvider : IDisposable, Listen.Api.Services.I
 
                             if (albumId <= 0 || string.IsNullOrWhiteSpace(rawTitle) || string.IsNullOrWhiteSpace(artistName))
                                 continue;
-                            if (!recordType.Equals("album", StringComparison.OrdinalIgnoreCase)
-                                && !recordType.Equals("ep", StringComparison.OrdinalIgnoreCase))
-                                continue;
 
+                            var (normalizedType, priority) = ClassifyAlbumRecordType(recordType);
                             var cleanTitle = StripAlbumEditionSuffixes(rawTitle.Trim());
                             if (string.IsNullOrWhiteSpace(cleanTitle))
                                 cleanTitle = rawTitle.Trim();
 
                             var dedupKey = BuildAlbumDeduplicationKey(artistName, cleanTitle);
-                            if (string.IsNullOrWhiteSpace(dedupKey) || !seenAlbumKeys.Add(dedupKey))
+                            if (string.IsNullOrWhiteSpace(dedupKey)
+                                || !seenDeezerAlbumKeys.Add($"{dedupKey}::{normalizedType}"))
                                 continue;
+                            seenAlbumKeys.Add(dedupKey);
 
-                            results.Add(new RecommendedAlbumResponse(
+                            deezerRanked.Add((new RecommendedAlbumResponse(
                                 $"search-album-deezer-{albumId}",
                                 cleanTitle,
                                 artistName.Trim(),
@@ -2070,12 +2082,15 @@ public sealed partial class YouTubeProvider : IDisposable, Listen.Api.Services.I
                                 [],
                                 "deezer",
                                 albumId.ToString(System.Globalization.CultureInfo.InvariantCulture),
-                                TracksLoaded: false));
-
-                            if (results.Count >= limit)
-                                break;
+                                TracksLoaded: false), priority, orderIndex++));
                         }
                     }
+
+                    results.AddRange(deezerRanked
+                        .OrderBy(x => x.Priority)
+                        .ThenBy(x => x.Order)
+                        .Take(limit)
+                        .Select(x => x.Album));
                 }
                 finally
                 {
