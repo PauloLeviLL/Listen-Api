@@ -128,12 +128,19 @@ public sealed partial class TrackRankingService
 
         return ranked
             .GroupBy(r => BuildSearchIdentity(r.Track), StringComparer.OrdinalIgnoreCase)
-            .Select(g => g
-                .OrderByDescending(r => r.TextRelevanceScore)
-                .ThenByDescending(r => r.TrustLevel)
-                .ThenByDescending(r => r.AuthenticityScore)
-                .ThenByDescending(r => r.PopularityScore)
-                .First())
+            .Select(g =>
+            {
+                var ordered = g
+                    .OrderByDescending(r => r.TextRelevanceScore)
+                    .ThenByDescending(r => r.TrustLevel)
+                    .ThenByDescending(r => r.AuthenticityScore)
+                    .ThenByDescending(r => r.PopularityScore)
+                    .ToList();
+                var winner = ordered[0];
+                for (var i = 1; i < ordered.Count; i++)
+                    winner = EnrichWinnerMetadata(winner, ordered[i]);
+                return winner;
+            })
             .OrderByDescending(r => r.TextRelevanceScore)
             .ThenByDescending(r => r.TrustLevel)
             .ThenByDescending(r => r.AuthenticityScore)
@@ -202,18 +209,48 @@ public sealed partial class TrackRankingService
         IEnumerable<RankedCandidate> ranked)
     {
         var seenSources = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        var seenRecordings = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var recordingIndices = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
         var results = new List<RankedCandidate>();
         foreach (var candidate in ranked)
         {
             var sourceKey = $"{candidate.Track.Provider.Trim()}::{candidate.Track.ExternalId.Trim()}";
-            var recordingKey = BuildSearchIdentity(candidate.Track);
-            if (!seenSources.Add(sourceKey) || !seenRecordings.Add(recordingKey))
+            if (!seenSources.Add(sourceKey))
                 continue;
+
+            var recordingKey = BuildSearchIdentity(candidate.Track);
+            if (recordingIndices.TryGetValue(recordingKey, out var winnerIndex))
+            {
+                results[winnerIndex] = EnrichWinnerMetadata(results[winnerIndex], candidate);
+                continue;
+            }
+
+            recordingIndices[recordingKey] = results.Count;
             results.Add(candidate);
         }
 
         return results;
+    }
+
+    private static RankedCandidate EnrichWinnerMetadata(RankedCandidate winner, RankedCandidate duplicate)
+    {
+        var album = string.IsNullOrWhiteSpace(winner.Track.Album) && !string.IsNullOrWhiteSpace(duplicate.Track.Album)
+            ? duplicate.Track.Album
+            : winner.Track.Album;
+        var artworkUrl = string.IsNullOrWhiteSpace(winner.Track.ArtworkUrl) && !string.IsNullOrWhiteSpace(duplicate.Track.ArtworkUrl)
+            ? duplicate.Track.ArtworkUrl
+            : winner.Track.ArtworkUrl;
+
+        if (ReferenceEquals(album, winner.Track.Album) && ReferenceEquals(artworkUrl, winner.Track.ArtworkUrl))
+            return winner;
+
+        return winner with
+        {
+            Track = winner.Track with
+            {
+                Album = album,
+                ArtworkUrl = artworkUrl
+            }
+        };
     }
 
     public static bool HasSixStrongLocalMatches(IReadOnlyList<RankedCandidate> candidates, string query)

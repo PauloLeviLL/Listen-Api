@@ -91,7 +91,7 @@ public static class CatalogEndpoints
                 if (TrackRankingService.HasSixStrongLocalMatches(cachedCandidates, q))
                     return Results.Ok(cachedCandidates.Select(candidate => candidate.Track).ToList());
 
-                var rawCandidates = await youtube.SearchDetailedAsync(q, baseUrl, limit: 24, officialOnly: true, ct);
+                var rawCandidates = await SearchTrackCandidatesAsync(youtube, q, baseUrl, limit: 24, logger, ct);
                 var ranked = ranker.RankAndFilter(rawCandidates, q, includeHighConfidence: true);
 
                 try
@@ -197,7 +197,7 @@ public static class CatalogEndpoints
                         return cachedTracks;
                     }
 
-                    var rawCandidates = await youtube.SearchDetailedAsync(trimmed, baseUrl, limit: 18, officialOnly: true, ct);
+                    var rawCandidates = await SearchTrackCandidatesAsync(youtube, trimmed, baseUrl, limit: 18, logger, ct);
                     var ranked = ranker.RankAndFilter(rawCandidates, trimmed, includeHighConfidence: true);
                     var filteredTracks = ranker.ComposeSearchResults(cachedCandidates, ranked, limit: 24);
 
@@ -304,7 +304,7 @@ public static class CatalogEndpoints
                 var overviewTask = youtube.SearchOverviewAsync(q ?? string.Empty, baseUrl, async () =>
                 {
                     if (string.IsNullOrWhiteSpace(q)) return tracks;
-                    var candidates = await youtube.SearchDetailedAsync(q, baseUrl, limit: 24, officialOnly: true, ct);
+                    var candidates = await SearchTrackCandidatesAsync(youtube, q, baseUrl, limit: 24, logger, ct);
                     var ranked = ranker.RankAndFilter(candidates, q, includeHighConfidence: true);
                     try
                     {
@@ -637,6 +637,52 @@ public static class CatalogEndpoints
                 upstream?.Dispose();
             }
         }
+    }
+
+    internal static async Task<IReadOnlyList<YouTubeSearchCandidate>> SearchTrackCandidatesAsync(
+        YouTubeProvider youtube,
+        string query,
+        string baseUrl,
+        int limit,
+        ILogger logger,
+        CancellationToken ct)
+    {
+        var ytTask = Task.Run(async () =>
+        {
+            try
+            {
+                return await youtube.SearchDetailedAsync(query, baseUrl, limit: limit, officialOnly: true, ct);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                logger.LogWarning("Perf.TrackDiscovery source=youtube outcome=failed error={ErrorType}", ex.GetType().Name);
+                return (IReadOnlyList<YouTubeSearchCandidate>)[];
+            }
+        }, ct);
+
+        var metadataTask = Task.Run(async () =>
+        {
+            try
+            {
+                return await youtube.SearchTrackMetadataAsync(query, limit: limit, ct);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                logger.LogWarning("Perf.TrackDiscovery source=deezer outcome=failed error={ErrorType}", ex.GetType().Name);
+                return (IReadOnlyList<YouTubeSearchCandidate>)[];
+            }
+        }, ct);
+
+        await Task.WhenAll(ytTask, metadataTask);
+        return (await ytTask).Concat(await metadataTask).ToList();
     }
 
     private static async Task PersistCandidatesAsync(

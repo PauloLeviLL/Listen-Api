@@ -730,6 +730,109 @@ public sealed partial class YouTubeProvider : IDisposable, Listen.Api.Services.I
         return (await SearchDetailedResultAsync(query, baseUrl, limit, officialOnly, ct)).Candidates;
     }
 
+    public async Task<IReadOnlyList<YouTubeSearchCandidate>> SearchTrackMetadataAsync(
+        string query,
+        int limit = 18,
+        CancellationToken ct = default)
+    {
+        var cleanQuery = (query ?? string.Empty).Trim();
+        if (cleanQuery.Length < 2 || limit <= 0)
+            return [];
+
+        var cacheKey = $"yt:dz-tracks:v1:{NormalizeCacheKey(cleanQuery)}:{limit}";
+        if (TryGetCacheItem<IReadOnlyList<YouTubeSearchCandidate>>(cacheKey, out var cached) && cached is not null)
+            return cached;
+
+        return await RunSingleFlightAsync(cacheKey, async () =>
+        {
+            if (TryGetCacheItem<IReadOnlyList<YouTubeSearchCandidate>>(cacheKey, out var doubleChecked) && doubleChecked is not null)
+                return doubleChecked;
+
+            var results = new List<YouTubeSearchCandidate>();
+            try
+            {
+                await WaitForGateAsync(MediaLookupSemaphore, "media_lookup", ct);
+                try
+                {
+                    using var lookupCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                    lookupCts.CancelAfter(TimeSpan.FromSeconds(4));
+                    var client = CreateClient("Deezer");
+                    var url = $"https://api.deezer.com/search?q={Uri.EscapeDataString(cleanQuery)}&limit={Math.Clamp(limit, 1, 25)}";
+                    var json = await client.GetStringAsync(url, lookupCts.Token);
+
+                    using var doc = JsonDocument.Parse(json);
+                    if (doc.RootElement.TryGetProperty("data", out var dataArr) && dataArr.ValueKind == JsonValueKind.Array)
+                    {
+                        foreach (var item in dataArr.EnumerateArray())
+                        {
+                            var trackId = item.TryGetProperty("id", out var idProp) && idProp.TryGetInt64(out var parsedId)
+                                ? parsedId
+                                : 0L;
+                            var title = item.TryGetProperty("title", out var titleProp) ? titleProp.GetString() ?? string.Empty : string.Empty;
+                            var duration = item.TryGetProperty("duration", out var durProp) && durProp.TryGetInt32(out var parsedDur)
+                                ? parsedDur
+                                : 0;
+                            var artistName = item.TryGetProperty("artist", out var artistObj)
+                                && artistObj.TryGetProperty("name", out var artistNameProp)
+                                ? artistNameProp.GetString() ?? string.Empty
+                                : string.Empty;
+                            var albumTitle = item.TryGetProperty("album", out var albumObj)
+                                && albumObj.TryGetProperty("title", out var albumTitleProp)
+                                ? albumTitleProp.GetString() ?? string.Empty
+                                : string.Empty;
+                            var cover = item.TryGetProperty("album", out var albumArtObj)
+                                ? (albumArtObj.TryGetProperty("cover_xl", out var xlProp) ? xlProp.GetString()
+                                    : albumArtObj.TryGetProperty("cover_big", out var bigProp) ? bigProp.GetString()
+                                    : albumArtObj.TryGetProperty("cover_medium", out var medProp) ? medProp.GetString()
+                                    : string.Empty)
+                                : string.Empty;
+
+                            if (trackId <= 0 || string.IsNullOrWhiteSpace(title) || string.IsNullOrWhiteSpace(artistName))
+                                continue;
+
+                            var track = new YouTubeCatalogTrack(
+                                "deezer",
+                                trackId.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                                title.Trim(),
+                                artistName.Trim(),
+                                albumTitle.Trim(),
+                                duration,
+                                cover ?? string.Empty,
+                                string.Empty);
+
+                            results.Add(new YouTubeSearchCandidate(
+                                Track: track,
+                                ChannelId: string.Empty,
+                                ChannelTitle: artistName.Trim(),
+                                Description: string.Empty,
+                                ViewCount: 0));
+
+                            if (results.Count >= limit)
+                                break;
+                        }
+                    }
+                }
+                finally
+                {
+                    MediaLookupSemaphore.Release();
+                }
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                _logger?.LogWarning("Perf.SearchTracks source=deezer outcome=failed error={ErrorType}", ex.GetType().Name);
+            }
+
+            IReadOnlyList<YouTubeSearchCandidate> finalResults = results;
+            if (finalResults.Count > 0)
+                SetCacheItem(cacheKey, finalResults, TimeSpan.FromMinutes(15));
+            return finalResults;
+        });
+    }
+
     private async Task<DetailedCandidateSearchResult> SearchDetailedResultAsync(
         string query,
         string baseUrl,
