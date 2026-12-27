@@ -833,6 +833,85 @@ public sealed partial class YouTubeProvider : IDisposable, Listen.Api.Services.I
         });
     }
 
+    public async Task<IReadOnlyList<ArtistCardDto>> SearchArtistMetadataAsync(
+        string query,
+        int limit = 8,
+        CancellationToken ct = default)
+    {
+        var cleanQuery = (query ?? string.Empty).Trim();
+        if (cleanQuery.Length < 2 || limit <= 0)
+            return [];
+
+        var cacheKey = $"yt:dz-artists:v1:{NormalizeCacheKey(cleanQuery)}:{limit}";
+        if (TryGetCacheItem<IReadOnlyList<ArtistCardDto>>(cacheKey, out var cached) && cached is not null)
+            return cached;
+
+        return await RunSingleFlightAsync(cacheKey, async () =>
+        {
+            if (TryGetCacheItem<IReadOnlyList<ArtistCardDto>>(cacheKey, out var doubleChecked) && doubleChecked is not null)
+                return doubleChecked;
+
+            var results = new List<ArtistCardDto>();
+            try
+            {
+                await WaitForGateAsync(MediaLookupSemaphore, "media_lookup", ct);
+                try
+                {
+                    using var lookupCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                    lookupCts.CancelAfter(TimeSpan.FromSeconds(4));
+                    var client = CreateClient("Deezer");
+                    var url = $"https://api.deezer.com/search/artist?q={Uri.EscapeDataString(cleanQuery)}&limit={Math.Clamp(limit, 1, 25)}";
+                    var json = await client.GetStringAsync(url, lookupCts.Token);
+
+                    using var doc = JsonDocument.Parse(json);
+                    if (doc.RootElement.TryGetProperty("data", out var dataArr) && dataArr.ValueKind == JsonValueKind.Array)
+                    {
+                        foreach (var item in dataArr.EnumerateArray())
+                        {
+                            var artistId = item.TryGetProperty("id", out var idProp) && idProp.TryGetInt64(out var parsedId)
+                                ? parsedId
+                                : 0L;
+                            var name = item.TryGetProperty("name", out var nameProp) ? nameProp.GetString() ?? string.Empty : string.Empty;
+                            var picture = item.TryGetProperty("picture_xl", out var xlProp) ? xlProp.GetString()
+                                : item.TryGetProperty("picture_big", out var bigProp) ? bigProp.GetString()
+                                : item.TryGetProperty("picture_medium", out var medProp) ? medProp.GetString()
+                                : string.Empty;
+
+                            if (artistId <= 0 || string.IsNullOrWhiteSpace(name))
+                                continue;
+
+                            results.Add(new ArtistCardDto(
+                                $"deezer-artist-{artistId}",
+                                name.Trim(),
+                                "Artista",
+                                picture ?? string.Empty));
+
+                            if (results.Count >= limit)
+                                break;
+                        }
+                    }
+                }
+                finally
+                {
+                    MediaLookupSemaphore.Release();
+                }
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                _logger?.LogWarning("Perf.SearchArtists source=deezer outcome=failed error={ErrorType}", ex.GetType().Name);
+            }
+
+            IReadOnlyList<ArtistCardDto> finalResults = results;
+            if (finalResults.Count > 0)
+                SetCacheItem(cacheKey, finalResults, TimeSpan.FromMinutes(15));
+            return finalResults;
+        });
+    }
+
     private async Task<DetailedCandidateSearchResult> SearchDetailedResultAsync(
         string query,
         string baseUrl,

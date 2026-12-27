@@ -247,6 +247,24 @@ public static class CatalogEndpoints
                 }
             }, ct);
 
+            var deezerArtistsTask = Task.Run(async () =>
+            {
+                try
+                {
+                    return await youtube.SearchArtistMetadataAsync(trimmed, limit: 8, ct);
+                }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    logger.LogWarning("Perf.CatalogArtistSearch correlation_id={CorrelationId} source=deezer outcome=failed error_type={ErrorType}",
+                        PerformanceCorrelation.CurrentId, ex.GetType().Name);
+                    return (IReadOnlyList<ArtistCardDto>)[];
+                }
+            }, ct);
+
             var artistsTask = Task.Run(async () =>
             {
                 try
@@ -257,9 +275,12 @@ public static class CatalogEndpoints
                         async () =>
                         {
                             var tracksForArtists = await tracksTask;
-                            return ct.IsCancellationRequested
-                                ? []
+                            var trackArtists = ct.IsCancellationRequested
+                                ? (IReadOnlyList<ArtistCardDto>)[]
                                 : await youtube.BuildArtistCardsFromTracksAsync(trimmed, tracksForArtists, ct);
+                            var deezerArtists = await deezerArtistsTask;
+                            return CatalogRepositoryService.MergeArtistSearchResults(
+                                trimmed, [], deezerArtists.Concat(trackArtists), limit: 12);
                         },
                         artists => SafeEmitAsync("artists", artists),
                         logger,
@@ -301,6 +322,23 @@ public static class CatalogEndpoints
                     var artistRepository = artistScope.ServiceProvider.GetRequiredService<CatalogRepositoryService>();
                     return await artistRepository.SearchCatalogArtistsAsync(q ?? string.Empty, limit: 8, ct);
                 }, ct);
+                var deezerArtistsTask = Task.Run(async () =>
+                {
+                    try
+                    {
+                        return await youtube.SearchArtistMetadataAsync(q ?? string.Empty, limit: 8, ct);
+                    }
+                    catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                    {
+                        throw;
+                    }
+                    catch (Exception ex)
+                    {
+                        logger.LogWarning("Perf.CatalogArtistSearch correlation_id={CorrelationId} source=deezer outcome=failed error_type={ErrorType}",
+                            PerformanceCorrelation.CurrentId, ex.GetType().Name);
+                        return (IReadOnlyList<ArtistCardDto>)[];
+                    }
+                }, ct);
                 var overviewTask = youtube.SearchOverviewAsync(q ?? string.Empty, baseUrl, async () =>
                 {
                     if (string.IsNullOrWhiteSpace(q)) return tracks;
@@ -319,6 +357,7 @@ public static class CatalogEndpoints
                     return tracks;
                 }, ct);
                 var overview = await overviewTask;
+                var deezerArtists = await deezerArtistsTask;
                 IReadOnlyList<ArtistCardDto> localArtists = [];
                 try
                 {
@@ -337,7 +376,7 @@ public static class CatalogEndpoints
                 overview = overview with
                 {
                     Artists = CatalogRepositoryService.MergeArtistSearchResults(
-                        q ?? string.Empty, localArtists, overview.Artists, limit: 12)
+                        q ?? string.Empty, localArtists, deezerArtists.Concat(overview.Artists), limit: 12)
                 };
                 return Results.Ok(overview);
             }
