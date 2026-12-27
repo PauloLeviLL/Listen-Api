@@ -168,6 +168,16 @@ public sealed class RecommendationService(
                 limit: 12,
                 ct);
 
+            var coldTopArtists = coldCombined
+                .Select(t => t.Artist.Trim())
+                .Where(a => !string.IsNullOrWhiteSpace(a)
+                            && !a.Equals("Artista", StringComparison.OrdinalIgnoreCase)
+                            && YouTubeProvider.IsPlausibleArtistName(a))
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .Take(4)
+                .ToList();
+            var coldArtists = BuildRecommendedArtists(coldTopArtists, coldCombined, 4);
+
             var coldPayload = new RecommendationsResponse(
                 [
                     new RecommendationShelfResponse(
@@ -184,7 +194,10 @@ public sealed class RecommendationService(
                     )
                 ],
                 coldAlbums
-            );
+            )
+            {
+                Artists = coldArtists
+            };
 
             cache.Set(cacheKey, coldPayload, TimeSpan.FromMinutes(coldAlbums.Count == 0 ? 0.5 : 10));
             logger.LogInformation("Perf.HomeAlbums correlation_id={CorrelationId} outcome=completed requested={Requested} received={Received} duration_ms={DurationMs:F1}",
@@ -347,6 +360,8 @@ public sealed class RecommendationService(
             limit: 12,
             ct);
 
+        var recommendedArtists = BuildRecommendedArtists(topArtists, allCandidates, 4);
+
         var payload = new RecommendationsResponse(
             [
                 new RecommendationShelfResponse(
@@ -363,7 +378,10 @@ public sealed class RecommendationService(
                 )
             ],
             albums
-        );
+        )
+        {
+            Artists = recommendedArtists
+        };
 
         cache.Set(cacheKey, payload, TimeSpan.FromMinutes(albums.Count == 0 ? 0.5 : 10));
         logger.LogInformation("Perf.HomeAlbums correlation_id={CorrelationId} outcome=completed requested={Requested} received={Received} duration_ms={DurationMs:F1}",
@@ -505,6 +523,34 @@ public sealed class RecommendationService(
         }
 
         return signal;
+    }
+
+    private static IReadOnlyList<ArtistCardDto> BuildRecommendedArtists(
+        IReadOnlyList<string> artistNames,
+        IReadOnlyList<YouTubeCatalogTrack> tracks,
+        int limit)
+    {
+        var firstTrackByArtist = tracks
+            .GroupBy(t => t.Artist.Trim(), StringComparer.OrdinalIgnoreCase)
+            .ToDictionary(g => g.Key, g => g.FirstOrDefault(), StringComparer.OrdinalIgnoreCase);
+
+        var result = new List<ArtistCardDto>();
+        foreach (var artist in artistNames
+                     .Where(a => !string.IsNullOrWhiteSpace(a))
+                     .Select(a => a.Trim())
+                     .Distinct(StringComparer.OrdinalIgnoreCase)
+                     .Take(limit))
+        {
+            firstTrackByArtist.TryGetValue(artist, out var track);
+            var normalized = artist.Trim().ToLowerInvariant().Replace(' ', '-');
+            result.Add(new ArtistCardDto(
+                $"artist-{normalized}",
+                artist,
+                "Artista",
+                track?.ArtworkUrl ?? string.Empty));
+        }
+
+        return result;
     }
 
     private async Task<List<YouTubeCatalogTrack>> FetchCandidatePoolAsync(

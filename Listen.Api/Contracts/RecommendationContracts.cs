@@ -38,7 +38,10 @@ public sealed record AlbumTracklistResponse(
 public sealed record RecommendationsResponse(
     IReadOnlyList<RecommendationShelfResponse> Shelves,
     IReadOnlyList<RecommendedAlbumResponse> Albums
-);
+)
+{
+    public IReadOnlyList<ArtistCardDto> Artists { get; init; } = [];
+};
 
 public sealed record PlaybackSessionDto(
     YouTubeCatalogTrack? CurrentTrack,
