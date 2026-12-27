@@ -23,7 +23,7 @@ public sealed partial class TrackRankingService
     [
         "karaoke", "instrumental", "backing track", "slowed", "sped up", "speed up",
         "8d audio", "nightcore", "cover", "drum cover", "guitar cover", "piano cover",
-        "tribute", "homenagem", "remix", "bootleg", "mashup", "megamix",
+        "tribute", "homenagem", "bootleg", "mashup", "megamix",
         "full album", "álbum completo", "compilation", "reaction", "tutorial",
         "type beat", "free beat", "tradução", "legendado", "lyrics", "lyric", "letra"
     ];
@@ -31,7 +31,8 @@ public sealed partial class TrackRankingService
     private static readonly string[] ParallelVersionKeywords =
     [
         "live", "ao vivo", "en vivo", "acoustic", "acústico", "acustico",
-        "unplugged", "demo", "parody", "paródia", "session", "sessions"
+        "unplugged", "demo", "parody", "paródia", "session", "sessions",
+        "remix", "extended"
     ];
 
     private static readonly string[] OfficialDistributionHints =
@@ -93,6 +94,7 @@ public sealed partial class TrackRankingService
                 : candidate.ChannelTitle;
 
             var evaluation = Evaluate(
+                provider: item.Provider,
                 title: item.Title,
                 artist: item.Artist,
                 channelId: candidate.ChannelId,
@@ -266,8 +268,17 @@ public sealed partial class TrackRankingService
         return topSix.Length == 6 && topSix.All(candidate => candidate.TextRelevanceScore >= minimumScore);
     }
 
-    private static string BuildSearchIdentity(YouTubeCatalogTrack track) =>
-        $"{Normalize(track.Artist)}::{Normalize(track.Title)}";
+    private static string BuildSearchIdentity(YouTubeCatalogTrack track)
+    {
+        var cleanTitle = EditionIdentityRegex().Replace(track.Title, string.Empty);
+        var normTitle = Normalize(cleanTitle);
+        if (string.IsNullOrWhiteSpace(normTitle))
+            normTitle = Normalize(track.Title);
+        return $"{Normalize(track.Artist)}::{normTitle}";
+    }
+
+    [GeneratedRegex(@"\b(remaster(?:ed)?|deluxe(?:\s+edition)?|radio\s+edit)\b", RegexOptions.IgnoreCase)]
+    private static partial Regex EditionIdentityRegex();
 
     private static (
         OfficialTrustLevel TrustLevel,
@@ -275,6 +286,7 @@ public sealed partial class TrackRankingService
         double PopularityScore,
         int TextRelevanceScore
     ) Evaluate(
+        string provider,
         string title,
         string artist,
         string channelId,
@@ -288,7 +300,14 @@ public sealed partial class TrackRankingService
         IReadOnlySet<string>? verifiedArtistNames,
         IReadOnlySet<string>? verifiedChannelIds)
     {
-        if (durationSeconds is <= 45 or > 600)
+        if (durationSeconds < 0)
+            return (OfficialTrustLevel.Rejected, 0, 0, 0);
+
+        var isMetadataOnlyProvider = string.Equals(provider, "deezer", StringComparison.OrdinalIgnoreCase);
+        if (durationSeconds == 0 && !isMetadataOnlyProvider)
+            return (OfficialTrustLevel.Rejected, 0, 0, 0);
+
+        if (durationSeconds is > 0 and < 15)
             return (OfficialTrustLevel.Rejected, 0, 0, 0);
 
         var titleLower = title.ToLowerInvariant();
@@ -305,12 +324,23 @@ public sealed partial class TrackRankingService
             }
         }
 
+        var versionAuthDelta = 0;
+        var versionPopularityDelta = 0.0;
+        var versionRelevanceDelta = 0;
         foreach (var variant in ParallelVersionKeywords)
         {
-            if (!queryLower.Contains(variant, StringComparison.OrdinalIgnoreCase)
-                && ContainsTerm(titleLower, variant))
+            if (!ContainsTerm(titleLower, variant))
+                continue;
+
+            if (queryLower.Contains(variant, StringComparison.OrdinalIgnoreCase))
             {
-                return (OfficialTrustLevel.Rejected, 0, 0, 0);
+                versionAuthDelta += 25;
+                versionRelevanceDelta += 15;
+            }
+            else
+            {
+                versionAuthDelta -= 30;
+                versionPopularityDelta -= 15.0;
             }
         }
 
@@ -360,17 +390,21 @@ public sealed partial class TrackRankingService
             authScore += 55;
 
         var normTitle = Normalize(title);
-        var textRelevanceScore = ScoreTextRelevance(normTitle, normArtist, normalizedQuery, queryTokens);
+        var textRelevanceScore = ScoreTextRelevance(normTitle, normArtist, normalizedQuery, queryTokens) + versionRelevanceDelta;
         if (!string.IsNullOrWhiteSpace(normalizedQuery)
             && textRelevanceScore < MinimumTextRelevanceScore)
             return (OfficialTrustLevel.Rejected, 0, 0, textRelevanceScore);
 
+        authScore += versionAuthDelta;
+
         if (string.IsNullOrWhiteSpace(normalizedQuery) && authScore < 45 && !hasDistributionHint)
             return (OfficialTrustLevel.Rejected, authScore, 0, textRelevanceScore);
 
-        double popularityScore = viewCount > 0 ? Math.Log10(viewCount + 1) * 10.0 : 10.0;
+        double popularityScore = (viewCount > 0 ? Math.Log10(viewCount + 1) * 10.0 : 10.0) + versionPopularityDelta;
         if (durationSeconds is >= 90 and <= 420)
             popularityScore += 10.0;
+        else if (durationSeconds is > 0 and <= 45 or > 600)
+            popularityScore -= 5.0;
 
         if (isConfirmedOfficial)
             return (OfficialTrustLevel.ConfirmedOfficial, authScore, popularityScore, textRelevanceScore);
@@ -408,7 +442,8 @@ public sealed partial class TrackRankingService
 
         var coverage = matchedTokens / (double)queryTokens.Length;
         score += (int)Math.Round(coverage * 40);
-        score -= (queryTokens.Length - matchedTokens) * 20;
+        var missingPenalty = matchedTokens > 0 && coverage >= 0.5 ? 10 : 20;
+        score -= (queryTokens.Length - matchedTokens) * missingPenalty;
         return score;
     }
 
