@@ -94,7 +94,6 @@ partial class ListenDbContextModelSnapshot : ModelSnapshot
                     .HasColumnType("character varying(128)");
 
                 b.Property<string>("SearchNormalizedName")
-                    .IsRequired()
                     .HasMaxLength(200)
                     .HasColumnType("character varying(200)");
 
