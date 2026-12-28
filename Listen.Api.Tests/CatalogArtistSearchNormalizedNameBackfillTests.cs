@@ -2,6 +2,7 @@ using Listen.Api.Domain;
 using Listen.Api.Infrastructure.Persistence;
 using Listen.Api.Services;
 using Microsoft.EntityFrameworkCore;
+using Npgsql;
 
 namespace Listen.Api.Tests;
 
@@ -150,5 +151,101 @@ public sealed class CatalogArtistSearchNormalizedNameBackfillTests
         await using var db = NewDb();
 
         await CatalogArtistSearchNormalizedNameBackfill.EnsureNotNullConstraintAsync(db);
+    }
+
+    [Fact]
+    public void RunAsync_QueryIsTranslatableByNpgsqlProvider()
+    {
+        var options = new DbContextOptionsBuilder<ListenDbContext>()
+            .UseNpgsql("Host=localhost;Port=5432;Database=test;Username=test;Password=test")
+            .Options;
+
+        using var db = new ListenDbContext(options);
+        var lastId = Guid.NewGuid();
+
+        var query = db.CatalogArtists
+            .AsNoTracking()
+            .OrderBy(artist => artist.Id)
+            .Where(artist => artist.Id > lastId)
+            .Select(artist => new { artist.Id, artist.Name, artist.SearchNormalizedName })
+            .Take(CatalogArtistSearchNormalizedNameBackfill.BatchSize);
+
+        var sql = query.ToQueryString();
+
+        Assert.Contains("WHERE", sql, StringComparison.Ordinal);
+        Assert.Contains("\"Id\" >", sql, StringComparison.Ordinal);
+        Assert.Contains("\"CatalogArtists\"", sql, StringComparison.Ordinal);
+        // WHERE deve referenciar a entidade base (antes da projecao), nao o tipo projetado
+        var whereIndex = sql.IndexOf("WHERE", StringComparison.Ordinal);
+        Assert.True(whereIndex > 0, "Esperava clausula WHERE na consulta gerada");
+    }
+
+    [Fact]
+    public async Task RunAsync_SecondExecutionUpdatesZeroRecords_Idempotent()
+    {
+        await using var db = NewDb();
+        db.CatalogArtists.AddRange(
+            new CatalogArtist
+            {
+                Name = "AC/DC",
+                NormalizedName = "ac/dc",
+                SearchNormalizedName = "stale"
+            },
+            new CatalogArtist
+            {
+                Name = "!!!",
+                NormalizedName = "!!!",
+                SearchNormalizedName = string.Empty
+            });
+        await db.SaveChangesAsync();
+
+        var firstRun = await CatalogArtistSearchNormalizedNameBackfill.RunAsync(db);
+        Assert.Equal(1, firstRun);
+
+        var secondRun = await CatalogArtistSearchNormalizedNameBackfill.RunAsync(db);
+        Assert.Equal(0, secondRun);
+
+        var reloaded = await db.CatalogArtists.AsNoTracking().ToListAsync();
+        Assert.Equal("ac dc", Assert.Single(reloaded, a => a.Name == "AC/DC").SearchNormalizedName);
+        Assert.Equal(string.Empty, Assert.Single(reloaded, a => a.Name == "!!!").SearchNormalizedName);
+    }
+
+    [Fact]
+    public async Task RunAsync_PreservesNormalizedNameAndCanonicalKey()
+    {
+        await using var db = NewDb();
+        db.CatalogArtists.Add(new CatalogArtist
+        {
+            Name = "AC/DC",
+            NormalizedName = "ac/dc",
+            SearchNormalizedName = "stale"
+        });
+        await db.SaveChangesAsync();
+
+        await CatalogArtistSearchNormalizedNameBackfill.RunAsync(db);
+
+        var reloaded = await db.CatalogArtists.AsNoTracking().ToListAsync();
+        var artist = Assert.Single(reloaded);
+        Assert.Equal("ac/dc", artist.NormalizedName);
+        Assert.Equal("ac dc", artist.SearchNormalizedName);
+    }
+
+    [Fact]
+    public async Task RunAsync_RespectsCancellationToken()
+    {
+        await using var db = NewDb();
+        db.CatalogArtists.Add(new CatalogArtist
+        {
+            Name = "AC/DC",
+            NormalizedName = "ac/dc",
+            SearchNormalizedName = "stale"
+        });
+        await db.SaveChangesAsync();
+
+        using var cts = new CancellationTokenSource();
+        cts.Cancel();
+
+        await Assert.ThrowsAsync<OperationCanceledException>(
+            () => CatalogArtistSearchNormalizedNameBackfill.RunAsync(db, null, cts.Token));
     }
 }

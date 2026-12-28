@@ -1,3 +1,4 @@
+using Listen.Api.Domain;
 using Listen.Api.Infrastructure.Persistence;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging;
@@ -18,18 +19,18 @@ internal static class CatalogArtistSearchNormalizedNameBackfill
 
         while (true)
         {
-            var query = db.CatalogArtists
+            IQueryable<CatalogArtist> query = db.CatalogArtists
                 .AsNoTracking()
-                .OrderBy(artist => artist.Id)
-                .Select(artist => new ArtistEntry(
-                    artist.Id,
-                    artist.Name,
-                    artist.SearchNormalizedName));
+                .OrderBy(artist => artist.Id);
 
             if (lastId.HasValue)
                 query = query.Where(artist => artist.Id > lastId.Value);
 
             var batch = await query
+                .Select(artist => new ArtistEntry(
+                    artist.Id,
+                    artist.Name,
+                    artist.SearchNormalizedName))
                 .Take(BatchSize)
                 .ToListAsync(ct);
 
@@ -118,5 +119,5 @@ internal static class CatalogArtistSearchNormalizedNameBackfill
             ct);
     }
 
-    private sealed record ArtistEntry(Guid Id, string Name, string SearchNormalizedName);
+    private sealed record ArtistEntry(Guid Id, string Name, string? SearchNormalizedName);
 }
