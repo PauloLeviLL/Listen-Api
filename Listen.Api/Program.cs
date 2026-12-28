@@ -201,12 +201,66 @@ var app = builder.Build();
 app.UseMiddleware<ApiPerformanceMiddleware>();
 
 using (var scope = app.Services.CreateScope())
-{
-    var db = scope.ServiceProvider.GetRequiredService<ListenDbContext>();
-    await db.Database.MigrateAsync();
-    app.Logger.LogInformation("Perf.Startup milestone=database_migration_complete elapsed_ms={ElapsedMs:F1}", startupTimer.Elapsed.TotalMilliseconds);
-    await CatalogArtistSearchNormalizedNameBackfill.RunAsync(db, app.Logger);
-}
+  {
+      var db = scope.ServiceProvider.GetRequiredService<ListenDbContext>();
+      var connectionString = db.Database.GetConnectionString();
+      using var lockConnection = new Npgsql.NpgsqlConnection(connectionString);
+      await lockConnection.OpenAsync();
+      var lockAcquired = false;
+      var lockTimeout = TimeSpan.FromSeconds(30);
+      var started = DateTime.UtcNow;
+      while (!lockAcquired)
+      {
+          await using var cmd = new Npgsql.NpgsqlCommand("SELECT pg_try_advisory_lock(42424242)", lockConnection);
+          lockAcquired = (bool)(await cmd.ExecuteScalarAsync() ?? false);
+          if (!lockAcquired)
+          {
+              if (DateTime.UtcNow - started >= lockTimeout)
+                  throw new TimeoutException("Não foi possível adquirir o advisory lock de inicialização.");
+              await Task.Delay(250);
+          }
+      }
+
+      using var protectedCts = new CancellationTokenSource();
+      System.Data.StateChangeEventHandler stateChangeHandler = (_, e) =>
+      {
+          if (e.CurrentState != System.Data.ConnectionState.Open)
+              protectedCts.Cancel();
+      };
+      lockConnection.StateChange += stateChangeHandler;
+
+      Exception? startupException = null;
+      try
+      {
+          await db.Database.MigrateAsync(protectedCts.Token);
+          app.Logger.LogInformation("Perf.Startup milestone=database_migration_complete elapsed_ms={ElapsedMs:F1}", startupTimer.Elapsed.TotalMilliseconds);
+          await CatalogArtistSearchNormalizedNameBackfill.RunAsync(db, app.Logger, protectedCts.Token);
+          await CatalogArtistSearchNormalizedNameBackfill.EnsureNotNullConstraintAsync(db, protectedCts.Token);
+      }
+      catch (Exception ex)
+      {
+          startupException = ex;
+          throw;
+      }
+      finally
+      {
+          lockConnection.StateChange -= stateChangeHandler;
+
+          try
+          {
+              await using var unlockCmd = new Npgsql.NpgsqlCommand("SELECT pg_advisory_unlock(42424242)", lockConnection);
+              var unlocked = (bool)(await unlockCmd.ExecuteScalarAsync() ?? false);
+              if (!unlocked)
+                  app.Logger.LogWarning("Falha ao liberar o advisory lock de inicialização (chave 42424242).");
+          }
+          catch (Exception ex)
+          {
+              app.Logger.LogError(ex, "Exceção ao liberar o advisory lock de inicialização (chave 42424242).");
+          }
+          if (startupException is not null)
+              throw startupException;
+      }
+  }
 
 app.UseCors();
 app.UseRateLimiter();
