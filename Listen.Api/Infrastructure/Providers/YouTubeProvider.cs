@@ -4241,7 +4241,6 @@ public sealed partial class YouTubeProvider : IDisposable, Listen.Api.Services.I
                         var wideBanner = bannerMatches
                             .Select(m => m.Value.Replace(@"\u0026", "&"))
                             .Where(u =>
-                                !u.Contains("fcrop64=", StringComparison.OrdinalIgnoreCase) &&
                                 (u.Contains("w2560", StringComparison.OrdinalIgnoreCase) ||
                                  u.Contains("w2120", StringComparison.OrdinalIgnoreCase) ||
                                  u.Contains("w1707", StringComparison.OrdinalIgnoreCase) ||
