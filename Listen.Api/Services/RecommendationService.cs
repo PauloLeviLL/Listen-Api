@@ -810,11 +810,11 @@ public sealed class RecommendationService(
                         first.Album.Trim(),
                         first.Artist.Trim(),
                         first.ArtworkUrl ?? string.Empty,
-                        uniqueTracks.Count,
-                        uniqueTracks,
+                        0,
+                        Array.Empty<YouTubeCatalogTrack>(),
                         SourceProvider: null,
                         SourceAlbumId: null,
-                        TracksLoaded: true)
+                        TracksLoaded: false)
                 };
             })
             .OrderByDescending(x => x.Score)

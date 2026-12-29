@@ -441,6 +441,52 @@ public static class CatalogEndpoints
             }
         });
 
+        group.MapGet("/albums/resolve-tracks", async (
+            string artist,
+            string album,
+            HttpContext http,
+            YouTubeProvider youtube,
+            ILogger<YouTubeProvider> logger,
+            CancellationToken ct) =>
+        {
+            var timer = Stopwatch.StartNew();
+            try
+            {
+                if (string.IsNullOrWhiteSpace(artist) || string.IsNullOrWhiteSpace(album))
+                    return Results.BadRequest(new { message = "artist e album são obrigatórios." });
+                if (artist.Length > 200 || album.Length > 200)
+                    return Results.BadRequest(new { message = "Parâmetros muito longos." });
+
+                var baseUrl = $"{http.Request.Scheme}://{http.Request.Host}";
+                var candidates = await youtube.GetArtistAlbumsAsync(artist.Trim(), baseUrl, ct);
+                var matches = candidates.Where(c =>
+                    string.Equals(c.Artist.Trim(), artist.Trim(), StringComparison.OrdinalIgnoreCase) &&
+                    string.Equals(c.Title.Trim(), album.Trim(), StringComparison.OrdinalIgnoreCase) &&
+                    !string.IsNullOrWhiteSpace(c.SourceProvider) &&
+                    !string.IsNullOrWhiteSpace(c.SourceAlbumId)).ToList();
+
+                if (matches.Count != 1)
+                {
+                    return Results.Ok(new AlbumTracklistResponse("not_found", 0, Array.Empty<YouTubeCatalogTrack>()));
+                }
+
+                var chosen = matches[0];
+                var result = await youtube.GetAlbumTracksAsync(chosen.SourceProvider!, chosen.SourceAlbumId!, artist.Trim(), album.Trim(), baseUrl, ct);
+                timer.Stop();
+                logger.LogInformation("Perf.AlbumResolveEndpoint correlation_id={CorrelationId} outcome={Outcome} tracks={TrackCount}",
+                    PerformanceCorrelation.CurrentId, result.Status, result.Tracks.Count);
+                return Results.Ok(result);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                logger.LogWarning(ex, "Perf.AlbumResolveEndpoint outcome=error");
+                return Results.Problem("Não foi possível resolver a tracklist.", statusCode: StatusCodes.Status502BadGateway);
+            }
+        });
         group.MapGet("/albums/{provider}/{albumId}/tracks", async (
             string provider,
             string albumId,
