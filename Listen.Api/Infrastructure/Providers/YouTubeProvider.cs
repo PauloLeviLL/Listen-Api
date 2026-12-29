@@ -4175,9 +4175,7 @@ public sealed partial class YouTubeProvider : IDisposable, Listen.Api.Services.I
                 if (TryGetCacheItem<ArtistVisualMedia>(cacheKey, out var innerCached) && innerCached is not null)
                     return innerCached;
 
-                using var lookupCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-                lookupCts.CancelAfter(TimeSpan.FromSeconds(4));
-                var token = lookupCts.Token;
+                var token = ct;
 
                 ChannelSearchResult? bestChannel = null;
                 var scannedChannels = 0;
@@ -4231,10 +4229,12 @@ public sealed partial class YouTubeProvider : IDisposable, Listen.Api.Services.I
 
                     try
                     {
+                        using var bannerCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                        bannerCts.CancelAfter(TimeSpan.FromSeconds(4));
                         var mediaClient = CreateClient("MediaLookup");
                         var html = await mediaClient.GetStringAsync(
                             $"https://www.youtube.com/channel/{bestChannel.Id.Value}",
-                            token);
+                            bannerCts.Token);
 
                         var bannerMatches = BannerUrlRegex().Matches(html);
 
@@ -4264,7 +4264,9 @@ public sealed partial class YouTubeProvider : IDisposable, Listen.Api.Services.I
 
                 if (string.IsNullOrWhiteSpace(bannerUrl))
                 {
-                    bannerUrl = await ResolveFallbackWideBannerAsync(clean, token);
+                    using var fallbackCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                    fallbackCts.CancelAfter(TimeSpan.FromSeconds(4));
+                    bannerUrl = await ResolveFallbackWideBannerAsync(clean, fallbackCts.Token);
                 }
 
                 if (string.IsNullOrWhiteSpace(avatarUrl))
@@ -4294,8 +4296,8 @@ public sealed partial class YouTubeProvider : IDisposable, Listen.Api.Services.I
                     string.IsNullOrWhiteSpace(avatarUrl) ? null : avatarUrl,
                     string.IsNullOrWhiteSpace(bannerUrl) ? null : bannerUrl
                 );
-                var hasAny = media.AvatarUrl is not null || media.BannerUrl is not null;
-                SetCacheItem(cacheKey, media, hasAny ? TimeSpan.FromHours(6) : TimeSpan.FromMinutes(20));
+                var hasBanner = media.BannerUrl is not null;
+                SetCacheItem(cacheKey, media, hasBanner ? TimeSpan.FromHours(6) : TimeSpan.FromMinutes(20));
                 return media;
             }
             catch (OperationCanceledException) when (!ct.IsCancellationRequested)
