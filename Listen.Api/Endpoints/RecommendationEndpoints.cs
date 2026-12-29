@@ -1,4 +1,5 @@
 using System.Security.Claims;
+using System.Text.RegularExpressions;
 using Listen.Api.Contracts;
 using Listen.Api.Domain;
 using Listen.Api.Infrastructure.Persistence;
@@ -71,42 +72,41 @@ public static class RecommendationEndpoints
                 listenBrainzOptions.Value.MaxTrackRadioCandidatesToResolve,
                 listenBrainzOptions.Value.MaxSimilarArtists);
 
-            // Resolve seed track metadata from catalog
-            var source = await db.CatalogTrackSources
-                .AsNoTracking()
-                .Include(s => s.Track).ThenInclude(t => t.Artist)
-                .Include(s => s.Track).ThenInclude(t => t.Album)
-                .FirstOrDefaultAsync(s => s.Provider == provider && s.ProviderTrackId == externalId, ct);
+            // Resolve seed track metadata from catalog (apenas fontes reproduzíveis elegíveis)
+            var baseUrlForSeed = $"{http.Request.Scheme}://{http.Request.Host}";
+            var rejectedSeed = ValidateSeedReference(provider, externalId, out var normalizedProvider, out var normalizedExternalId);
+            if (rejectedSeed is not null)
+                return rejectedSeed;
+
+            var source = await FindEligibleCatalogSeedSourceAsync(db, normalizedProvider, normalizedExternalId, ct);
 
             YouTubeCatalogTrack seed;
             if (source is not null)
             {
+                var cleanSourceId = CatalogPlaybackReference.NormalizeExternalId(source.ProviderTrackId);
                 seed = new YouTubeCatalogTrack(
-                    source.Provider,
-                    source.ProviderTrackId,
+                    CatalogPlaybackReference.YouTubeProviderName,
+                    cleanSourceId,
                     source.Track.Title,
                     source.Track.Artist.Name,
                     source.Track.Album?.Title ?? string.Empty,
                     source.Track.DurationSeconds,
                     source.Track.CoverUrl ?? string.Empty,
-                    $"{http.Request.Scheme}://{http.Request.Host}/api/catalog/stream/{source.ProviderTrackId}");
+                    CatalogPlaybackReference.BuildCatalogStreamUrl(baseUrlForSeed, source.Provider, cleanSourceId));
             }
             else
             {
                 // A YouTube provider ID is an identifier, not a text query. Resolve its metadata
                 // directly so MusicBrainz receives the actual track identity for every UI source.
-                if (!string.Equals(provider, "youtube", StringComparison.OrdinalIgnoreCase))
-                    return Results.NotFound(new { message = "A faixa inicial não está vinculada ao catálogo reproduzível." });
                 YouTubeCatalogTrack? found = null;
-                var baseUrlForSeed = $"{http.Request.Scheme}://{http.Request.Host}";
                 try
                 {
-                    found = await youtube.GetTrackByIdAsync(externalId, baseUrlForSeed, ct);
+                    found = await youtube.GetTrackByIdAsync(normalizedExternalId, baseUrlForSeed, ct);
                 }
                 catch (YouTubeTemporarilyUnavailableException ex)
                 {
                     logger.LogWarning(ex, "TrackRadio seed metadata temporarily unavailable correlation_id={CorrelationId}", PerformanceCorrelation.CurrentId);
-                    found = await catalogLookup.FindSeedMetadataAsync(provider, externalId, baseUrlForSeed, ct);
+                    found = await catalogLookup.FindSeedMetadataAsync(normalizedProvider, normalizedExternalId, baseUrlForSeed, ct);
                     if (found is null)
                     {
                         if (ex.RetryAfter is { } retryAfter && retryAfter > TimeSpan.Zero)
@@ -119,7 +119,7 @@ public static class RecommendationEndpoints
                 catch (YouTubeMetadataResolutionException ex)
                 {
                     logger.LogWarning(ex, "TrackRadio seed metadata resolution failed correlation_id={CorrelationId}", PerformanceCorrelation.CurrentId);
-                    found = await catalogLookup.FindSeedMetadataAsync(provider, externalId, baseUrlForSeed, ct);
+                    found = await catalogLookup.FindSeedMetadataAsync(normalizedProvider, normalizedExternalId, baseUrlForSeed, ct);
                     if (found is null)
                     {
                         return Results.Problem(statusCode: StatusCodes.Status503ServiceUnavailable,
@@ -131,9 +131,15 @@ public static class RecommendationEndpoints
                     logger.LogInformation(ex, "TrackRadio seed video is missing or unavailable correlation_id={CorrelationId}", PerformanceCorrelation.CurrentId);
                     return Results.NotFound(new { message = "A faixa inicial não foi encontrada ou está indisponível no YouTube." });
                 }
-                if (found is null)
+                if (found is null || !CatalogPlaybackReference.HasPlayableYouTubeReference(found))
                     return Results.NotFound(new { message = "Identificador de faixa inválido ou vídeo não encontrado." });
-                seed = found;
+                var cleanFoundId = CatalogPlaybackReference.NormalizeExternalId(found.ExternalId);
+                seed = found with
+                {
+                    Provider = CatalogPlaybackReference.YouTubeProviderName,
+                    ExternalId = cleanFoundId,
+                    StreamUrl = CatalogPlaybackReference.BuildCatalogStreamUrl(baseUrlForSeed, found.Provider, cleanFoundId)
+                };
             }
 
             var excluded = (exclude ?? string.Empty)
@@ -178,22 +184,7 @@ public static class RecommendationEndpoints
             }
             if (effectiveTemporarilyUnavailable && candidates.RetryAfter is { } partialRetryAfter && partialRetryAfter > TimeSpan.Zero)
                 http.Response.Headers.RetryAfter = Math.Ceiling(partialRetryAfter.TotalSeconds).ToString(System.Globalization.CultureInfo.InvariantCulture);
-            var userSignals = await db.UserTrackSignals
-                .AsNoTracking()
-                .Where(s => s.UserId == userId)
-                .OrderByDescending(s => s.LastInteractedAtUtc)
-                .Take(250)
-                .ToListAsync(ct);
-            var playlistTrackKeys = (await db.Playlists
-                .AsNoTracking()
-                .Where(p => p.UserId == userId)
-                .SelectMany(p => p.Tracks)
-                .Select(t => new { t.Artist, t.Title })
-                .Take(200)
-                .ToListAsync(ct))
-                .Select(t => YouTubeProvider.BuildCanonicalTrackKey(t.Artist, t.Title))
-                .Where(key => !string.IsNullOrWhiteSpace(key))
-                .ToHashSet(StringComparer.OrdinalIgnoreCase);
+            var (userSignals, playlistTrackKeys) = await LoadTrackRadioAffinityPoolsAsync(db, userId, ct);
             var ranked = recommender.RankTrackRadioCandidates(seed, candidates.Candidates, userSignals, playlistTrackKeys);
             var batch = trackRadioBatchSelector.Select(ranked, normalizedLimit, excluded);
             var tracks = batch.Candidates.Select(candidate => candidate.Track).ToArray();
@@ -223,6 +214,154 @@ public static class RecommendationEndpoints
         });
 
         return app;
+    }
+
+    internal const int TrackRadioSignalPoolLimit = 250;
+    internal const int TrackRadioPlaylistPoolLimit = 200;
+
+    internal static async Task<(IReadOnlyList<UserTrackSignal> UserSignals, IReadOnlySet<string> PlaylistTrackKeys)>
+        LoadTrackRadioAffinityPoolsAsync(
+            ListenDbContext db,
+            Guid userId,
+            CancellationToken ct = default)
+    {
+        var userSignals = await LoadTrackRadioUserSignalsAsync(db, userId, ct);
+        var playlistTrackKeys = await LoadTrackRadioPlaylistKeysAsync(db, userId, ct);
+        return (userSignals, playlistTrackKeys);
+    }
+
+    internal static async Task<IReadOnlyList<UserTrackSignal>> LoadTrackRadioUserSignalsAsync(
+        ListenDbContext db,
+        Guid userId,
+        CancellationToken ct = default)
+    {
+        var primarySignals = await BuildTrackRadioSignalPoolQuery(db, userId, playableYouTubeOnly: false)
+            .ToListAsync(ct);
+        if (primarySignals.Count < TrackRadioSignalPoolLimit)
+            return primarySignals;
+
+        var playableSignals = await BuildTrackRadioSignalPoolQuery(db, userId, playableYouTubeOnly: true)
+            .ToListAsync(ct);
+        return primarySignals
+            .Concat(playableSignals)
+            .DistinctBy(s => s.Id)
+            .ToList();
+    }
+
+    internal static IQueryable<UserTrackSignal> BuildTrackRadioSignalPoolQuery(
+        ListenDbContext db,
+        Guid userId,
+        bool playableYouTubeOnly)
+    {
+        IQueryable<UserTrackSignal> query = db.UserTrackSignals
+            .AsNoTracking()
+            .Where(s => s.UserId == userId);
+
+        if (playableYouTubeOnly)
+        {
+            query = query.Where(s =>
+                s.Provider.Trim().ToLower() == CatalogPlaybackReference.YouTubeProviderName
+                && Regex.IsMatch(s.ExternalId.Trim(), CatalogPlaybackReference.YouTubeVideoIdPattern));
+        }
+
+        return query
+            .OrderByDescending(s => s.LastInteractedAtUtc)
+            .ThenByDescending(s => s.Id)
+            .Take(TrackRadioSignalPoolLimit);
+    }
+
+    internal static async Task<IReadOnlySet<string>> LoadTrackRadioPlaylistKeysAsync(
+        ListenDbContext db,
+        Guid userId,
+        CancellationToken ct = default)
+    {
+        var primaryTracks = await BuildTrackRadioPlaylistPoolQuery(db, userId, playableYouTubeOnly: false)
+            .Select(t => new { t.Id, t.Artist, t.Title })
+            .ToListAsync(ct);
+        if (primaryTracks.Count >= TrackRadioPlaylistPoolLimit)
+        {
+            var playableTracks = await BuildTrackRadioPlaylistPoolQuery(db, userId, playableYouTubeOnly: true)
+                .Select(t => new { t.Id, t.Artist, t.Title })
+                .ToListAsync(ct);
+            primaryTracks = primaryTracks
+                .Concat(playableTracks)
+                .DistinctBy(t => t.Id)
+                .ToList();
+        }
+
+        return primaryTracks
+            .Select(t => YouTubeProvider.BuildCanonicalTrackKey(t.Artist, t.Title))
+            .Where(key => !string.IsNullOrWhiteSpace(key))
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+    }
+
+    internal static IQueryable<PlaylistTrack> BuildTrackRadioPlaylistPoolQuery(
+        ListenDbContext db,
+        Guid userId,
+        bool playableYouTubeOnly)
+    {
+        IQueryable<PlaylistTrack> query = db.Playlists
+            .AsNoTracking()
+            .Where(p => p.UserId == userId)
+            .SelectMany(p => p.Tracks);
+
+        if (playableYouTubeOnly)
+        {
+            query = query.Where(t =>
+                t.Provider.Trim().ToLower() == CatalogPlaybackReference.YouTubeProviderName
+                && Regex.IsMatch(t.ExternalId.Trim(), CatalogPlaybackReference.YouTubeVideoIdPattern));
+        }
+
+        // Most recently added tracks are prioritized; Id descending breaks ties deterministically.
+        return query
+            .OrderByDescending(t => t.AddedAtUtc)
+            .ThenByDescending(t => t.Id)
+            .Take(TrackRadioPlaylistPoolLimit);
+    }
+
+    internal static IResult? ValidateSeedReference(
+        string? provider,
+        string? externalId,
+        out string normalizedProvider,
+        out string normalizedExternalId)
+    {
+        normalizedProvider = CatalogPlaybackReference.NormalizeProvider(provider);
+        normalizedExternalId = CatalogPlaybackReference.NormalizeExternalId(externalId);
+
+        if (!string.Equals(normalizedProvider, CatalogPlaybackReference.YouTubeProviderName, StringComparison.Ordinal))
+            return Results.NotFound(new { message = "A faixa inicial não está vinculada ao catálogo reproduzível." });
+
+        if (!CatalogPlaybackReference.HasPlayableYouTubeReference(normalizedProvider, normalizedExternalId))
+            return Results.NotFound(new { message = "Identificador de faixa inválido ou vídeo não encontrado." });
+
+        return null;
+    }
+
+    internal static async Task<CatalogTrackSource?> FindEligibleCatalogSeedSourceAsync(
+        ListenDbContext db,
+        string? provider,
+        string? externalId,
+        CancellationToken ct = default)
+    {
+        if (!CatalogPlaybackReference.HasPlayableYouTubeReference(provider, externalId))
+            return null;
+
+        var cleanProvider = CatalogPlaybackReference.NormalizeProvider(provider);
+        var cleanExternalId = CatalogPlaybackReference.NormalizeExternalId(externalId);
+
+        var source = await db.CatalogTrackSources
+            .AsNoTracking()
+            .Include(s => s.Track).ThenInclude(t => t.Artist)
+            .Include(s => s.Track).ThenInclude(t => t.Album)
+            .FirstOrDefaultAsync(
+                s => s.TrustLevel != OfficialTrustLevel.Rejected
+                     && s.Provider.Trim().ToLower() == cleanProvider
+                     && s.ProviderTrackId.Trim() == cleanExternalId,
+                ct);
+
+        return source is not null && CatalogPlaybackReference.HasPlayableYouTubeReference(source.Provider, source.ProviderTrackId)
+            ? source
+            : null;
     }
 
     private static bool TryGetUserId(ClaimsPrincipal principal, out Guid userId)

@@ -133,15 +133,13 @@ public sealed partial class TrackRankingService
             .Select(g =>
             {
                 var ordered = g
-                    .OrderByDescending(r => r.TextRelevanceScore)
+                    .OrderByDescending(r => HasPlayableYouTubeSource(r.Track))
+                    .ThenByDescending(r => r.TextRelevanceScore)
                     .ThenByDescending(r => r.TrustLevel)
                     .ThenByDescending(r => r.AuthenticityScore)
                     .ThenByDescending(r => r.PopularityScore)
                     .ToList();
-                var winner = ordered[0];
-                for (var i = 1; i < ordered.Count; i++)
-                    winner = EnrichWinnerMetadata(winner, ordered[i]);
-                return winner;
+                return SelectRecordingWinner(ordered);
             })
             .OrderByDescending(r => r.TextRelevanceScore)
             .ThenByDescending(r => r.TrustLevel)
@@ -211,27 +209,58 @@ public sealed partial class TrackRankingService
         IEnumerable<RankedCandidate> ranked)
     {
         var seenSources = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        var recordingIndices = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
-        var results = new List<RankedCandidate>();
+        var uniqueSources = new List<RankedCandidate>();
         foreach (var candidate in ranked)
         {
             var sourceKey = $"{candidate.Track.Provider.Trim()}::{candidate.Track.ExternalId.Trim()}";
-            if (!seenSources.Add(sourceKey))
-                continue;
-
-            var recordingKey = BuildSearchIdentity(candidate.Track);
-            if (recordingIndices.TryGetValue(recordingKey, out var winnerIndex))
-            {
-                results[winnerIndex] = EnrichWinnerMetadata(results[winnerIndex], candidate);
-                continue;
-            }
-
-            recordingIndices[recordingKey] = results.Count;
-            results.Add(candidate);
+            if (seenSources.Add(sourceKey))
+                uniqueSources.Add(candidate);
         }
 
-        return results;
+        return uniqueSources
+            .GroupBy(candidate => BuildSearchIdentity(candidate.Track), StringComparer.OrdinalIgnoreCase)
+            .Select(group =>
+            {
+                var orderedGroup = group
+                    .OrderByDescending(candidate => HasPlayableYouTubeSource(candidate.Track))
+                    .ThenByDescending(candidate => candidate.TextRelevanceScore)
+                    .ThenByDescending(candidate => candidate.TrustLevel)
+                    .ThenByDescending(candidate => candidate.AuthenticityScore)
+                    .ThenByDescending(candidate => candidate.PopularityScore)
+                    .ThenBy(candidate => candidate.Track.Provider, StringComparer.OrdinalIgnoreCase)
+                    .ThenBy(candidate => candidate.Track.ExternalId, StringComparer.OrdinalIgnoreCase)
+                    .ToList();
+                return SelectRecordingWinner(orderedGroup);
+            })
+            .OrderByDescending(candidate => candidate.TextRelevanceScore)
+            .ThenByDescending(candidate => candidate.TrustLevel)
+            .ThenByDescending(candidate => candidate.AuthenticityScore)
+            .ThenByDescending(candidate => candidate.PopularityScore)
+            .ThenBy(candidate => candidate.Track.Provider, StringComparer.OrdinalIgnoreCase)
+            .ThenBy(candidate => candidate.Track.ExternalId, StringComparer.OrdinalIgnoreCase)
+            .ToList();
     }
+
+    private static RankedCandidate SelectRecordingWinner(IReadOnlyList<RankedCandidate> orderedGroup)
+    {
+        var maxTextRelevance = orderedGroup[0].TextRelevanceScore;
+        for (var i = 1; i < orderedGroup.Count; i++)
+        {
+            if (orderedGroup[i].TextRelevanceScore > maxTextRelevance)
+                maxTextRelevance = orderedGroup[i].TextRelevanceScore;
+        }
+
+        var winner = orderedGroup[0];
+        for (var i = 1; i < orderedGroup.Count; i++)
+            winner = EnrichWinnerMetadata(winner, orderedGroup[i]);
+
+        return winner.TextRelevanceScore == maxTextRelevance
+            ? winner
+            : winner with { TextRelevanceScore = maxTextRelevance };
+    }
+
+    internal static bool HasPlayableYouTubeSource(YouTubeCatalogTrack? track) =>
+        CatalogPlaybackReference.HasPlayableYouTubeReference(track);
 
     private static RankedCandidate EnrichWinnerMetadata(RankedCandidate winner, RankedCandidate duplicate)
     {
@@ -257,11 +286,15 @@ public sealed partial class TrackRankingService
 
     public static bool HasSixStrongLocalMatches(IReadOnlyList<RankedCandidate> candidates, string query)
     {
+        if (candidates is null || candidates.Count < 6)
+            return false;
+
         var queryTokenCount = Normalize(query)
             .Split(' ', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
             .Count(token => token.Length >= 2);
         var minimumScore = queryTokenCount == 1 ? 180 : 100;
         var topSix = candidates
+            .Where(candidate => HasPlayableYouTubeSource(candidate.Track))
             .DistinctBy(candidate => BuildSearchIdentity(candidate.Track), StringComparer.OrdinalIgnoreCase)
             .Take(6)
             .ToArray();

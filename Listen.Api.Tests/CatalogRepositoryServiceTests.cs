@@ -438,6 +438,472 @@ public sealed class CatalogRepositoryServiceTests
         Assert.DoesNotContain("sensitive row contents", message, StringComparison.Ordinal);
     }
 
+    [Fact]
+    public async Task DeezerExclusiveTrack_IsPersistedWithMetadataAndNormalizedSource_AndNotReturnedAsPlayableCache()
+    {
+        await using var db = NewDb();
+        var service = new CatalogRepositoryService(db);
+        var ranker = new TrackRankingService();
+
+        var deezerTrack = new YouTubeCatalogTrack(
+            " Deezer ",
+            " 138545995 ",
+            "Motion Picture Soundtrack",
+            "Radiohead",
+            "Kid A",
+            200,
+            "https://img.test/kida-xl.jpg",
+            string.Empty);
+        var deezerCandidate = new RankedCandidate(
+            deezerTrack,
+            OfficialTrustLevel.HighConfidence,
+            0,
+            20,
+            YouTubeProvider.BuildCanonicalTrackKey("Radiohead", "Motion Picture Soundtrack"),
+            string.Empty,
+            "Radiohead",
+            190);
+
+        await service.PersistRankedCandidatesAsync([deezerCandidate]);
+
+        var storedTrack = await db.CatalogTrackItems.Include(t => t.Artist).Include(t => t.Album).SingleAsync();
+        Assert.Equal("Motion Picture Soundtrack", storedTrack.Title);
+        Assert.Equal("Radiohead", storedTrack.Artist.Name);
+        Assert.Equal("Kid A", storedTrack.Album?.Title);
+        Assert.Equal("https://img.test/kida-xl.jpg", storedTrack.CoverUrl);
+
+        var storedSource = await db.CatalogTrackSources.SingleAsync();
+        Assert.Equal("deezer", storedSource.Provider);
+        Assert.Equal("138545995", storedSource.ProviderTrackId);
+
+        var playableCache = await service.GetCachedRankedTracksAsync("Radiohead", "https://api.test", ranker, limit: 10);
+        Assert.Empty(playableCache);
+    }
+
+    [Fact]
+    public async Task LaterYouTubeDiscovery_LinksToExistingDeezerTrack_PreservesAlbumAndCover_AndCoexistsWithDeezerSource()
+    {
+        await using var db = NewDb();
+        var service = new CatalogRepositoryService(db);
+        var ranker = new TrackRankingService();
+
+        var deezerCandidate = new RankedCandidate(
+            new YouTubeCatalogTrack(
+                "deezer",
+                "138545995",
+                "Creep",
+                "Radiohead",
+                "Pablo Honey",
+                238,
+                "https://img.test/pablo-honey-xl.jpg",
+                string.Empty),
+            OfficialTrustLevel.HighConfidence,
+            0,
+            20,
+            YouTubeProvider.BuildCanonicalTrackKey("Radiohead", "Creep"),
+            string.Empty,
+            "Radiohead",
+            190);
+
+        await service.PersistRankedCandidatesAsync([deezerCandidate]);
+        var originalTrackId = (await db.CatalogTrackItems.SingleAsync()).Id;
+
+        var youtubeCandidate = new RankedCandidate(
+            new YouTubeCatalogTrack(
+                " YouTube ",
+                " XFkzRNyygfk ",
+                "Creep",
+                "Radiohead",
+                string.Empty,
+                239,
+                string.Empty,
+                "https://api.test/api/catalog/stream/XFkzRNyygfk"),
+            OfficialTrustLevel.ConfirmedOfficial,
+            110,
+            50,
+            YouTubeProvider.BuildCanonicalTrackKey("Radiohead", "Creep"),
+            "UC_radiohead",
+            "Radiohead - Topic",
+            190);
+
+        await service.PersistRankedCandidatesAsync([youtubeCandidate]);
+
+        var trackItem = await db.CatalogTrackItems
+            .Include(t => t.Album)
+            .Include(t => t.Sources)
+            .SingleAsync();
+        Assert.Equal(originalTrackId, trackItem.Id);
+        Assert.Equal("Pablo Honey", trackItem.Album?.Title);
+        Assert.Equal("https://img.test/pablo-honey-xl.jpg", trackItem.CoverUrl);
+        Assert.Equal(2, trackItem.Sources.Count);
+        Assert.Contains(trackItem.Sources, s => s.Provider == "deezer" && s.ProviderTrackId == "138545995");
+        Assert.Contains(trackItem.Sources, s => s.Provider == "youtube" && s.ProviderTrackId == "XFkzRNyygfk");
+
+        var cached = await service.GetCachedRankedTracksAsync("Radiohead Creep", "https://api.test/", ranker, limit: 10);
+        var match = Assert.Single(cached);
+        Assert.Equal("youtube", match.Track.Provider);
+        Assert.Equal("XFkzRNyygfk", match.Track.ExternalId);
+        Assert.Equal("Pablo Honey", match.Track.Album);
+        Assert.Equal("https://img.test/pablo-honey-xl.jpg", match.Track.ArtworkUrl);
+        Assert.Equal("https://api.test/api/catalog/stream/XFkzRNyygfk", match.Track.StreamUrl);
+    }
+
+    [Fact]
+    public async Task PersistMergesLegacyEquivalentSourcesIntoCanonicalRowPreservingMetadataAndDeezer()
+    {
+        await using var db = NewDb();
+        var artist = new CatalogArtist
+        {
+            Name = "Radiohead",
+            NormalizedName = "radiohead",
+            SearchNormalizedName = "radiohead"
+        };
+        var track = new CatalogTrackItem
+        {
+            Artist = artist,
+            Title = "Creep",
+            CanonicalKey = YouTubeProvider.BuildCanonicalTrackKey("Radiohead", "Creep"),
+            DurationSeconds = 238
+        };
+        var legacy = new CatalogTrackSource
+        {
+            Track = track,
+            Provider = " YouTube ",
+            ProviderTrackId = " XFkzRNyygfk ",
+            ChannelId = "UClegacy",
+            ChannelTitle = "Legacy Radiohead - Topic",
+            TrustLevel = OfficialTrustLevel.ConfirmedOfficial,
+            AuthenticityScore = 95,
+            PopularityScore = 80,
+            LastVerifiedAtUtc = DateTime.UtcNow.AddDays(-2)
+        };
+        var exact = new CatalogTrackSource
+        {
+            Track = track,
+            Provider = "youtube",
+            ProviderTrackId = "XFkzRNyygfk",
+            ChannelId = string.Empty,
+            ChannelTitle = string.Empty,
+            TrustLevel = OfficialTrustLevel.HighConfidence,
+            AuthenticityScore = 60,
+            PopularityScore = 50,
+            LastVerifiedAtUtc = DateTime.UtcNow.AddDays(-1)
+        };
+        var deezer = new CatalogTrackSource
+        {
+            Track = track,
+            Provider = "deezer",
+            ProviderTrackId = "138545995",
+            ChannelId = "dz-legacy",
+            ChannelTitle = "Deezer Radiohead",
+            TrustLevel = OfficialTrustLevel.HighConfidence,
+            AuthenticityScore = 70,
+            PopularityScore = 65
+        };
+        db.CatalogArtists.Add(artist);
+        db.CatalogTrackItems.Add(track);
+        db.CatalogTrackSources.AddRange(legacy, exact, deezer);
+        await db.SaveChangesAsync();
+
+        var service = new CatalogRepositoryService(db);
+        await service.PersistRankedCandidatesAsync(
+        [
+            new RankedCandidate(
+                new YouTubeCatalogTrack(
+                    "youtube",
+                    "XFkzRNyygfk",
+                    "Creep",
+                    "Radiohead",
+                    "Pablo Honey",
+                    239,
+                    string.Empty,
+                    string.Empty),
+                OfficialTrustLevel.HighConfidence,
+                40,
+                30,
+                YouTubeProvider.BuildCanonicalTrackKey("Radiohead", "Creep"),
+                "UCincoming",
+                "Incoming Radiohead - Topic")
+        ]);
+
+        db.ChangeTracker.Clear();
+        var sources = await db.CatalogTrackSources.AsNoTracking().ToListAsync();
+        Assert.Equal(2, sources.Count);
+        var youtube = Assert.Single(sources, source => source.Provider == "youtube" && source.ProviderTrackId == "XFkzRNyygfk");
+        Assert.Equal(track.Id, youtube.TrackId);
+        Assert.Equal(OfficialTrustLevel.ConfirmedOfficial, youtube.TrustLevel);
+        Assert.Equal(95, youtube.AuthenticityScore);
+        Assert.Equal(80, youtube.PopularityScore);
+        Assert.Equal("UClegacy", youtube.ChannelId);
+        Assert.Equal("Legacy Radiohead - Topic", youtube.ChannelTitle);
+
+        var preservedDeezer = Assert.Single(sources, source => source.Provider == "deezer" && source.ProviderTrackId == "138545995");
+        Assert.Equal(track.Id, preservedDeezer.TrackId);
+        Assert.Equal("dz-legacy", preservedDeezer.ChannelId);
+        Assert.Equal("Deezer Radiohead", preservedDeezer.ChannelTitle);
+        Assert.Equal(70, preservedDeezer.AuthenticityScore);
+    }
+
+    [Fact]
+    public async Task PersistMergesLegacyOnlyEquivalentSourcesIntoNormalizedCanonicalRow()
+    {
+        await using var db = NewDb();
+        var artist = new CatalogArtist
+        {
+            Name = "Radiohead",
+            NormalizedName = "radiohead",
+            SearchNormalizedName = "radiohead"
+        };
+        var track = new CatalogTrackItem
+        {
+            Artist = artist,
+            Title = "Creep",
+            CanonicalKey = YouTubeProvider.BuildCanonicalTrackKey("Radiohead", "Creep"),
+            DurationSeconds = 238
+        };
+        var firstLegacy = new CatalogTrackSource
+        {
+            Track = track,
+            Provider = " YouTube ",
+            ProviderTrackId = " XFkzRNyygfk ",
+            ChannelId = "UCfirst",
+            ChannelTitle = "First Legacy",
+            TrustLevel = OfficialTrustLevel.ConfirmedOfficial,
+            AuthenticityScore = 99,
+            PopularityScore = 90
+        };
+        var secondLegacy = new CatalogTrackSource
+        {
+            Track = track,
+            Provider = "YouTube",
+            ProviderTrackId = "XFkzRNyygfk",
+            ChannelId = "UCsecond",
+            ChannelTitle = "Second Legacy",
+            TrustLevel = OfficialTrustLevel.HighConfidence,
+            AuthenticityScore = 55,
+            PopularityScore = 45
+        };
+        db.CatalogArtists.Add(artist);
+        db.CatalogTrackItems.Add(track);
+        db.CatalogTrackSources.AddRange(firstLegacy, secondLegacy);
+        await db.SaveChangesAsync();
+
+        var service = new CatalogRepositoryService(db);
+        await service.PersistRankedCandidatesAsync(
+        [
+            new RankedCandidate(
+                new YouTubeCatalogTrack(
+                    "youtube",
+                    "XFkzRNyygfk",
+                    "Creep",
+                    "Radiohead",
+                    "Pablo Honey",
+                    238,
+                    string.Empty,
+                    string.Empty),
+                OfficialTrustLevel.HighConfidence,
+                20,
+                10,
+                YouTubeProvider.BuildCanonicalTrackKey("Radiohead", "Creep"),
+                "UCincoming",
+                "Incoming")
+        ]);
+
+        db.ChangeTracker.Clear();
+        var source = Assert.Single(await db.CatalogTrackSources.AsNoTracking().ToListAsync());
+        Assert.Equal(track.Id, source.TrackId);
+        Assert.Equal("youtube", source.Provider);
+        Assert.Equal("XFkzRNyygfk", source.ProviderTrackId);
+        Assert.Equal(OfficialTrustLevel.ConfirmedOfficial, source.TrustLevel);
+        Assert.Equal(99, source.AuthenticityScore);
+        Assert.Equal(90, source.PopularityScore);
+        Assert.Equal("UCfirst", source.ChannelId);
+        Assert.Equal("First Legacy", source.ChannelTitle);
+    }
+
+    [Fact]
+    public async Task GetCachedRankedTracksAsync_SkipsInvalidElevenCharIdsBeyondCandidatePoolLimit()
+    {
+        await using var db = NewDb();
+        var artist = new CatalogArtist
+        {
+            Name = "Radiohead",
+            NormalizedName = "radiohead",
+            SearchNormalizedName = "radiohead"
+        };
+        var invalidTrack = new CatalogTrackItem
+        {
+            Artist = artist,
+            Title = "Invalid Source",
+            CanonicalKey = YouTubeProvider.BuildCanonicalTrackKey("Radiohead", "Invalid Source"),
+            DurationSeconds = 200
+        };
+        var validTrack = new CatalogTrackItem
+        {
+            Artist = artist,
+            Title = "Pyramid Song",
+            CanonicalKey = YouTubeProvider.BuildCanonicalTrackKey("Radiohead", "Pyramid Song"),
+            DurationSeconds = 289
+        };
+        db.CatalogArtists.Add(artist);
+        db.CatalogTrackItems.AddRange(invalidTrack, validTrack);
+
+        for (var i = 0; i < 60; i++)
+        {
+            db.CatalogTrackSources.Add(new CatalogTrackSource
+            {
+                Track = invalidTrack,
+                Provider = "youtube",
+                ProviderTrackId = $"bad!id!{i:D4}",
+                ChannelTitle = "Radiohead",
+                TrustLevel = OfficialTrustLevel.ConfirmedOfficial,
+                AuthenticityScore = 500,
+                PopularityScore = 500
+            });
+        }
+
+        db.CatalogTrackSources.Add(new CatalogTrackSource
+        {
+            Track = validTrack,
+            Provider = " YouTube ",
+            ProviderTrackId = " 3M_Gg1xAHE4 ",
+            ChannelTitle = "Radiohead - Topic",
+            TrustLevel = OfficialTrustLevel.HighConfidence,
+            AuthenticityScore = 10,
+            PopularityScore = 10
+        });
+        await db.SaveChangesAsync();
+
+        var service = new CatalogRepositoryService(db);
+        var cached = await service.GetCachedRankedTracksAsync(
+            "Radiohead",
+            "https://api.test",
+            new TrackRankingService(),
+            limit: 1);
+
+        var single = Assert.Single(cached);
+        Assert.Equal("youtube", single.Track.Provider);
+        Assert.Equal("3M_Gg1xAHE4", single.Track.ExternalId);
+        Assert.Equal("Pyramid Song", single.Track.Title);
+    }
+
+    [Fact]
+    public async Task GetCachedRankedTracksAsync_ExcludesInvalidIdsUnknownProvidersAndPreventsDeezerPoolStarvation()
+    {
+        await using var db = NewDb();
+        var artist = new CatalogArtist
+        {
+            Name = "Radiohead",
+            NormalizedName = "radiohead",
+            SearchNormalizedName = "radiohead"
+        };
+        db.CatalogArtists.Add(artist);
+
+        // 60 fontes Deezer com score alto para provar que não consomem candidatePoolLimit (48 quando limit=1)
+        for (var i = 0; i < 60; i++)
+        {
+            var dzItem = new CatalogTrackItem
+            {
+                Artist = artist,
+                Title = $"Deezer Only {i:D2}",
+                CanonicalKey = $"radiohead::deezer only {i:D2}",
+                DurationSeconds = 200
+            };
+            db.CatalogTrackItems.Add(dzItem);
+            db.CatalogTrackSources.Add(new CatalogTrackSource
+            {
+                Track = dzItem,
+                Provider = "deezer",
+                ProviderTrackId = $"900000000{i:D2}",
+                ChannelTitle = "Radiohead",
+                TrustLevel = OfficialTrustLevel.ConfirmedOfficial,
+                AuthenticityScore = 500,
+                PopularityScore = 500
+            });
+        }
+
+        // Provedor desconhecido e IDs YouTube inválidos (curto e 11 chars com caractere inválido)
+        var badTrack1 = new CatalogTrackItem { Artist = artist, Title = "Unknown Source", CanonicalKey = "radiohead::unknown source", DurationSeconds = 200 };
+        var badTrack2 = new CatalogTrackItem { Artist = artist, Title = "Short Id", CanonicalKey = "radiohead::short id", DurationSeconds = 200 };
+        var badTrack3 = new CatalogTrackItem { Artist = artist, Title = "Bad Chars", CanonicalKey = "radiohead::bad chars", DurationSeconds = 200 };
+        var validTrack = new CatalogTrackItem { Artist = artist, Title = "Pyramid Song", CanonicalKey = "radiohead::pyramid song", DurationSeconds = 289 };
+        db.CatalogTrackItems.AddRange(badTrack1, badTrack2, badTrack3, validTrack);
+
+        db.CatalogTrackSources.AddRange(
+            new CatalogTrackSource
+            {
+                Track = badTrack1,
+                Provider = "spotify",
+                ProviderTrackId = "validYt0001",
+                ChannelTitle = "Radiohead",
+                TrustLevel = OfficialTrustLevel.ConfirmedOfficial,
+                AuthenticityScore = 400,
+                PopularityScore = 400
+            },
+            new CatalogTrackSource
+            {
+                Track = badTrack2,
+                Provider = "youtube",
+                ProviderTrackId = "short",
+                ChannelTitle = "Radiohead",
+                TrustLevel = OfficialTrustLevel.ConfirmedOfficial,
+                AuthenticityScore = 400,
+                PopularityScore = 400
+            },
+            new CatalogTrackSource
+            {
+                Track = badTrack3,
+                Provider = "youtube",
+                ProviderTrackId = "bad!id!1234",
+                ChannelTitle = "Radiohead",
+                TrustLevel = OfficialTrustLevel.ConfirmedOfficial,
+                AuthenticityScore = 400,
+                PopularityScore = 400
+            },
+            new CatalogTrackSource
+            {
+                Track = validTrack,
+                Provider = " YouTube ",
+                ProviderTrackId = " 3M_Gg1xAHE4 ",
+                ChannelTitle = "Radiohead - Topic",
+                TrustLevel = OfficialTrustLevel.HighConfidence,
+                AuthenticityScore = 10,
+                PopularityScore = 10
+            });
+        await db.SaveChangesAsync();
+
+        var service = new CatalogRepositoryService(db);
+        var ranker = new TrackRankingService();
+
+        var cached = await service.GetCachedRankedTracksAsync("Radiohead", "https://api.test", ranker, limit: 1);
+        var single = Assert.Single(cached);
+        Assert.Equal("youtube", single.Track.Provider);
+        Assert.Equal("3M_Gg1xAHE4", single.Track.ExternalId);
+        Assert.Equal("Pyramid Song", single.Track.Title);
+        Assert.Equal("https://api.test/api/catalog/stream/3M_Gg1xAHE4", single.Track.StreamUrl);
+    }
+
+    [Fact]
+    public void BuildPlayableCachedSourcesQuery_NpgsqlPath_UsesILikeAndFiltersYouTubeBeforeLimit()
+    {
+        var options = new DbContextOptionsBuilder<ListenDbContext>()
+            .UseNpgsql("Host=localhost;Port=5432;Database=test;Username=test;Password=test")
+            .Options;
+
+        using var db = new ListenDbContext(options);
+        var service = new CatalogRepositoryService(db);
+
+        var sql = service
+            .BuildPlayableCachedSourcesQuery(["radiohead"], "radiohead", candidatePoolLimit: 48, useNpgsqlILike: true)
+            .ToQueryString();
+
+        Assert.Contains("ILIKE", sql, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("'youtube'", sql, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("~", sql, StringComparison.Ordinal);
+        Assert.Contains("[A-Za-z0-9_-]{11}", sql, StringComparison.Ordinal);
+        Assert.Contains("LIMIT", sql, StringComparison.OrdinalIgnoreCase);
+    }
+
     private static ListenDbContext NewDb() => new(
         new DbContextOptionsBuilder<ListenDbContext>()
             .UseInMemoryDatabase(Guid.NewGuid().ToString())

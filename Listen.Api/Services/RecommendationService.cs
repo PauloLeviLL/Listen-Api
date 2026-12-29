@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Text.RegularExpressions;
 using Listen.Api.Contracts;
 using Listen.Api.Domain;
 using Listen.Api.Infrastructure.Persistence;
@@ -24,6 +25,31 @@ public sealed class RecommendationService(
         bool IsLiked,
         bool MostlySkippedEarly
     );
+
+    private const int SignalAffinityLimit = 250;
+    private const int PlaylistAffinityLimit = 120;
+
+    internal static IQueryable<UserTrackSignal> BuildSignalAffinityPoolQuery(
+        ListenDbContext db,
+        Guid userId,
+        bool playableYouTubeOnly)
+    {
+        IQueryable<UserTrackSignal> query = db.UserTrackSignals
+            .AsNoTracking()
+            .Where(s => s.UserId == userId);
+
+        if (playableYouTubeOnly)
+        {
+            query = query.Where(s =>
+                s.Provider.Trim().ToLower() == CatalogPlaybackReference.YouTubeProviderName
+                && Regex.IsMatch(s.ExternalId.Trim(), CatalogPlaybackReference.YouTubeVideoIdPattern));
+        }
+
+        return query
+            .OrderByDescending(s => s.LastInteractedAtUtc)
+            .ThenByDescending(s => s.Id)
+            .Take(SignalAffinityLimit);
+    }
 
     private static string UserVersionCacheKey(Guid userId) => $"recs:ver:{userId}";
 
@@ -102,12 +128,17 @@ public sealed class RecommendationService(
 
         var nowUtc = DateTime.UtcNow;
 
-        var signals = await db.UserTrackSignals
-            .AsNoTracking()
-            .Where(s => s.UserId == userId)
-            .OrderByDescending(s => s.LastInteractedAtUtc)
-            .Take(250)
+        var signals = await BuildSignalAffinityPoolQuery(db, userId, playableYouTubeOnly: false)
             .ToListAsync(ct);
+        if (signals.Count == SignalAffinityLimit)
+        {
+            var playableSignals = await BuildSignalAffinityPoolQuery(db, userId, playableYouTubeOnly: true)
+                .ToListAsync(ct);
+            signals = signals
+                .Concat(playableSignals)
+                .DistinctBy(s => s.Id)
+                .ToList();
+        }
 
         var recentSearches = await db.UserSearchLogs
             .AsNoTracking()
@@ -121,8 +152,27 @@ public sealed class RecommendationService(
             .AsNoTracking()
             .Where(p => p.UserId == userId)
             .SelectMany(p => p.Tracks)
-            .Take(120)
+            .OrderByDescending(pt => pt.AddedAtUtc)
+            .ThenByDescending(pt => pt.Id)
+            .Take(PlaylistAffinityLimit)
             .ToListAsync(ct);
+        if (playlistTracks.Count == PlaylistAffinityLimit)
+        {
+            var playablePlaylistTracks = await db.Playlists
+                .AsNoTracking()
+                .Where(p => p.UserId == userId)
+                .SelectMany(p => p.Tracks)
+                .Where(pt => pt.Provider.Trim().ToLower() == CatalogPlaybackReference.YouTubeProviderName
+                    && Regex.IsMatch(pt.ExternalId.Trim(), CatalogPlaybackReference.YouTubeVideoIdPattern))
+                .OrderByDescending(pt => pt.AddedAtUtc)
+                .ThenByDescending(pt => pt.Id)
+                .Take(PlaylistAffinityLimit)
+                .ToListAsync(ct);
+            playlistTracks = playlistTracks
+                .Concat(playablePlaylistTracks)
+                .DistinctBy(pt => pt.Id)
+                .ToList();
+        }
 
         Task<IReadOnlyList<YouTubeCatalogTrack>> trendingTask;
         try
@@ -159,7 +209,9 @@ public sealed class RecommendationService(
         if (signals.Count == 0 && playlistTracks.Count == 0)
         {
             var coldSeed = await FetchCandidatePoolAsync(recentSearches, [], baseUrl, ct);
-            var coldCombined = MergeAndDeduplicate([.. officialTrending, .. coldSeed]);
+            var coldCombined = MergeAndDeduplicate([.. officialTrending, .. coldSeed])
+                .Where(CatalogPlaybackReference.HasPlayableYouTubeReference)
+                .ToList();
             var coldAlbums = await BuildRecommendedAlbumsWithArtistFallbackAsync(
                 coldCombined,
                 new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase),
@@ -247,7 +299,7 @@ public sealed class RecommendationService(
                 s.Album,
                 s.DurationSeconds,
                 s.ArtworkUrl ?? string.Empty,
-                $"{baseUrl}/api/catalog/stream/{s.ExternalId}"
+                CatalogPlaybackReference.BuildCatalogStreamUrl(baseUrl, s.Provider, s.ExternalId)
             );
 
             if (IsNoiseTrack(track))
@@ -266,6 +318,7 @@ public sealed class RecommendationService(
             {
                 trackAffinities[key] = existing with
                 {
+                    Track = PreferPlayableTrack(existing.Track, track),
                     Score = existing.Score + weightedScore,
                     LastInteractedUtc = s.LastInteractedAtUtc > existing.LastInteractedUtc
                         ? s.LastInteractedAtUtc
@@ -297,7 +350,7 @@ public sealed class RecommendationService(
                 pt.Album,
                 pt.DurationSeconds,
                 pt.ArtworkUrl ?? string.Empty,
-                $"{baseUrl}/api/catalog/stream/{pt.ExternalId}"
+                CatalogPlaybackReference.BuildCatalogStreamUrl(baseUrl, pt.Provider, pt.ExternalId)
             );
 
             if (IsNoiseTrack(track))
@@ -305,7 +358,7 @@ public sealed class RecommendationService(
 
             AddScore(artistScores, track.Artist, 3.0);
             var key = YouTubeProvider.BuildCanonicalTrackKey(track.Artist, track.Title);
-            if (!trackAffinities.ContainsKey(key))
+            if (!trackAffinities.TryGetValue(key, out var existingPlaylistAffinity))
             {
                 trackAffinities[key] = new TrackAffinity(
                     key,
@@ -315,6 +368,12 @@ public sealed class RecommendationService(
                     IsLiked: false,
                     MostlySkippedEarly: false
                 );
+            }
+            else
+            {
+                var preferredTrack = PreferPlayableTrack(existingPlaylistAffinity.Track, track);
+                if (!ReferenceEquals(preferredTrack, existingPlaylistAffinity.Track))
+                    trackAffinities[key] = existingPlaylistAffinity with { Track = preferredTrack };
             }
         }
 
@@ -327,11 +386,11 @@ public sealed class RecommendationService(
         var candidatePool = await FetchCandidatePoolAsync(recentSearches, topArtists, baseUrl, ct);
         var allCandidates = MergeAndDeduplicate([
             .. trackAffinities.Values
-                .Where(a => a.Score > 0)
+                .Where(a => a.Score > 0 && CatalogPlaybackReference.HasPlayableYouTubeReference(a.Track))
                 .OrderByDescending(a => a.Score)
                 .Select(a => a.Track),
-            .. candidatePool,
-            .. officialTrending
+            .. candidatePool.Where(CatalogPlaybackReference.HasPlayableYouTubeReference),
+            .. officialTrending.Where(CatalogPlaybackReference.HasPlayableYouTubeReference)
         ]);
 
         var rankedDaily = RankWithContentAndDiversity(
@@ -852,7 +911,7 @@ public sealed class RecommendationService(
 
     private static List<YouTubeCatalogTrack> MergeAndDeduplicate(IEnumerable<YouTubeCatalogTrack> tracks)
     {
-        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var indexByKey = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
         var list = new List<YouTubeCatalogTrack>();
 
         foreach (var t in tracks)
@@ -861,11 +920,40 @@ public sealed class RecommendationService(
                 continue;
 
             var key = YouTubeProvider.BuildCanonicalTrackKey(t.Artist, t.Title);
-            if (seen.Add(key))
+            if (!indexByKey.TryGetValue(key, out var existingIndex))
+            {
+                indexByKey[key] = list.Count;
                 list.Add(t);
+                continue;
+            }
+
+            var existing = list[existingIndex];
+            var preferred = PreferPlayableTrack(existing, t);
+            list[existingIndex] = preferred;
         }
 
         return list;
+    }
+
+    private static YouTubeCatalogTrack PreferPlayableTrack(
+        YouTubeCatalogTrack existing,
+        YouTubeCatalogTrack incoming)
+    {
+        var existingPlayable = CatalogPlaybackReference.HasPlayableYouTubeReference(existing);
+        var incomingPlayable = CatalogPlaybackReference.HasPlayableYouTubeReference(incoming);
+        var winner = incomingPlayable && !existingPlayable ? incoming : existing;
+        var donor = ReferenceEquals(winner, incoming) ? existing : incoming;
+
+        var album = string.IsNullOrWhiteSpace(winner.Album) ? donor.Album : winner.Album;
+        var artworkUrl = string.IsNullOrWhiteSpace(winner.ArtworkUrl) ? donor.ArtworkUrl : winner.ArtworkUrl;
+        if (ReferenceEquals(album, winner.Album) && ReferenceEquals(artworkUrl, winner.ArtworkUrl))
+            return winner;
+
+        return winner with
+        {
+            Album = album,
+            ArtworkUrl = artworkUrl
+        };
     }
 
     private static bool IsNoiseTrack(YouTubeCatalogTrack track) =>

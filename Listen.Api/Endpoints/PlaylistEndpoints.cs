@@ -98,27 +98,7 @@ public static class PlaylistEndpoints
                 return Results.NotFound();
 
             var baseUrl = $"{http.Request.Scheme}://{http.Request.Host}";
-            var tracks = playlist.Tracks
-                .OrderBy(t => t.Position)
-                .Select(t => new YouTubeCatalogTrack(
-                    t.Provider,
-                    t.ExternalId,
-                    t.Title,
-                    t.Artist,
-                    t.Album,
-                    t.DurationSeconds,
-                    t.ArtworkUrl ?? string.Empty,
-                    $"{baseUrl}/api/catalog/stream/{t.ExternalId}"
-                ))
-                .ToList();
-
-            return Results.Ok(new PlaylistDetailResponse(
-                playlist.Id,
-                playlist.Name,
-                playlist.Description,
-                playlist.UpdatedAtUtc,
-                tracks
-            ));
+            return Results.Ok(MapPlaylistDetail(playlist, baseUrl));
         });
 
         group.MapPatch("/{id:guid}", async (
@@ -304,6 +284,31 @@ public static class PlaylistEndpoints
         });
 
         return app;
+    }
+
+    internal static PlaylistDetailResponse MapPlaylistDetail(Playlist playlist, string baseUrl)
+    {
+        var tracks = playlist.Tracks
+            .OrderBy(t => t.Position)
+            .Select(t => new YouTubeCatalogTrack(
+                t.Provider,
+                t.ExternalId,
+                t.Title,
+                t.Artist,
+                t.Album,
+                t.DurationSeconds,
+                t.ArtworkUrl ?? string.Empty,
+                CatalogPlaybackReference.BuildCatalogStreamUrl(baseUrl, t.Provider, t.ExternalId)
+            ))
+            .ToList();
+
+        return new PlaylistDetailResponse(
+            playlist.Id,
+            playlist.Name,
+            playlist.Description,
+            playlist.UpdatedAtUtc,
+            tracks
+        );
     }
 
     private static bool TryGetUserId(ClaimsPrincipal principal, out Guid userId)

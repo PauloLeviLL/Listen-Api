@@ -1,3 +1,4 @@
+using System.Text.RegularExpressions;
 using Listen.Api.Contracts;
 using Listen.Api.Domain;
 using Listen.Api.Infrastructure.Persistence;
@@ -332,74 +333,153 @@ public sealed class CatalogRepositoryService(ListenDbContext db)
             .Distinct()
             .ToArray();
 
-        if (terms.Length == 0)
+        if (terms.Length == 0 || limit <= 0)
             return [];
 
+        var normalizedQuery = (query ?? string.Empty).ToLowerInvariant().Trim();
+        var candidatePoolLimit = Math.Clamp(limit * 8, 48, 200);
+        var sourceQuery = BuildPlayableCachedSourcesQuery(
+            terms,
+            normalizedQuery,
+            candidatePoolLimit,
+            useNpgsqlILike: db.Database.IsNpgsql());
+
+        var rows = await sourceQuery
+            .Select(s => new
+            {
+                s.Provider,
+                s.ProviderTrackId,
+                s.Track.Title,
+                ArtistName = s.Track.Artist.Name,
+                AlbumTitle = s.Track.Album == null ? string.Empty : s.Track.Album.Title,
+                s.Track.DurationSeconds,
+                CoverUrl = s.Track.CoverUrl ?? string.Empty,
+                s.TrustLevel,
+                s.AuthenticityScore,
+                s.PopularityScore,
+                s.Track.CanonicalKey,
+                s.ChannelId,
+                s.ChannelTitle
+            })
+            .ToListAsync(ct);
+
+        var matched = new List<RankedCandidate>(rows.Count);
+        foreach (var row in rows)
+        {
+            if (!CatalogPlaybackReference.HasPlayableYouTubeReference(row.Provider, row.ProviderTrackId))
+                continue;
+
+            var cleanId = CatalogPlaybackReference.NormalizeExternalId(row.ProviderTrackId);
+            var streamUrl = CatalogPlaybackReference.BuildCatalogStreamUrl(baseUrl, row.Provider, cleanId);
+            if (string.IsNullOrEmpty(streamUrl))
+                continue;
+
+            matched.Add(new RankedCandidate(
+                new YouTubeCatalogTrack(
+                    CatalogPlaybackReference.YouTubeProviderName,
+                    cleanId,
+                    row.Title,
+                    row.ArtistName,
+                    row.AlbumTitle,
+                    row.DurationSeconds,
+                    row.CoverUrl,
+                    streamUrl),
+                row.TrustLevel,
+                row.AuthenticityScore,
+                row.PopularityScore,
+                row.CanonicalKey,
+                row.ChannelId,
+                row.ChannelTitle));
+        }
+
+        return rankingService.RankCatalogCandidates(matched, normalizedQuery).Take(limit).ToList();
+    }
+
+    internal IQueryable<CatalogTrackSource> BuildPlayableCachedSourcesQuery(
+        string[] terms,
+        string normalizedQuery,
+        int candidatePoolLimit,
+        bool useNpgsqlILike)
+    {
         var queryable = db.CatalogTrackSources
             .AsNoTracking()
             .Include(s => s.Track)
                 .ThenInclude(t => t.Artist)
             .Include(s => s.Track)
                 .ThenInclude(t => t.Album)
-            .Where(s => s.TrustLevel != OfficialTrustLevel.Rejected);
+            .Where(s => s.TrustLevel != OfficialTrustLevel.Rejected
+                && s.Provider.Trim().ToLower() == CatalogPlaybackReference.YouTubeProviderName
+                && Regex.IsMatch(s.ProviderTrackId.Trim(), CatalogPlaybackReference.YouTubeVideoIdPattern));
+
+        if (useNpgsqlILike)
+        {
+            foreach (var rawTerm in terms)
+            {
+                var term = rawTerm.Replace("\\", "\\\\", StringComparison.Ordinal)
+                    .Replace("%", "\\%", StringComparison.Ordinal)
+                    .Replace("_", "\\_", StringComparison.Ordinal);
+                queryable = queryable.Where(s =>
+                    EF.Functions.ILike(s.Track.Title, $"%{term}%", "\\")
+                    || EF.Functions.ILike(s.Track.Artist.Name, $"%{term}%", "\\")
+                    || (s.Track.Album != null && EF.Functions.ILike(s.Track.Album.Title, $"%{term}%", "\\")));
+            }
+
+            var escapedQuery = normalizedQuery.Replace("\\", "\\\\", StringComparison.Ordinal)
+                .Replace("%", "\\%", StringComparison.Ordinal)
+                .Replace("_", "\\_", StringComparison.Ordinal);
+            IOrderedQueryable<CatalogTrackSource> orderedNpgsql = queryable
+                .OrderByDescending(s => EF.Functions.ILike(s.Track.Title, escapedQuery, "\\"))
+                .ThenByDescending(s => EF.Functions.ILike(s.Track.Artist.Name, escapedQuery, "\\"))
+                .ThenByDescending(s => EF.Functions.ILike(s.Track.Title, $"{escapedQuery}%", "\\"))
+                .ThenByDescending(s => EF.Functions.ILike(s.Track.Artist.Name, $"{escapedQuery}%", "\\"));
+
+            foreach (var term in terms)
+            {
+                var escapedTerm = term.Replace("\\", "\\\\", StringComparison.Ordinal)
+                    .Replace("%", "\\%", StringComparison.Ordinal)
+                    .Replace("_", "\\_", StringComparison.Ordinal);
+                orderedNpgsql = orderedNpgsql
+                    .ThenByDescending(s => EF.Functions.ILike(s.Track.Title, $"%{escapedTerm}%", "\\"))
+                    .ThenByDescending(s => EF.Functions.ILike(s.Track.Artist.Name, $"%{escapedTerm}%", "\\"))
+                    .ThenByDescending(s => s.Track.Album != null
+                        && EF.Functions.ILike(s.Track.Album.Title, $"%{escapedTerm}%", "\\"));
+            }
+
+            return orderedNpgsql
+                .ThenByDescending(s => s.AuthenticityScore)
+                .ThenByDescending(s => s.PopularityScore)
+                .Take(candidatePoolLimit);
+        }
+
+        // Fallback exclusivo para providers de teste não-Npgsql (ex.: EF Core InMemory), sem materializar a tabela.
+        foreach (var rawTerm in terms)
+        {
+            var term = rawTerm;
+            queryable = queryable.Where(s =>
+                s.Track.Title.ToLower().Contains(term)
+                || s.Track.Artist.Name.ToLower().Contains(term)
+                || (s.Track.Album != null && s.Track.Album.Title.ToLower().Contains(term)));
+        }
+
+        IOrderedQueryable<CatalogTrackSource> orderedFallback = queryable
+            .OrderByDescending(s => s.Track.Title.ToLower() == normalizedQuery)
+            .ThenByDescending(s => s.Track.Artist.Name.ToLower() == normalizedQuery)
+            .ThenByDescending(s => s.Track.Title.ToLower().StartsWith(normalizedQuery))
+            .ThenByDescending(s => s.Track.Artist.Name.ToLower().StartsWith(normalizedQuery));
 
         foreach (var rawTerm in terms)
         {
-            var term = rawTerm.Replace("\\", "\\\\", StringComparison.Ordinal)
-                .Replace("%", "\\%", StringComparison.Ordinal)
-                .Replace("_", "\\_", StringComparison.Ordinal);
-            queryable = queryable.Where(s =>
-                EF.Functions.ILike(s.Track.Title, $"%{term}%", "\\")
-                || EF.Functions.ILike(s.Track.Artist.Name, $"%{term}%", "\\")
-                || (s.Track.Album != null && EF.Functions.ILike(s.Track.Album.Title, $"%{term}%", "\\")));
+            var term = rawTerm;
+            orderedFallback = orderedFallback
+                .ThenByDescending(s => s.Track.Title.ToLower().Contains(term))
+                .ThenByDescending(s => s.Track.Artist.Name.ToLower().Contains(term))
+                .ThenByDescending(s => s.Track.Album != null && s.Track.Album.Title.ToLower().Contains(term));
         }
 
-        var normalizedQuery = (query ?? string.Empty).ToLowerInvariant().Trim();
-        var escapedQuery = normalizedQuery.Replace("\\", "\\\\", StringComparison.Ordinal)
-            .Replace("%", "\\%", StringComparison.Ordinal)
-            .Replace("_", "\\_", StringComparison.Ordinal);
-        IOrderedQueryable<CatalogTrackSource> orderedQuery = queryable
-            .OrderByDescending(s => EF.Functions.ILike(s.Track.Title, escapedQuery, "\\"))
-            .ThenByDescending(s => EF.Functions.ILike(s.Track.Artist.Name, escapedQuery, "\\"))
-            .ThenByDescending(s => EF.Functions.ILike(s.Track.Title, $"{escapedQuery}%", "\\"))
-            .ThenByDescending(s => EF.Functions.ILike(s.Track.Artist.Name, $"{escapedQuery}%", "\\"));
-
-        foreach (var term in terms)
-        {
-            var escapedTerm = term.Replace("\\", "\\\\", StringComparison.Ordinal)
-                .Replace("%", "\\%", StringComparison.Ordinal)
-                .Replace("_", "\\_", StringComparison.Ordinal);
-            orderedQuery = orderedQuery
-                .ThenByDescending(s => EF.Functions.ILike(s.Track.Title, $"%{escapedTerm}%", "\\"))
-                .ThenByDescending(s => EF.Functions.ILike(s.Track.Artist.Name, $"%{escapedTerm}%", "\\"))
-                .ThenByDescending(s => s.Track.Album != null
-                    && EF.Functions.ILike(s.Track.Album.Title, $"%{escapedTerm}%", "\\"));
-        }
-
-        var candidatePoolLimit = Math.Clamp(limit * 8, 48, 200);
-        var matched = await orderedQuery
+        return orderedFallback
             .ThenByDescending(s => s.AuthenticityScore)
             .ThenByDescending(s => s.PopularityScore)
-            .Take(candidatePoolLimit)
-            .Select(s => new RankedCandidate(
-                new YouTubeCatalogTrack(
-                    s.Provider,
-                    s.ProviderTrackId,
-                    s.Track.Title,
-                    s.Track.Artist.Name,
-                    s.Track.Album == null ? string.Empty : s.Track.Album.Title,
-                    s.Track.DurationSeconds,
-                    s.Track.CoverUrl ?? string.Empty,
-                    $"{baseUrl}/api/catalog/stream/{s.ProviderTrackId}"),
-                s.TrustLevel,
-                s.AuthenticityScore,
-                s.PopularityScore,
-                s.Track.CanonicalKey,
-                s.ChannelId,
-                s.ChannelTitle))
-            .ToListAsync(ct);
-
-        return rankingService.RankCatalogCandidates(matched, normalizedQuery).Take(limit).ToList();
+            .Take(candidatePoolLimit);
     }
 
     public async Task PersistRankedCandidatesAsync(
@@ -409,9 +489,12 @@ public sealed class CatalogRepositoryService(ListenDbContext db)
         var seenSources = new HashSet<(string Provider, string ExternalId)>();
         var list = rankedCandidates
             .Take(30)
-            .Where(candidate => !string.IsNullOrWhiteSpace(candidate.Track.ExternalId)
+            .Where(candidate => !string.IsNullOrWhiteSpace(CatalogPlaybackReference.NormalizeProvider(candidate.Track.Provider))
+                && !string.IsNullOrWhiteSpace(CatalogPlaybackReference.NormalizeExternalId(candidate.Track.ExternalId))
                 && !string.IsNullOrWhiteSpace(candidate.Track.Title))
-            .Where(candidate => seenSources.Add((candidate.Track.Provider, candidate.Track.ExternalId)))
+            .Where(candidate => seenSources.Add((
+                CatalogPlaybackReference.NormalizeProvider(candidate.Track.Provider),
+                CatalogPlaybackReference.NormalizeExternalId(candidate.Track.ExternalId))))
             .ToList();
         if (list.Count == 0)
             return;
@@ -452,7 +535,11 @@ public sealed class CatalogRepositoryService(ListenDbContext db)
         foreach (var item in list)
         {
             var trackDto = item.Track;
-            if (string.IsNullOrWhiteSpace(trackDto.ExternalId) || string.IsNullOrWhiteSpace(trackDto.Title))
+            var normalizedProvider = CatalogPlaybackReference.NormalizeProvider(trackDto.Provider);
+            var normalizedExternalId = CatalogPlaybackReference.NormalizeExternalId(trackDto.ExternalId);
+            if (string.IsNullOrEmpty(normalizedProvider)
+                || string.IsNullOrEmpty(normalizedExternalId)
+                || string.IsNullOrWhiteSpace(trackDto.Title))
                 continue;
 
             var artistName = string.IsNullOrWhiteSpace(trackDto.Artist) ? "Artista" : trackDto.Artist.Trim();
@@ -613,19 +700,28 @@ public sealed class CatalogRepositoryService(ListenDbContext db)
                 tracksByCanonicalKey.TryAdd(expectedCanonicalKey, catalogTrack);
             }
 
-            var sourceKey = (trackDto.Provider, trackDto.ExternalId);
+            var sourceKey = (normalizedProvider, normalizedExternalId);
             if (!sourcesByProviderAndId.TryGetValue(sourceKey, out var source))
             {
-                source = await db.CatalogTrackSources
-                    .FirstOrDefaultAsync(s => s.Provider == trackDto.Provider && s.ProviderTrackId == trackDto.ExternalId, ct);
+                var equivalentSources = await db.CatalogTrackSources
+                    .Where(s => s.Provider.Trim().ToLower() == normalizedProvider
+                                && s.ProviderTrackId.Trim() == normalizedExternalId)
+                    .OrderByDescending(s => s.Provider == normalizedProvider
+                        && s.ProviderTrackId == normalizedExternalId)
+                    .ThenBy(s => s.Provider)
+                    .ThenBy(s => s.ProviderTrackId)
+                    .ThenBy(s => s.Id)
+                    .ToListAsync(ct);
+
+                source = equivalentSources.FirstOrDefault();
 
                 if (source is null)
                 {
                     source = new CatalogTrackSource
                     {
                         Track = catalogTrack,
-                        Provider = trackDto.Provider,
-                        ProviderTrackId = trackDto.ExternalId,
+                        Provider = normalizedProvider,
+                        ProviderTrackId = normalizedExternalId,
                         ChannelId = item.ChannelId,
                         ChannelTitle = string.IsNullOrWhiteSpace(item.ChannelTitle) ? artistName : item.ChannelTitle,
                         TrustLevel = item.TrustLevel,
@@ -637,11 +733,34 @@ public sealed class CatalogRepositoryService(ListenDbContext db)
                 }
                 else
                 {
+                    var mergeDuplicates = equivalentSources
+                        .Skip(1)
+                        .Where(duplicate => duplicate.TrackId == catalogTrack.Id)
+                        .ToList();
+
+                    foreach (var duplicate in mergeDuplicates)
+                        MergeSourceMetadata(source, duplicate);
+
                     source.Track = catalogTrack;
-                    source.TrustLevel = item.TrustLevel;
-                    source.AuthenticityScore = item.AuthenticityScore;
-                    source.PopularityScore = item.PopularityScore;
-                    source.LastVerifiedAtUtc = nowUtc;
+                    source.Provider = normalizedProvider;
+                    source.ProviderTrackId = normalizedExternalId;
+                    if (mergeDuplicates.Count > 0)
+                    {
+                        source.TrustLevel = (OfficialTrustLevel)Math.Max((int)source.TrustLevel, (int)item.TrustLevel);
+                        source.AuthenticityScore = Math.Max(source.AuthenticityScore, item.AuthenticityScore);
+                        source.PopularityScore = Math.Max(source.PopularityScore, item.PopularityScore);
+                    }
+                    else
+                    {
+                        source.TrustLevel = item.TrustLevel;
+                        source.AuthenticityScore = item.AuthenticityScore;
+                        source.PopularityScore = item.PopularityScore;
+                    }
+                    if (source.LastVerifiedAtUtc < nowUtc)
+                        source.LastVerifiedAtUtc = nowUtc;
+
+                    foreach (var duplicate in mergeDuplicates)
+                        db.CatalogTrackSources.Remove(duplicate);
                 }
 
                 sourcesByProviderAndId.Add(sourceKey, source);
@@ -649,6 +768,22 @@ public sealed class CatalogRepositoryService(ListenDbContext db)
         }
 
         await db.SaveChangesAsync(ct);
+    }
+
+    private static void MergeSourceMetadata(CatalogTrackSource target, CatalogTrackSource duplicate)
+    {
+        if (duplicate.TrustLevel > target.TrustLevel)
+            target.TrustLevel = duplicate.TrustLevel;
+        if (duplicate.AuthenticityScore > target.AuthenticityScore)
+            target.AuthenticityScore = duplicate.AuthenticityScore;
+        if (duplicate.PopularityScore > target.PopularityScore)
+            target.PopularityScore = duplicate.PopularityScore;
+        if (string.IsNullOrWhiteSpace(target.ChannelId) && !string.IsNullOrWhiteSpace(duplicate.ChannelId))
+            target.ChannelId = duplicate.ChannelId;
+        if (string.IsNullOrWhiteSpace(target.ChannelTitle) && !string.IsNullOrWhiteSpace(duplicate.ChannelTitle))
+            target.ChannelTitle = duplicate.ChannelTitle;
+        if (duplicate.LastVerifiedAtUtc > target.LastVerifiedAtUtc)
+            target.LastVerifiedAtUtc = duplicate.LastVerifiedAtUtc;
     }
 }
 

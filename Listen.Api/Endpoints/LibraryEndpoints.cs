@@ -28,21 +28,7 @@ public static class LibraryEndpoints
                 return Results.Unauthorized();
 
             var baseUrl = $"{http.Request.Scheme}://{http.Request.Host}";
-
-            var tracks = await db.TrackReferences
-                .Where(t => t.UserId == userId)
-                .OrderByDescending(t => t.Id)
-                .Select(t => new YouTubeCatalogTrack(
-                    t.Provider,
-                    t.ExternalId,
-                    t.Title,
-                    t.Artist,
-                    t.Album,
-                    t.DurationSeconds,
-                    t.ArtworkUrl ?? string.Empty,
-                    $"{baseUrl}/api/catalog/stream/{t.ExternalId}"
-                ))
-                .ToListAsync(ct);
+            var tracks = await GetLikedTracksAsync(db, userId, baseUrl, ct);
 
             return Results.Ok(tracks);
         });
@@ -67,22 +53,7 @@ public static class LibraryEndpoints
                 return Results.Unauthorized();
 
             var baseUrl = $"{http.Request.Scheme}://{http.Request.Host}";
-
-            var tracks = await db.PlaybackHistory
-                .Where(h => h.UserId == userId)
-                .OrderByDescending(h => h.PlayedAtUtc)
-                .Take(MaxHistoryItemsPerUser)
-                .Select(h => new YouTubeCatalogTrack(
-                    h.Provider,
-                    h.ExternalId,
-                    h.Title,
-                    h.Artist,
-                    h.Album,
-                    h.DurationSeconds,
-                    h.ArtworkUrl ?? string.Empty,
-                    $"{baseUrl}/api/catalog/stream/{h.ExternalId}"
-                ))
-                .ToListAsync(ct);
+            var tracks = await GetHistoryTracksAsync(db, userId, baseUrl, ct);
 
             return Results.Ok(tracks);
         });
@@ -212,16 +183,99 @@ public static class LibraryEndpoints
             .AsNoTracking()
             .FirstOrDefaultAsync(s => s.UserId == userId, ct);
 
-        if (session is null)
-            return Results.Ok(new PlaybackSessionDto(null, 0, false, "off", []));
-
         var baseUrl = $"{http.Request.Scheme}://{http.Request.Host}";
+        return Results.Ok(BuildPlaybackSessionDto(session, baseUrl));
+    }
+
+    internal static async Task<List<YouTubeCatalogTrack>> GetLikedTracksAsync(
+        ListenDbContext db,
+        Guid userId,
+        string baseUrl,
+        CancellationToken ct = default)
+    {
+        var rows = await db.TrackReferences
+            .AsNoTracking()
+            .Where(t => t.UserId == userId)
+            .OrderByDescending(t => t.Id)
+            .Select(t => new
+            {
+                t.Provider,
+                t.ExternalId,
+                t.Title,
+                t.Artist,
+                t.Album,
+                t.DurationSeconds,
+                t.ArtworkUrl
+            })
+            .ToListAsync(ct);
+
+        return rows
+            .Select(t => new YouTubeCatalogTrack(
+                t.Provider,
+                t.ExternalId,
+                t.Title,
+                t.Artist,
+                t.Album,
+                t.DurationSeconds,
+                t.ArtworkUrl ?? string.Empty,
+                CatalogPlaybackReference.BuildCatalogStreamUrl(baseUrl, t.Provider, t.ExternalId)))
+            .ToList();
+    }
+
+    internal static async Task<List<YouTubeCatalogTrack>> GetHistoryTracksAsync(
+        ListenDbContext db,
+        Guid userId,
+        string baseUrl,
+        CancellationToken ct = default)
+    {
+        var rows = await db.PlaybackHistory
+            .AsNoTracking()
+            .Where(h => h.UserId == userId)
+            .OrderByDescending(h => h.PlayedAtUtc)
+            .Take(MaxHistoryItemsPerUser)
+            .Select(h => new
+            {
+                h.Provider,
+                h.ExternalId,
+                h.Title,
+                h.Artist,
+                h.Album,
+                h.DurationSeconds,
+                h.ArtworkUrl
+            })
+            .ToListAsync(ct);
+
+        return rows
+            .Select(h => new YouTubeCatalogTrack(
+                h.Provider,
+                h.ExternalId,
+                h.Title,
+                h.Artist,
+                h.Album,
+                h.DurationSeconds,
+                h.ArtworkUrl ?? string.Empty,
+                CatalogPlaybackReference.BuildCatalogStreamUrl(baseUrl, h.Provider, h.ExternalId)))
+            .ToList();
+    }
+
+    internal static PlaybackSessionDto BuildPlaybackSessionDto(
+        UserPlaybackSession? session,
+        string baseUrl)
+    {
+        if (session is null)
+            return new PlaybackSessionDto(null, 0, false, "off", []);
+
         YouTubeCatalogTrack? current = null;
         if (!string.IsNullOrWhiteSpace(session.CurrentTrackJson))
         {
             var parsed = JsonSerializer.Deserialize<YouTubeCatalogTrack>(session.CurrentTrackJson);
             if (parsed is not null)
-                current = parsed with { StreamUrl = $"{baseUrl}/api/catalog/stream/{parsed.ExternalId}" };
+            {
+                current = parsed with
+                {
+                    StreamUrl = CatalogPlaybackReference.BuildCatalogStreamUrl(baseUrl, parsed.Provider, parsed.ExternalId)
+                };
+            }
         }
 
         var queue = new List<YouTubeCatalogTrack>();
@@ -230,17 +284,20 @@ public static class LibraryEndpoints
             var parsedQueue = JsonSerializer.Deserialize<List<YouTubeCatalogTrack>>(session.QueueJson) ?? [];
             queue = parsedQueue
                 .Take(50)
-                .Select(t => t with { StreamUrl = $"{baseUrl}/api/catalog/stream/{t.ExternalId}" })
+                .Select(t => t with
+                {
+                    StreamUrl = CatalogPlaybackReference.BuildCatalogStreamUrl(baseUrl, t.Provider, t.ExternalId)
+                })
                 .ToList();
         }
 
-        return Results.Ok(new PlaybackSessionDto(
+        return new PlaybackSessionDto(
             current,
             session.PositionSeconds,
             session.Shuffle,
             session.RepeatMode,
             queue
-        ));
+        );
     }
 
     private static async Task<IResult> SaveSessionAsync(

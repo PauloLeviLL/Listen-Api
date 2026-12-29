@@ -89,7 +89,7 @@ public static class CatalogEndpoints
             {
                 var cachedCandidates = await catalogRepo.GetCachedRankedTracksAsync(q, baseUrl, ranker, limit: 24, ct);
                 if (TrackRankingService.HasSixStrongLocalMatches(cachedCandidates, q))
-                    return Results.Ok(cachedCandidates.Select(candidate => candidate.Track).ToList());
+                    return Results.Ok(ranker.ComposeSearchResults(cachedCandidates, [], limit: 24));
 
                 var rawCandidates = await SearchTrackCandidatesAsync(youtube, q, baseUrl, limit: 24, logger, ct);
                 var ranked = ranker.RankAndFilter(rawCandidates, q, includeHighConfidence: true);
@@ -220,7 +220,10 @@ public static class CatalogEndpoints
                 }
                 catch
                 {
-                    var cachedTracks = cachedCandidates.Select(candidate => candidate.Track).ToList();
+                    var cachedTracks = cachedCandidates
+                        .Where(candidate => CatalogPlaybackReference.HasPlayableYouTubeReference(candidate.Track))
+                        .Select(candidate => candidate.Track)
+                        .ToList();
                     await SafeEmitAsync("tracks", cachedTracks);
                     return cachedTracks;
                 }
@@ -781,10 +784,7 @@ public static class CatalogEndpoints
                 dbTimer.Stop();
                 logger.LogInformation("Perf.ArtistProfileEndpoint correlation_id={CorrelationId} stage=library_db outcome=completed artist={Artist} tracks={TrackCount} duration_ms={DurationMs:F1}",
                     PerformanceCorrelation.CurrentId, decodedName, signals.Count, dbTimer.Elapsed.TotalMilliseconds);
-                return signals.Select(s => new YouTubeCatalogTrack(
-                    s.Provider, s.ExternalId, s.Title, s.Artist, s.Album, s.DurationSeconds,
-                    s.ArtworkUrl ?? string.Empty, $"{baseUrl}/api/catalog/stream/{s.ExternalId}"
-                )).ToList();
+                return MapArtistLibraryTracks(signals, baseUrl);
             }
             catch (OperationCanceledException) when (!ct.IsCancellationRequested)
             {
@@ -803,16 +803,7 @@ public static class CatalogEndpoints
         }
         var libraryTask = LoadLibraryTracksAsync();
 
-        var trustedSeedTracks = seedTracks
-            .Where(track => string.Equals(track.Provider, "youtube", StringComparison.OrdinalIgnoreCase)
-                && string.Equals(track.Artist, decodedName, StringComparison.OrdinalIgnoreCase)
-                && !string.IsNullOrWhiteSpace(track.Title)
-                && !string.IsNullOrWhiteSpace(track.ExternalId)
-                && System.Text.RegularExpressions.Regex.IsMatch(track.ExternalId, "^[A-Za-z0-9_-]{11}$"))
-            .DistinctBy(track => track.ExternalId, StringComparer.OrdinalIgnoreCase)
-            .Take(24)
-            .Select(track => track with { StreamUrl = $"{baseUrl}/api/catalog/stream/{track.ExternalId}" })
-            .ToList();
+        var trustedSeedTracks = FilterTrustedArtistSeedTracks(seedTracks, decodedName, baseUrl);
 
         logger.LogInformation("Perf.ArtistProfileEndpoint correlation_id={CorrelationId} outcome=provider_started artist={Artist} seeds={SeedCount}",
             PerformanceCorrelation.CurrentId, decodedName, trustedSeedTracks.Count);
@@ -826,6 +817,43 @@ public static class CatalogEndpoints
             profile.Albums.Count, timer.Elapsed.TotalMilliseconds);
         return Results.Ok(profile);
     }
+
+    internal static List<YouTubeCatalogTrack> MapArtistLibraryTracks(
+        IEnumerable<Listen.Api.Domain.UserTrackSignal> signals,
+        string baseUrl) =>
+        signals
+            .Select(s => new YouTubeCatalogTrack(
+                s.Provider,
+                s.ExternalId,
+                s.Title,
+                s.Artist,
+                s.Album,
+                s.DurationSeconds,
+                s.ArtworkUrl ?? string.Empty,
+                CatalogPlaybackReference.BuildCatalogStreamUrl(baseUrl, s.Provider, s.ExternalId)))
+            .ToList();
+
+    internal static List<YouTubeCatalogTrack> FilterTrustedArtistSeedTracks(
+        IEnumerable<YouTubeCatalogTrack> seedTracks,
+        string decodedName,
+        string baseUrl) =>
+        seedTracks
+            .Where(track => CatalogPlaybackReference.HasPlayableYouTubeReference(track)
+                && string.Equals(track.Artist, decodedName, StringComparison.OrdinalIgnoreCase)
+                && !string.IsNullOrWhiteSpace(track.Title))
+            .Select(track =>
+            {
+                var cleanId = CatalogPlaybackReference.NormalizeExternalId(track.ExternalId);
+                return track with
+                {
+                    Provider = CatalogPlaybackReference.YouTubeProviderName,
+                    ExternalId = cleanId,
+                    StreamUrl = CatalogPlaybackReference.BuildCatalogStreamUrl(baseUrl, track.Provider, cleanId)
+                };
+            })
+            .DistinctBy(track => track.ExternalId, StringComparer.OrdinalIgnoreCase)
+            .Take(24)
+            .ToList();
 }
 
 public sealed record LyricLineDto(double? TimeSeconds, string Text);

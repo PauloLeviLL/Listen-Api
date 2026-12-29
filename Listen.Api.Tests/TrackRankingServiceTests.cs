@@ -294,31 +294,121 @@ public class TrackRankingServiceTests
     [Fact]
     public void SixStrongLocalMatches_MaySkipExternalSearch_ButFewerMayNot()
     {
-        var svc = new TrackRankingService();
         var sixLocal = Enumerable.Range(0, 6)
-            .Select(index => Ranked(Track("Creep", $"Radiohead {index}", $"local{index}"), 190))
+            .Select(index => Ranked(Track("Creep", $"Radiohead {index}", $"localVid00{index}"), 190))
             .ToList();
 
         Assert.True(TrackRankingService.HasSixStrongLocalMatches(sixLocal, "Creep"));
         Assert.False(TrackRankingService.HasSixStrongLocalMatches(sixLocal.Take(5).ToList(), "Creep"));
         var includesOnlyPrefixMatches = sixLocal.ToList();
-        includesOnlyPrefixMatches[5] = Ranked(Track("Creep Extended", "Radiohead", "prefix"), 165);
+        includesOnlyPrefixMatches[5] = Ranked(Track("Creep Extended", "Radiohead", "prefixVid01"), 165);
         Assert.False(TrackRankingService.HasSixStrongLocalMatches(includesOnlyPrefixMatches, "Creep"));
+    }
+
+    [Fact]
+    public void SixStrongLocalMatches_EnforcesPlayableYouTubeSourceDistinctIdentityAndScoreThresholds()
+    {
+        // 1. Seis candidatos Deezer fortes retornam false (mesmo com ID de 11 dígitos)
+        var sixDeezer = Enumerable.Range(0, 6)
+            .Select(index => Ranked(
+                new YouTubeCatalogTrack("deezer", $"1234567890{index}", "Creep", $"Radiohead {index}", "Album", 200, "", ""),
+                190))
+            .ToList();
+        Assert.False(TrackRankingService.HasSixStrongLocalMatches(sixDeezer, "Creep"));
+        Assert.False(TrackRankingService.HasSixStrongLocalMatches(sixDeezer, "Radiohead Creep"));
+
+        // 2. Cinco candidatos YouTube válidos e um Deezer forte retornam false
+        var fiveYouTubeOneDeezer = Enumerable.Range(0, 5)
+            .Select(index => Ranked(Track("Creep", $"Radiohead {index}", $"validYt000{index}"), 190))
+            .Append(Ranked(
+                new YouTubeCatalogTrack("deezer", "987654321", "Creep", "Radiohead 5", "Album", 200, "", ""),
+                190))
+            .ToList();
+        Assert.False(TrackRankingService.HasSixStrongLocalMatches(fiveYouTubeOneDeezer, "Creep"));
+
+        // 3. Seis candidatos YouTube válidos e distintos retornam true (case-insensitive e com espaços externos)
+        var sixValidYouTube = Enumerable.Range(0, 6)
+            .Select(index => Ranked(
+                new YouTubeCatalogTrack(
+                    index % 3 == 0 ? "YouTube" : index % 3 == 1 ? "YOUTUBE" : " youtube ",
+                    index == 5 ? $"  validYt000{index}  " : $"validYt000{index}",
+                    $"Song {index}",
+                    "Radiohead",
+                    "Album",
+                    200,
+                    "",
+                    $"https://api.test/stream/validYt000{index}"),
+                180))
+            .ToList();
+        Assert.True(TrackRankingService.HasSixStrongLocalMatches(sixValidYouTube, "Radiohead"));
+
+        // 4. AUD-P1-01: cada formato inválido individualmente impede o 6º match quando combinado com 5 YouTube válidos
+        var fiveValidYouTube = Enumerable.Range(0, 5)
+            .Select(index => Ranked(Track($"Song {index}", "Radiohead", $"validYt000{index}"), 190))
+            .ToList();
+        string?[] invalidIds = [null, "", "   ", "local0", "123456789012", "bad!id!1234", "has space12", "slash/id123"];
+        foreach (var badId in invalidIds)
+        {
+            var fiveValidPlusOneInvalid = fiveValidYouTube
+                .Append(Ranked(Track("Song 5", "Radiohead", badId!), 190))
+                .ToList();
+            Assert.False(TrackRankingService.HasSixStrongLocalMatches(fiveValidPlusOneInvalid, "Radiohead"));
+        }
+
+        string?[] nonEligibleProviders = [null, "", "   ", "deezer", "spotify", "unknown"];
+        foreach (var badProvider in nonEligibleProviders)
+        {
+            var fiveValidPlusInvalidProvider = fiveValidYouTube
+                .Append(Ranked(
+                    new YouTubeCatalogTrack(badProvider!, "validYt0005", "Song 5", "Radiohead", "Album", 200, "", ""),
+                    190))
+                .ToList();
+            Assert.False(TrackRankingService.HasSixStrongLocalMatches(fiveValidPlusInvalidProvider, "Radiohead"));
+        }
+
+        // 5. Duplicatas da mesma gravação não contam como seis resultados distintos
+        var withDuplicateRecording = Enumerable.Range(0, 5)
+            .Select(index => Ranked(Track($"Song {index}", "Radiohead", $"validYt000{index}"), 190))
+            .Append(Ranked(Track("Song 0 (Remastered)", "Radiohead", "validYt9999"), 190))
+            .ToList();
+        Assert.False(TrackRankingService.HasSixStrongLocalMatches(withDuplicateRecording, "Radiohead"));
+
+        // 6. Limites de relevância: 180 para 1 token e 100 para >= 2 tokens
+        var singleTokenBelowThreshold = sixValidYouTube
+            .Select((c, i) => i == 5 ? c with { TextRelevanceScore = 179 } : c)
+            .ToList();
+        Assert.False(TrackRankingService.HasSixStrongLocalMatches(singleTokenBelowThreshold, "Radiohead"));
+
+        var multiTokenAtThreshold = sixValidYouTube
+            .Select(c => c with { TextRelevanceScore = 100 })
+            .ToList();
+        Assert.True(TrackRankingService.HasSixStrongLocalMatches(multiTokenAtThreshold, "Radiohead Creep"));
+
+        var multiTokenBelowThreshold = multiTokenAtThreshold
+            .Select((c, i) => i == 5 ? c with { TextRelevanceScore = 99 } : c)
+            .ToList();
+        Assert.False(TrackRankingService.HasSixStrongLocalMatches(multiTokenBelowThreshold, "Radiohead Creep"));
     }
 
     [Fact]
     public void SearchComposition_DeduplicatesSameRecordingAcrossProviders()
     {
         var svc = new TrackRankingService();
-        var local = Ranked(Track("Café-Rock!", "João & Maria", "local"), 150);
+        var ytTrack = new YouTubeCatalogTrack(
+            "youtube", "localVid001", "Café-Rock!", "João & Maria", string.Empty, 200, string.Empty, "https://api.test/stream/localVid001");
+        var local = Ranked(ytTrack, 150);
         var externalTrack = new YouTubeCatalogTrack(
-            "deezer", "external", "Cafe Rock", "Joao Maria", "Album", 200, string.Empty, string.Empty);
+            "deezer", "998877", "Cafe Rock", "Joao Maria", "Album", 200, "https://img.test/dz.jpg", string.Empty);
         var external = Ranked(externalTrack, 150);
 
         var result = svc.ComposeSearchResults([local], [external], limit: 10);
 
-        Assert.Single(result);
-        Assert.Equal("external", result[0].ExternalId);
+        var winner = Assert.Single(result);
+        Assert.Equal("youtube", winner.Provider);
+        Assert.Equal("localVid001", winner.ExternalId);
+        Assert.Equal("https://api.test/stream/localVid001", winner.StreamUrl);
+        Assert.Equal("Album", winner.Album);
+        Assert.Equal("https://img.test/dz.jpg", winner.ArtworkUrl);
     }
 
     [Fact]
@@ -370,5 +460,209 @@ public class TrackRankingServiceTests
         Assert.Equal("less", initial[0].ExternalId);
         Assert.Equal(new[] { "more", "less" }, updated.Select(track => track.ExternalId));
         Assert.Empty(noApprovedOverviewTracks);
+    }
+
+    [Fact]
+    public void Deduplication_Scenario1_ScoreTie_PreservesPlayableYouTubeAcrossAllPipelines()
+    {
+        var svc = new TrackRankingService();
+        var ytTrack = new YouTubeCatalogTrack(
+            "youtube", "XFkzRNyygfk", "Creep", "Radiohead", string.Empty, 238, "https://img.test/yt.jpg", "https://api.test/stream/XFkzRNyygfk");
+        var dzTrack = new YouTubeCatalogTrack(
+            "deezer", "138545995", "Creep", "Radiohead", "Pablo Honey", 238, "https://img.test/dz.jpg", string.Empty);
+
+        // RankAndFilter (independent channel HighConfidence tie, Deezer primero na entrada)
+        var rankedFromRaw = svc.RankAndFilter(
+        [
+            new YouTubeSearchCandidate(dzTrack, string.Empty, "Radiohead", string.Empty, 0),
+            new YouTubeSearchCandidate(ytTrack, "UC_radiohead", "Radiohead", string.Empty, 0)
+        ], "Creep");
+        var rawWinner = Assert.Single(rankedFromRaw);
+        Assert.Equal("youtube", rawWinner.Track.Provider);
+        Assert.Equal("XFkzRNyygfk", rawWinner.Track.ExternalId);
+        Assert.Equal("https://api.test/stream/XFkzRNyygfk", rawWinner.Track.StreamUrl);
+        Assert.Equal("Pablo Honey", rawWinner.Track.Album);
+
+        // RankCatalogCandidates e ComposeSearchResults (em ambas as ordens)
+        var ytRanked = Ranked(ytTrack, 190, OfficialTrustLevel.HighConfidence, 0, 20);
+        var dzRanked = Ranked(dzTrack, 190, OfficialTrustLevel.HighConfidence, 0, 20);
+
+        var catalogWinner = Assert.Single(svc.RankCatalogCandidates([dzRanked, ytRanked], "Creep"));
+        Assert.Equal("youtube", catalogWinner.Track.Provider);
+        Assert.Equal("XFkzRNyygfk", catalogWinner.Track.ExternalId);
+        Assert.Equal("https://api.test/stream/XFkzRNyygfk", catalogWinner.Track.StreamUrl);
+        Assert.Equal("Pablo Honey", catalogWinner.Track.Album);
+
+        var composedWinner = Assert.Single(svc.ComposeSearchResults([dzRanked], [ytRanked], limit: 10));
+        Assert.Equal("youtube", composedWinner.Provider);
+        Assert.Equal("XFkzRNyygfk", composedWinner.ExternalId);
+        Assert.Equal("https://api.test/stream/XFkzRNyygfk", composedWinner.StreamUrl);
+        Assert.Equal("Pablo Honey", composedWinner.Album);
+    }
+
+    [Fact]
+    public void Deduplication_Scenario2_DeezerHigherTextRelevance_StillSelectsYouTubeAndPreservesGroupMaxRelevance()
+    {
+        var svc = new TrackRankingService();
+        var ytRemaster = new YouTubeCatalogTrack(
+            "youtube", "XFkzRNyygfk", "Creep (Remastered)", "Radiohead", string.Empty, 238, string.Empty, "https://api.test/stream/XFkzRNyygfk");
+        var dzClean = new YouTubeCatalogTrack(
+            "deezer", "138545995", "Creep", "Radiohead", "Pablo Honey", 238, "https://img.test/pablo.jpg", string.Empty);
+        var otherRecording = new YouTubeCatalogTrack(
+            "youtube", "otherVid001", "Creep Acoustic Tribute", "Other Band", "Other Album", 210, "https://img.test/other.jpg", "https://api.test/stream/otherVid001");
+
+        var dzRawScore = svc.GetTextRelevanceScore(dzClean.Title, dzClean.Artist, "Creep");
+        var ytRawScore = svc.GetTextRelevanceScore(ytRemaster.Title, ytRemaster.Artist, "Creep");
+        Assert.True(dzRawScore > ytRawScore);
+
+        var ranked = svc.RankAndFilter(
+        [
+            new YouTubeSearchCandidate(dzClean, string.Empty, "Radiohead", string.Empty, 0),
+            new YouTubeSearchCandidate(ytRemaster, "UC_topic", "Radiohead - Topic", string.Empty, 0)
+        ], "Creep");
+
+        var winner = Assert.Single(ranked);
+        Assert.Equal("youtube", winner.Track.Provider);
+        Assert.Equal("XFkzRNyygfk", winner.Track.ExternalId);
+        Assert.Equal("https://api.test/stream/XFkzRNyygfk", winner.Track.StreamUrl);
+        Assert.Equal("Pablo Honey", winner.Track.Album);
+        Assert.Equal("https://img.test/pablo.jpg", winner.Track.ArtworkUrl);
+        Assert.Equal(dzRawScore, winner.TextRelevanceScore);
+
+        // ComposeSearchResults quando o Deezer externo tem score maior que o YouTube local e há outra gravação intermediária (score 175)
+        var intermediateOther = Ranked(otherRecording, 175, OfficialTrustLevel.ConfirmedOfficial, 110, 30);
+        var localYt = Ranked(ytRemaster, ytRawScore, OfficialTrustLevel.ConfirmedOfficial, 110, 20);
+        var externalDz = Ranked(dzClean, dzRawScore, OfficialTrustLevel.HighConfidence, 0, 20);
+
+        var composed = svc.ComposeSearchResults([localYt, intermediateOther], [externalDz], limit: 10);
+        Assert.Equal(2, composed.Count);
+        Assert.Equal("XFkzRNyygfk", composed[0].ExternalId);
+        Assert.Equal("youtube", composed[0].Provider);
+        Assert.Equal("https://api.test/stream/XFkzRNyygfk", composed[0].StreamUrl);
+        Assert.Equal("Pablo Honey", composed[0].Album);
+        Assert.Equal("otherVid001", composed[1].ExternalId);
+    }
+
+    [Fact]
+    public void Deduplication_Scenario3_UnmatchedDeezerCandidate_RemainsInResultsWithoutStreamUrl()
+    {
+        var svc = new TrackRankingService();
+        var dzOnly = new YouTubeCatalogTrack(
+            "deezer", "138545995", "Motion Picture Soundtrack", "Radiohead", "Kid A", 200, "https://img.test/kida.jpg", string.Empty);
+
+        var ranked = svc.RankAndFilter(
+            [new YouTubeSearchCandidate(dzOnly, string.Empty, "Radiohead", string.Empty, 0)],
+            "Radiohead Motion Picture Soundtrack");
+        var rankedSingle = Assert.Single(ranked);
+        Assert.Equal("deezer", rankedSingle.Track.Provider);
+        Assert.Equal("138545995", rankedSingle.Track.ExternalId);
+        Assert.Equal(string.Empty, rankedSingle.Track.StreamUrl);
+
+        var composed = svc.ComposeSearchResults([], ranked, limit: 10);
+        var composedSingle = Assert.Single(composed);
+        Assert.Equal("deezer", composedSingle.Provider);
+        Assert.Equal(string.Empty, composedSingle.StreamUrl);
+    }
+
+    [Fact]
+    public void Deduplication_Scenario4_DifferentRecordings_AreBothPreservedWithGlobalOrderingIntact()
+    {
+        var svc = new TrackRankingService();
+        var dzExact = new YouTubeCatalogTrack(
+            "deezer", "555111", "Karma Police", "Radiohead", "OK Computer", 264, "https://img.test/okc.jpg", string.Empty);
+        var ytDifferentRecording = new YouTubeCatalogTrack(
+            "youtube", "NoSurpVid01", "Karma Police Tribute Mix", "Another Artist", string.Empty, 250, "https://img.test/yt.jpg", "https://api.test/stream/NoSurpVid01");
+
+        var dzCandidate = Ranked(dzExact, 190, OfficialTrustLevel.HighConfidence, 0, 20);
+        var ytCandidate = Ranked(ytDifferentRecording, 140, OfficialTrustLevel.ConfirmedOfficial, 110, 50);
+
+        var composed = svc.ComposeSearchResults([ytCandidate], [dzCandidate], limit: 10);
+
+        Assert.Equal(2, composed.Count);
+        // Gravação Deezer mais relevante continua acima de gravação diferente do YouTube
+        Assert.Equal("deezer", composed[0].Provider);
+        Assert.Equal("555111", composed[0].ExternalId);
+        Assert.Equal(string.Empty, composed[0].StreamUrl);
+        Assert.Equal("youtube", composed[1].Provider);
+        Assert.Equal("NoSurpVid01", composed[1].ExternalId);
+    }
+
+    [Fact]
+    public void Deduplication_Scenario5_MetadataEnrichment_FillsMissingFieldsWithoutOverwritingYouTubeIdentity()
+    {
+        var svc = new TrackRankingService();
+        var ytMissingAlbumAndArt = new YouTubeCatalogTrack(
+            "youtube", "XFkzRNyygfk", "Creep", "Radiohead", string.Empty, 238, string.Empty, "https://api.test/stream/XFkzRNyygfk");
+        var dzRich = new YouTubeCatalogTrack(
+            "deezer", "138545995", "Creep", "Radiohead", "Pablo Honey", 238, "https://img.test/pablo-honey.jpg", string.Empty);
+
+        var composed = svc.ComposeSearchResults(
+            [Ranked(dzRich, 190)],
+            [Ranked(ytMissingAlbumAndArt, 190)],
+            limit: 10);
+
+        var enriched = Assert.Single(composed);
+        Assert.Equal("youtube", enriched.Provider);
+        Assert.Equal("XFkzRNyygfk", enriched.ExternalId);
+        Assert.Equal("https://api.test/stream/XFkzRNyygfk", enriched.StreamUrl);
+        Assert.Equal("Pablo Honey", enriched.Album);
+        Assert.Equal("https://img.test/pablo-honey.jpg", enriched.ArtworkUrl);
+
+        // Quando o YouTube já possui capa própria, preserva a capa do YouTube e aproveita apenas o álbum faltante
+        var ytWithArt = ytMissingAlbumAndArt with { ArtworkUrl = "https://img.test/yt-existing.jpg" };
+        var composedPreservingArt = svc.ComposeSearchResults(
+            [Ranked(dzRich, 190)],
+            [Ranked(ytWithArt, 190)],
+            limit: 10);
+
+        var preservedArt = Assert.Single(composedPreservingArt);
+        Assert.Equal("youtube", preservedArt.Provider);
+        Assert.Equal("XFkzRNyygfk", preservedArt.ExternalId);
+        Assert.Equal("https://api.test/stream/XFkzRNyygfk", preservedArt.StreamUrl);
+        Assert.Equal("Pablo Honey", preservedArt.Album);
+        Assert.Equal("https://img.test/yt-existing.jpg", preservedArt.ArtworkUrl);
+    }
+
+    [Theory]
+    [InlineData(null, "")]
+    [InlineData("", "")]
+    [InlineData("   ", "")]
+    [InlineData("youtube", "youtube")]
+    [InlineData("YouTube", "youtube")]
+    [InlineData(" YOUTUBE ", "youtube")]
+    [InlineData("Deezer", "deezer")]
+    public void CatalogPlaybackReference_NormalizeProvider_TrimsAndLowercases(string? input, string expected)
+    {
+        Assert.Equal(expected, CatalogPlaybackReference.NormalizeProvider(input));
+    }
+
+    [Theory]
+    [InlineData("youtube", "dQw4w9WgXcQ", true, "https://api.test/api/catalog/stream/dQw4w9WgXcQ")]
+    [InlineData("YouTube", "dQw4w9WgXcQ", true, "https://api.test/api/catalog/stream/dQw4w9WgXcQ")]
+    [InlineData(" youtube ", "  dQw4w9WgXcQ  ", true, "https://api.test/api/catalog/stream/dQw4w9WgXcQ")]
+    [InlineData("youtube", "a1_B2-c3D4e", true, "https://api.test/api/catalog/stream/a1_B2-c3D4e")]
+    [InlineData("deezer", "138545995", false, "")]
+    [InlineData("deezer", "12345678901", false, "")]
+    [InlineData("spotify", "dQw4w9WgXcQ", false, "")]
+    [InlineData("unknown", "dQw4w9WgXcQ", false, "")]
+    [InlineData(null, "dQw4w9WgXcQ", false, "")]
+    [InlineData("", "dQw4w9WgXcQ", false, "")]
+    [InlineData("youtube", null, false, "")]
+    [InlineData("youtube", "", false, "")]
+    [InlineData("youtube", "   ", false, "")]
+    [InlineData("youtube", "short12345", false, "")]
+    [InlineData("youtube", "tooLong12345", false, "")]
+    [InlineData("youtube", "bad!id!1234", false, "")]
+    [InlineData("youtube", "has space12", false, "")]
+    [InlineData("youtube", "slash/id123", false, "")]
+    public void CatalogPlaybackReference_ValidatesEligibilityAndBuildsSafeStreamUrl(
+        string? provider,
+        string? externalId,
+        bool expectedEligible,
+        string expectedStreamUrl)
+    {
+        Assert.Equal(expectedEligible, CatalogPlaybackReference.HasPlayableYouTubeReference(provider, externalId));
+        Assert.Equal(expectedStreamUrl, CatalogPlaybackReference.BuildCatalogStreamUrl("https://api.test/", provider, externalId));
+        Assert.Equal(expectedStreamUrl, CatalogPlaybackReference.BuildCatalogStreamUrl("https://api.test", provider, externalId));
     }
 }
