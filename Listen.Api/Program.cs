@@ -7,6 +7,7 @@ using Listen.Api.Infrastructure.Providers;
 using Listen.Api.Infrastructure.Security;
 using Listen.Api.Infrastructure.Performance;
 using Listen.Api.Infrastructure.ListenBrainz;
+using Listen.Api.Infrastructure.Storage;
 using Listen.Api.Services;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.AspNetCore.RateLimiting;
@@ -130,6 +131,14 @@ builder.Services.AddScoped<AuthService>();
 builder.Services.AddScoped<UserDirectoryService>();
 builder.Services.AddScoped<UserFollowService>();
 builder.Services.AddScoped<PublicProfileContentService>();
+builder.Services.AddOptions<PlaylistCoverStorageOptions>()
+    .BindConfiguration(PlaylistCoverStorageOptions.SectionName);
+builder.Services.AddHttpClient<R2PlaylistCoverStorage>(client =>
+{
+    client.Timeout = TimeSpan.FromSeconds(15);
+}).ConfigurePrimaryHttpMessageHandler(CreatePooledHandler);
+builder.Services.AddScoped<IPlaylistCoverStorage>(sp => sp.GetRequiredService<R2PlaylistCoverStorage>());
+builder.Services.AddScoped<PlaylistCoverService>();
 
 builder.Services.AddRateLimiter(options =>
 {

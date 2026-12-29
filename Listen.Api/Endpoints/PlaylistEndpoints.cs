@@ -3,7 +3,9 @@ using Listen.Api.Contracts;
 using Listen.Api.Domain;
 using Listen.Api.Infrastructure.Persistence;
 using Listen.Api.Infrastructure.Providers;
+using Listen.Api.Infrastructure.Storage;
 using Listen.Api.Services;
+using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
 
 namespace Listen.Api.Endpoints;
@@ -17,26 +19,43 @@ public static class PlaylistEndpoints
         group.MapGet("/", async (
             ClaimsPrincipal principal,
             ListenDbContext db,
+            IPlaylistCoverStorage coverStorage,
             CancellationToken ct) =>
         {
             if (!TryGetUserId(principal, out var userId))
                 return Results.Unauthorized();
 
-            var playlists = await db.Playlists
+            var rows = await db.Playlists
                 .Where(p => p.UserId == userId)
                 .OrderByDescending(p => p.UpdatedAtUtc)
-                .Select(p => new PlaylistSummaryResponse(
+                .Select(p => new
+                {
                     p.Id,
                     p.Name,
                     p.Description,
-                    p.Tracks.Count,
-                    p.Tracks
+                    TrackCount = p.Tracks.Count,
+                    p.CustomCoverKey,
+                    FirstTrackArtwork = p.Tracks
                         .OrderBy(t => t.Position)
                         .Select(t => t.ArtworkUrl)
-                        .FirstOrDefault(),
+                        .FirstOrDefault(url => url != null && url != ""),
                     p.UpdatedAtUtc
-                ))
+                })
                 .ToListAsync(ct);
+
+            var playlists = rows.Select(p =>
+            {
+                var customCoverUrl = coverStorage.GetPublicUrl(p.CustomCoverKey);
+                return new PlaylistSummaryResponse(
+                    p.Id,
+                    p.Name,
+                    p.Description,
+                    p.TrackCount,
+                    customCoverUrl ?? p.FirstTrackArtwork,
+                    p.UpdatedAtUtc,
+                    customCoverUrl
+                );
+            }).ToList();
 
             return Results.Ok(playlists);
         });
@@ -83,6 +102,7 @@ public static class PlaylistEndpoints
             Guid id,
             ClaimsPrincipal principal,
             ListenDbContext db,
+            IPlaylistCoverStorage coverStorage,
             HttpContext http,
             CancellationToken ct) =>
         {
@@ -98,7 +118,7 @@ public static class PlaylistEndpoints
                 return Results.NotFound();
 
             var baseUrl = $"{http.Request.Scheme}://{http.Request.Host}";
-            return Results.Ok(MapPlaylistDetail(playlist, baseUrl));
+            return Results.Ok(MapPlaylistDetail(playlist, baseUrl, coverStorage));
         });
 
         group.MapPatch("/{id:guid}", async (
@@ -106,6 +126,7 @@ public static class PlaylistEndpoints
             UpdatePlaylistRequest request,
             ClaimsPrincipal principal,
             ListenDbContext db,
+            IPlaylistCoverStorage coverStorage,
             CancellationToken ct) =>
         {
             if (!TryGetUserId(principal, out var userId))
@@ -132,25 +153,86 @@ public static class PlaylistEndpoints
 
             await db.SaveChangesAsync(ct);
 
-            var cover = playlist.Tracks
+            var customCoverUrl = coverStorage.GetPublicUrl(playlist.CustomCoverKey);
+            var firstTrackArtwork = playlist.Tracks
                 .OrderBy(t => t.Position)
                 .Select(t => t.ArtworkUrl)
-                .FirstOrDefault();
+                .FirstOrDefault(url => !string.IsNullOrWhiteSpace(url));
 
             return Results.Ok(new PlaylistSummaryResponse(
                 playlist.Id,
                 playlist.Name,
                 playlist.Description,
                 playlist.Tracks.Count,
-                cover,
-                playlist.UpdatedAtUtc
+                customCoverUrl ?? firstTrackArtwork,
+                playlist.UpdatedAtUtc,
+                customCoverUrl
             ));
+        });
+
+        group.MapPut("/{id:guid}/cover", async (
+            Guid id,
+            HttpRequest httpRequest,
+            ClaimsPrincipal principal,
+            PlaylistCoverService coverService,
+            CancellationToken ct) =>
+        {
+            if (!TryGetUserId(principal, out var userId))
+                return Results.Unauthorized();
+
+            if (!httpRequest.HasFormContentType)
+                return Results.BadRequest(new { message = "Envie a imagem usando multipart/form-data." });
+
+            var form = await httpRequest.ReadFormAsync(ct);
+            var file = form.Files.GetFile("file") ?? form.Files.FirstOrDefault();
+            if (file is null)
+                return Results.BadRequest(new { message = "Nenhuma imagem foi enviada." });
+
+            await using var stream = file.OpenReadStream();
+            var imageBytes = await PlaylistCoverService.ReadStreamWithLimitAsync(
+                stream,
+                PlaylistCoverService.MaxCoverBytes,
+                ct);
+            if (imageBytes is null)
+                return Results.BadRequest(new { message = "A imagem excede o limite máximo de 5 MB." });
+
+            if (imageBytes.Length == 0)
+                return Results.BadRequest(new { message = "Nenhuma imagem foi enviada." });
+
+            var result = await coverService.UploadCoverAsync(
+                id,
+                userId,
+                imageBytes,
+                file.ContentType,
+                ct);
+
+            return MapCoverOperationResult(result);
+        })
+        .WithMetadata(new RequestSizeLimitAttribute(PlaylistCoverService.MaxMultipartRequestBytes))
+        .WithMetadata(new RequestFormLimitsAttribute
+        {
+            MultipartBodyLengthLimit = PlaylistCoverService.MaxMultipartRequestBytes
+        })
+        .DisableAntiforgery();
+
+        group.MapDelete("/{id:guid}/cover", async (
+            Guid id,
+            ClaimsPrincipal principal,
+            PlaylistCoverService coverService,
+            CancellationToken ct) =>
+        {
+            if (!TryGetUserId(principal, out var userId))
+                return Results.Unauthorized();
+
+            var result = await coverService.RemoveCoverAsync(id, userId, ct);
+            return MapCoverOperationResult(result);
         });
 
         group.MapDelete("/{id:guid}", async (
             Guid id,
             ClaimsPrincipal principal,
             ListenDbContext db,
+            PlaylistCoverService coverService,
             CancellationToken ct) =>
         {
             if (!TryGetUserId(principal, out var userId))
@@ -162,8 +244,10 @@ public static class PlaylistEndpoints
             if (playlist is null)
                 return Results.NotFound();
 
+            var oldCoverKey = playlist.CustomCoverKey;
             db.Playlists.Remove(playlist);
             await db.SaveChangesAsync(ct);
+            await coverService.TryDeleteObjectAsync(oldCoverKey, ct);
             return Results.NoContent();
         });
 
@@ -286,7 +370,10 @@ public static class PlaylistEndpoints
         return app;
     }
 
-    internal static PlaylistDetailResponse MapPlaylistDetail(Playlist playlist, string baseUrl)
+    internal static PlaylistDetailResponse MapPlaylistDetail(
+        Playlist playlist,
+        string baseUrl,
+        IPlaylistCoverStorage? coverStorage = null)
     {
         var tracks = playlist.Tracks
             .OrderBy(t => t.Position)
@@ -302,14 +389,37 @@ public static class PlaylistEndpoints
             ))
             .ToList();
 
+        var customCoverUrl = coverStorage?.GetPublicUrl(playlist.CustomCoverKey);
+        var firstTrackArtwork = playlist.Tracks
+            .OrderBy(t => t.Position)
+            .Select(t => t.ArtworkUrl)
+            .FirstOrDefault(url => !string.IsNullOrWhiteSpace(url));
+
         return new PlaylistDetailResponse(
             playlist.Id,
             playlist.Name,
             playlist.Description,
             playlist.UpdatedAtUtc,
-            tracks
+            tracks,
+            customCoverUrl,
+            customCoverUrl ?? firstTrackArtwork
         );
     }
+
+    private static IResult MapCoverOperationResult(PlaylistCoverOperationResult result) =>
+        result.Status switch
+        {
+            PlaylistCoverOperationStatus.Ok => Results.Ok(result.Response),
+            PlaylistCoverOperationStatus.NotFound => Results.NotFound(),
+            PlaylistCoverOperationStatus.BadRequest => Results.BadRequest(new { message = result.ErrorMessage }),
+            PlaylistCoverOperationStatus.Conflict => Results.Conflict(new { message = result.ErrorMessage }),
+            PlaylistCoverOperationStatus.StorageUnavailable => Results.Json(
+                new { message = result.ErrorMessage },
+                statusCode: StatusCodes.Status503ServiceUnavailable),
+            _ => Results.Json(
+                new { message = result.ErrorMessage ?? "Erro ao processar a capa da playlist." },
+                statusCode: StatusCodes.Status502BadGateway)
+        };
 
     private static bool TryGetUserId(ClaimsPrincipal principal, out Guid userId)
     {

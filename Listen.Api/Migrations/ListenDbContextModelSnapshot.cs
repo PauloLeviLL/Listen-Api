@@ -16,7 +16,7 @@ partial class ListenDbContextModelSnapshot : ModelSnapshot
     // If you encounter a merge conflict in the line below, it means you need to
     // discard one of the migration branches and recreate its migrations on top of
     // the other branch. See https://aka.ms/efcore-docs-migrations-conflicts for more info.
-    public override string LastMigrationId => "20261227120000_AddCatalogArtistSearchNormalizedName";
+    public override string LastMigrationId => "20261229225820_AddPlaylistCustomCoverKey";
 
     protected override void BuildModel(ModelBuilder modelBuilder)
     {
@@ -75,14 +75,14 @@ partial class ListenDbContextModelSnapshot : ModelSnapshot
                     .HasMaxLength(512)
                     .HasColumnType("character varying(512)");
 
+                b.Property<string>("MusicBrainzArtistMbid")
+                    .HasMaxLength(36)
+                    .HasColumnType("character varying(36)");
+
                 b.Property<string>("Name")
                     .IsRequired()
                     .HasMaxLength(200)
                     .HasColumnType("character varying(200)");
-
-                b.Property<string>("MusicBrainzArtistMbid")
-                    .HasMaxLength(36)
-                    .HasColumnType("character varying(36)");
 
                 b.Property<string>("NormalizedName")
                     .IsRequired()
@@ -273,19 +273,23 @@ partial class ListenDbContextModelSnapshot : ModelSnapshot
                 b.Property<DateTime>("CreatedAtUtc")
                     .HasColumnType("timestamp with time zone");
 
+                b.Property<string>("CustomCoverKey")
+                    .HasMaxLength(256)
+                    .HasColumnType("character varying(256)");
+
                 b.Property<string>("Description")
                     .HasMaxLength(500)
                     .HasColumnType("character varying(500)");
-
-                b.Property<string>("Name")
-                    .IsRequired()
-                    .HasMaxLength(120)
-                    .HasColumnType("character varying(120)");
 
                 b.Property<bool>("IsPublic")
                     .ValueGeneratedOnAdd()
                     .HasColumnType("boolean")
                     .HasDefaultValue(false);
+
+                b.Property<string>("Name")
+                    .IsRequired()
+                    .HasMaxLength(120)
+                    .HasColumnType("character varying(120)");
 
                 b.Property<DateTime>("UpdatedAtUtc")
                     .HasColumnType("timestamp with time zone");
@@ -407,10 +411,10 @@ partial class ListenDbContextModelSnapshot : ModelSnapshot
 
                 b.HasKey("Id");
 
+                b.HasIndex("UserId", "CreatedAtUtc");
+
                 b.HasIndex("UserId", "Provider", "ExternalId")
                     .IsUnique();
-
-                b.HasIndex("UserId", "CreatedAtUtc");
 
                 b.ToTable("TrackReferences");
             });
@@ -676,25 +680,6 @@ partial class ListenDbContextModelSnapshot : ModelSnapshot
                 b.Navigation("User");
             });
 
-        modelBuilder.Entity("Listen.Api.Domain.UserFollow", b =>
-            {
-                b.HasOne("Listen.Api.Domain.User", "Followed")
-                    .WithMany("Followers")
-                    .HasForeignKey("FollowedUserId")
-                    .OnDelete(DeleteBehavior.Cascade)
-                    .IsRequired();
-
-                b.HasOne("Listen.Api.Domain.User", "Follower")
-                    .WithMany("Following")
-                    .HasForeignKey("FollowerUserId")
-                    .OnDelete(DeleteBehavior.Cascade)
-                    .IsRequired();
-
-                b.Navigation("Followed");
-
-                b.Navigation("Follower");
-            });
-
         modelBuilder.Entity("Listen.Api.Domain.Playlist", b =>
             {
                 b.HasOne("Listen.Api.Domain.User", "User")
@@ -726,6 +711,25 @@ partial class ListenDbContextModelSnapshot : ModelSnapshot
                     .IsRequired();
 
                 b.Navigation("User");
+            });
+
+        modelBuilder.Entity("Listen.Api.Domain.UserFollow", b =>
+            {
+                b.HasOne("Listen.Api.Domain.User", "Followed")
+                    .WithMany("Followers")
+                    .HasForeignKey("FollowedUserId")
+                    .OnDelete(DeleteBehavior.Cascade)
+                    .IsRequired();
+
+                b.HasOne("Listen.Api.Domain.User", "Follower")
+                    .WithMany("Following")
+                    .HasForeignKey("FollowerUserId")
+                    .OnDelete(DeleteBehavior.Cascade)
+                    .IsRequired();
+
+                b.Navigation("Followed");
+
+                b.Navigation("Follower");
             });
 
         modelBuilder.Entity("Listen.Api.Domain.UserPlaybackSession", b =>
@@ -785,15 +789,15 @@ partial class ListenDbContextModelSnapshot : ModelSnapshot
 
         modelBuilder.Entity("Listen.Api.Domain.User", b =>
             {
+                b.Navigation("Followers");
+
+                b.Navigation("Following");
+
                 b.Navigation("LikedTracks");
 
                 b.Navigation("PlaybackHistory");
 
                 b.Navigation("Playlists");
-
-                b.Navigation("Followers");
-
-                b.Navigation("Following");
             });
 #pragma warning restore 612, 618
     }

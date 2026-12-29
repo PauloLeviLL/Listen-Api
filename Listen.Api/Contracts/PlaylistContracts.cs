@@ -16,7 +16,8 @@ public sealed record PlaylistSummaryResponse(
     string? Description,
     int TrackCount,
     string? CoverUrl,
-    DateTime UpdatedAtUtc
+    DateTime UpdatedAtUtc,
+    string? CustomCoverUrl = null
 );
 
 public sealed record PlaylistDetailResponse(
@@ -24,5 +25,14 @@ public sealed record PlaylistDetailResponse(
     string Name,
     string? Description,
     DateTime UpdatedAtUtc,
-    IReadOnlyList<YouTubeCatalogTrack> Tracks
+    IReadOnlyList<YouTubeCatalogTrack> Tracks,
+    string? CustomCoverUrl = null,
+    string? CoverUrl = null
+);
+
+public sealed record PlaylistCoverResponse(
+    Guid PlaylistId,
+    string? CustomCoverUrl,
+    string? CoverUrl,
+    DateTime UpdatedAtUtc
 );
