@@ -50,4 +50,5 @@ public sealed record PublicProfilePlaylistResponse(
     string? Description,
     int TrackCount,
     string? CoverUrl,
-    DateTime UpdatedAtUtc);
+    DateTime UpdatedAtUtc,
+    string? CustomCoverUrl = null);

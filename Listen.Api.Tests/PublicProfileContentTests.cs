@@ -1,6 +1,7 @@
 using Listen.Api.Contracts;
 using Listen.Api.Domain;
 using Listen.Api.Infrastructure.Persistence;
+using Listen.Api.Infrastructure.Storage;
 using Listen.Api.Services;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Infrastructure;
@@ -122,10 +123,10 @@ public sealed class PublicProfileContentTests
         var tracks = await service.GetTopTracksAsync(user.Username, 0, 20, default);
         var likes = await service.GetLikedTracksAsync(user.Username, 0, 20, default);
 
-        Assert.Equal(1, playlists!.TotalCount);
-        var listedPlaylist = Assert.Single(playlists.Items);
-        Assert.Equal("Public", listedPlaylist.Name);
-        Assert.Equal(1, listedPlaylist.TrackCount);
+        Assert.Equal(2, playlists!.TotalCount);
+        Assert.Equal(new[] { "Private", "Public" }, playlists.Items.Select(p => p.Name).OrderBy(n => n).ToArray());
+        Assert.Equal(1, playlists.Items.Single(p => p.Name == "Public").TrackCount);
+        Assert.DoesNotContain(playlists.Items, p => p.Name == "Other public");
         Assert.Empty(tracks!.Items);
         Assert.Empty(likes!.Items);
     }
@@ -153,6 +154,75 @@ public sealed class PublicProfileContentTests
         var entity = db.GetService<IDesignTimeModel>().Model.FindEntityType(typeof(Playlist))!;
         var visibility = entity.FindProperty(nameof(Playlist.IsPublic))!;
         Assert.Equal(false, visibility.GetDefaultValue());
+    }
+
+    [Fact]
+    public async Task PublicPlaylistsResolveCustomCoverUrlAndFallbackToFirstNonEmptyTrackArtwork()
+    {
+        await using var db = NewDb();
+        var user = NewUser();
+        db.Users.Add(user);
+
+        var withCustom = new Playlist
+        {
+            UserId = user.Id,
+            Name = "Com Capa",
+            IsPublic = true,
+            CustomCoverKey = "playlists/custom/cover.png",
+            UpdatedAtUtc = DateTime.UnixEpoch.AddMinutes(2)
+        };
+        var withFallback = new Playlist
+        {
+            UserId = user.Id,
+            Name = "Sem Capa",
+            IsPublic = true,
+            UpdatedAtUtc = DateTime.UnixEpoch.AddMinutes(1)
+        };
+        db.Playlists.AddRange(withCustom, withFallback);
+        db.PlaylistTracks.AddRange(
+            new PlaylistTrack
+            {
+                Playlist = withCustom, Position = 0, Provider = "yt", ExternalId = "t1",
+                Title = "T1", Artist = "A", Album = "Al", DurationSeconds = 100,
+                ArtworkUrl = "https://tracks.test/fallback.jpg"
+            },
+            new PlaylistTrack
+            {
+                Playlist = withFallback, Position = 0, Provider = "yt", ExternalId = "t2",
+                Title = "T2", Artist = "A", Album = "Al", DurationSeconds = 100,
+                ArtworkUrl = ""
+            },
+            new PlaylistTrack
+            {
+                Playlist = withFallback, Position = 1, Provider = "yt", ExternalId = "t3",
+                Title = "T3", Artist = "A", Album = "Al", DurationSeconds = 100,
+                ArtworkUrl = "https://tracks.test/second.jpg"
+            });
+        await db.SaveChangesAsync();
+
+        var service = new PublicProfileContentService(db, new StubPlaylistCoverStorage());
+        var page1 = await service.GetPlaylistsAsync(user.Username, 0, 1, default);
+        var page2 = await service.GetPlaylistsAsync(user.Username, 1, 1, default);
+
+        Assert.Equal(2, page1!.TotalCount);
+        var customItem = Assert.Single(page1.Items);
+        Assert.Equal("https://b2.test/signed/playlists/custom/cover.png", customItem.CustomCoverUrl);
+        Assert.Equal("https://b2.test/signed/playlists/custom/cover.png", customItem.CoverUrl);
+
+        var fallbackItem = Assert.Single(page2!.Items);
+        Assert.Null(fallbackItem.CustomCoverUrl);
+        Assert.Equal("https://tracks.test/second.jpg", fallbackItem.CoverUrl);
+    }
+
+    private sealed class StubPlaylistCoverStorage : IPlaylistCoverStorage
+    {
+        public bool IsConfigured => true;
+        public string? GetPublicUrl(string? objectKey) =>
+            string.IsNullOrWhiteSpace(objectKey) ? null : $"https://b2.test/signed/{objectKey}";
+        public Task UploadAsync(string objectKey, byte[] content, string contentType, CancellationToken ct) =>
+            Task.CompletedTask;
+        public Task DeleteAsync(string objectKey, CancellationToken ct) =>
+            Task.CompletedTask;
     }
 
     private static ListenDbContext NewDb() => new(

@@ -112,7 +112,7 @@ public static class PlaylistEndpoints
             var playlist = await db.Playlists
                 .AsNoTracking()
                 .Include(p => p.Tracks)
-                .FirstOrDefaultAsync(p => p.Id == id && p.UserId == userId, ct);
+                .FirstOrDefaultAsync(p => p.Id == id, ct);
 
             if (playlist is null)
                 return Results.NotFound();

@@ -1,11 +1,14 @@
 using Listen.Api.Contracts;
 using Listen.Api.Domain;
 using Listen.Api.Infrastructure.Persistence;
+using Listen.Api.Infrastructure.Storage;
 using Microsoft.EntityFrameworkCore;
 
 namespace Listen.Api.Services;
 
-public sealed class PublicProfileContentService(ListenDbContext db)
+public sealed class PublicProfileContentService(
+    ListenDbContext db,
+    IPlaylistCoverStorage? coverStorage = null)
 {
     public const int DefaultLimit = 20;
     public const int MaximumLimit = 50;
@@ -30,22 +33,40 @@ public sealed class PublicProfileContentService(ListenDbContext db)
 
         limit = Math.Min(limit, MaximumLimit);
         var query = db.Playlists.AsNoTracking()
-            .Where(playlist => playlist.UserId == userId && playlist.IsPublic);
+            .Where(playlist => playlist.UserId == userId);
         var totalCount = await query.CountAsync(ct);
-        var items = await query
+        var rows = await query
             .OrderByDescending(playlist => playlist.UpdatedAtUtc)
             .ThenBy(playlist => playlist.Id)
             .Skip(offset)
             .Take(limit)
-            .Select(playlist => new PublicProfilePlaylistResponse(
+            .Select(playlist => new
+            {
                 playlist.Id,
                 playlist.Name,
                 playlist.Description,
-                playlist.Tracks.Count,
-                playlist.Tracks.OrderBy(track => track.Position)
-                    .Select(track => track.ArtworkUrl).FirstOrDefault(),
-                playlist.UpdatedAtUtc))
+                TrackCount = playlist.Tracks.Count,
+                playlist.CustomCoverKey,
+                FirstTrackArtwork = playlist.Tracks
+                    .OrderBy(track => track.Position)
+                    .Select(track => track.ArtworkUrl)
+                    .FirstOrDefault(url => url != null && url != ""),
+                playlist.UpdatedAtUtc
+            })
             .ToListAsync(ct);
+
+        var items = rows.Select(playlist =>
+        {
+            var customCoverUrl = coverStorage?.GetPublicUrl(playlist.CustomCoverKey);
+            return new PublicProfilePlaylistResponse(
+                playlist.Id,
+                playlist.Name,
+                playlist.Description,
+                playlist.TrackCount,
+                customCoverUrl ?? playlist.FirstTrackArtwork,
+                playlist.UpdatedAtUtc,
+                customCoverUrl);
+        }).ToList();
 
         return new PublicProfilePage<PublicProfilePlaylistResponse>(items, offset, limit, totalCount);
     }
