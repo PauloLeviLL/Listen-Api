@@ -16,7 +16,7 @@ partial class ListenDbContextModelSnapshot : ModelSnapshot
     // If you encounter a merge conflict in the line below, it means you need to
     // discard one of the migration branches and recreate its migrations on top of
     // the other branch. See https://aka.ms/efcore-docs-migrations-conflicts for more info.
-    public override string LastMigrationId => "20261230190418_AddUserPlaylistPlays";
+    public override string LastMigrationId => "20261230210620_AddUserRecommendationExposureBatches";
 
     protected override void BuildModel(ModelBuilder modelBuilder)
     {
@@ -603,6 +603,93 @@ partial class ListenDbContextModelSnapshot : ModelSnapshot
                 b.ToTable("UserPlaylistPlays");
             });
 
+        modelBuilder.Entity("Listen.Api.Domain.UserRecommendationExposure", b =>
+            {
+                var id = b.Property<int>("Id")
+                    .ValueGeneratedOnAdd()
+                    .HasColumnType("integer");
+
+                NpgsqlPropertyBuilderExtensions.UseIdentityByDefaultColumn(id);
+
+                b.Property<string>("ExternalId")
+                    .IsRequired()
+                    .HasMaxLength(128)
+                    .HasColumnType("character varying(128)");
+
+                b.Property<DateTime?>("LastClickedAtUtc")
+                    .HasColumnType("timestamp with time zone");
+
+                b.Property<DateTime?>("LastPlayedAtUtc")
+                    .HasColumnType("timestamp with time zone");
+
+                b.Property<DateTime>("LastShownAtUtc")
+                    .HasColumnType("timestamp with time zone");
+
+                b.Property<string>("Provider")
+                    .IsRequired()
+                    .HasMaxLength(40)
+                    .HasColumnType("character varying(40)");
+
+                b.Property<string>("ShelfId")
+                    .IsRequired()
+                    .HasMaxLength(40)
+                    .HasColumnType("character varying(40)");
+
+                b.Property<int>("ShownCount")
+                    .HasColumnType("integer");
+
+                b.Property<Guid>("UserId")
+                    .HasColumnType("uuid");
+
+                b.HasKey("Id");
+
+                b.HasIndex("UserId", "LastShownAtUtc");
+
+                b.HasIndex("UserId", "Provider", "ExternalId", "ShelfId")
+                    .IsUnique();
+
+                b.ToTable("UserRecommendationExposures");
+            });
+
+        modelBuilder.Entity("Listen.Api.Domain.UserRecommendationExposureBatch", b =>
+            {
+                var id = b.Property<int>("Id")
+                    .ValueGeneratedOnAdd()
+                    .HasColumnType("integer");
+
+                NpgsqlPropertyBuilderExtensions.UseIdentityByDefaultColumn(id);
+
+                b.Property<string>("BatchId")
+                    .IsRequired()
+                    .HasMaxLength(64)
+                    .HasColumnType("character varying(64)");
+
+                b.Property<string>("PayloadHash")
+                    .IsRequired()
+                    .HasMaxLength(64)
+                    .HasColumnType("character varying(64)");
+
+                b.Property<DateTime>("ProcessedAtUtc")
+                    .HasColumnType("timestamp with time zone");
+
+                b.Property<string>("ShelfId")
+                    .IsRequired()
+                    .HasMaxLength(40)
+                    .HasColumnType("character varying(40)");
+
+                b.Property<Guid>("UserId")
+                    .HasColumnType("uuid");
+
+                b.HasKey("Id");
+
+                b.HasIndex("ProcessedAtUtc");
+
+                b.HasIndex("UserId", "BatchId")
+                    .IsUnique();
+
+                b.ToTable("UserRecommendationExposureBatches");
+            });
+
         modelBuilder.Entity("Listen.Api.Domain.UserSearchLog", b =>
             {
                 var id = b.Property<int>("Id")
@@ -853,6 +940,28 @@ partial class ListenDbContextModelSnapshot : ModelSnapshot
                 b.Navigation("User");
             });
 
+        modelBuilder.Entity("Listen.Api.Domain.UserRecommendationExposure", b =>
+            {
+                b.HasOne("Listen.Api.Domain.User", "User")
+                    .WithMany("RecommendationExposures")
+                    .HasForeignKey("UserId")
+                    .OnDelete(DeleteBehavior.Cascade)
+                    .IsRequired();
+
+                b.Navigation("User");
+            });
+
+        modelBuilder.Entity("Listen.Api.Domain.UserRecommendationExposureBatch", b =>
+            {
+                b.HasOne("Listen.Api.Domain.User", "User")
+                    .WithMany("RecommendationExposureBatches")
+                    .HasForeignKey("UserId")
+                    .OnDelete(DeleteBehavior.Cascade)
+                    .IsRequired();
+
+                b.Navigation("User");
+            });
+
         modelBuilder.Entity("Listen.Api.Domain.UserSearchLog", b =>
             {
                 b.HasOne("Listen.Api.Domain.User", "User")
@@ -912,6 +1021,10 @@ partial class ListenDbContextModelSnapshot : ModelSnapshot
                 b.Navigation("PlayedPlaylists");
 
                 b.Navigation("Playlists");
+
+                b.Navigation("RecommendationExposureBatches");
+
+                b.Navigation("RecommendationExposures");
             });
 #pragma warning restore 612, 618
     }

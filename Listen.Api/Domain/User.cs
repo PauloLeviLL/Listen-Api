@@ -16,6 +16,8 @@ public class User
     public ICollection<Playlist> Playlists { get; set; } = new List<Playlist>();
     public ICollection<PlaybackHistoryItem> PlaybackHistory { get; set; } = new List<PlaybackHistoryItem>();
     public ICollection<UserPlaylistPlay> PlayedPlaylists { get; set; } = new List<UserPlaylistPlay>();
+    public ICollection<UserRecommendationExposure> RecommendationExposures { get; set; } = new List<UserRecommendationExposure>();
+    public ICollection<UserRecommendationExposureBatch> RecommendationExposureBatches { get; set; } = new List<UserRecommendationExposureBatch>();
     public ICollection<UserFollow> Following { get; set; } = new List<UserFollow>();
     public ICollection<UserFollow> Followers { get; set; } = new List<UserFollow>();
 }

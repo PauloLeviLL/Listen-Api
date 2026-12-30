@@ -32,6 +32,43 @@ public static class RecommendationEndpoints
             return Results.Ok(result);
         });
 
+        group.MapPost("/exposures", async (
+            RecordRecommendationExposuresRequest request,
+            ClaimsPrincipal principal,
+            ListenDbContext db,
+            ILoggerFactory loggerFactory,
+            CancellationToken ct) =>
+        {
+            if (!TryGetUserId(principal, out var userId))
+                return Results.Unauthorized();
+
+            if (!RecommendationService.IsAllowedShelfId(request.ShelfId))
+                return Results.BadRequest(new { message = "ShelfId inválido. Use 'daily-mix' ou 'discovery-weekly'." });
+
+            if (request.BatchId is not null && (string.IsNullOrWhiteSpace(request.BatchId) || request.BatchId.Trim().Length > 64))
+                return Results.BadRequest(new { message = "BatchId inválido. Informe até 64 caracteres." });
+
+            if (request.Items is null || request.Items.Count == 0)
+                return Results.NoContent();
+
+            var timer = System.Diagnostics.Stopwatch.StartNew();
+            var result = await RecommendationService.RecordExposuresAsync(
+                db,
+                userId,
+                request.ShelfId,
+                request.Items,
+                batchId: request.BatchId,
+                ct: ct);
+
+            loggerFactory.CreateLogger("Listen.Api.Recommendations").LogInformation(
+                "Recommendations.ExposuresRecorded shelf={Shelf} status={Status} created={Created} updated={Updated} discarded={Discarded} duration_ms={DurationMs:F1}",
+                request.ShelfId.Trim().ToLowerInvariant(), result.Status, result.Created, result.Updated, result.Discarded, timer.Elapsed.TotalMilliseconds);
+
+            return result.Status == RecommendationService.ExposureBatchStatus.Conflict
+                ? Results.Conflict(new { message = "BatchId já utilizado com um payload diferente." })
+                : Results.NoContent();
+        });
+
         group.MapGet("/track", async (
             string provider,
             string externalId,
@@ -371,6 +408,18 @@ public static class RecommendationEndpoints
         return Guid.TryParse(rawId, out userId);
     }
 }
+
+public sealed record RecommendationExposureItemRequest(
+    string Provider,
+    string ExternalId,
+    string? EventType = "shown"
+);
+
+public sealed record RecordRecommendationExposuresRequest(
+    string ShelfId,
+    IReadOnlyList<RecommendationExposureItemRequest> Items,
+    string? BatchId = null
+);
 
 public sealed record TrackRadioResponse(
     YouTubeCatalogTrack Seed,

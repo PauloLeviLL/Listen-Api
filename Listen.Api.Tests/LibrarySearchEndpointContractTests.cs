@@ -2,6 +2,7 @@ using System.Text.Json;
 using Listen.Api.Endpoints;
 using Listen.Api.Infrastructure.Persistence;
 using Listen.Api.Infrastructure.Providers;
+using Listen.Api.Infrastructure.Storage;
 using Listen.Api.Services;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Builder;
@@ -20,6 +21,7 @@ public sealed class LibrarySearchEndpointContractTests
         builder.Services.AddScoped<ListenDbContext>(_ => null!);
         builder.Services.AddScoped<RecommendationService>(_ => null!);
         builder.Services.AddScoped<YouTubeProvider>(_ => null!);
+        builder.Services.AddScoped<IPlaylistCoverStorage>(_ => null!);
         builder.Services.AddHttpClient();
         await using var app = builder.Build();
         app.MapLibraryEndpoints();

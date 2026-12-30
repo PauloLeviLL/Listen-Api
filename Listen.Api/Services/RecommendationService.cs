@@ -4,6 +4,7 @@ using System.Runtime.CompilerServices;
 using System.Text.RegularExpressions;
 using Listen.Api.Contracts;
 using Listen.Api.Domain;
+using Listen.Api.Endpoints;
 using Listen.Api.Infrastructure.Persistence;
 using Listen.Api.Infrastructure.Performance;
 using Listen.Api.Infrastructure.Providers;
@@ -19,7 +20,7 @@ public sealed class RecommendationService(
     IMemoryCache cache,
     ILogger<RecommendationService> logger)
 {
-    private sealed record TrackAffinity(
+    internal sealed record TrackAffinity(
         string Key,
         YouTubeCatalogTrack Track,
         double Score,
@@ -667,23 +668,45 @@ public sealed class RecommendationService(
             .. officialTrending.Where(CatalogPlaybackReference.HasPlayableYouTubeReference)
         ]);
 
-        var rankedDaily = RankWithContentAndDiversity(
-            allCandidates,
-            trackAffinities,
-            artistScores,
-            albumScores,
-            discoveryMode: false,
-            maxPerArtist: 2,
-            limit: 12);
+        var exposureCutoffUtc = nowUtc - ExposureRecoveryWindow;
+        var recentExposures = await db.UserRecommendationExposures
+            .AsNoTracking()
+            .Where(e => e.UserId == userId && e.LastShownAtUtc >= exposureCutoffUtc)
+            .ToListAsync(ct);
 
-        var rankedDiscovery = RankWithContentAndDiversity(
+        var dailyExposures = recentExposures
+            .Where(e => string.Equals(e.ShelfId, DailyMixShelfId, StringComparison.OrdinalIgnoreCase))
+            .ToDictionary(e => $"{e.Provider}:{e.ExternalId}", StringComparer.OrdinalIgnoreCase);
+        var radarExposures = recentExposures
+            .Where(e => string.Equals(e.ShelfId, DiscoveryRadarShelfId, StringComparison.OrdinalIgnoreCase))
+            .ToDictionary(e => $"{e.Provider}:{e.ExternalId}", StringComparer.OrdinalIgnoreCase);
+
+        var rankedDaily = SelectDailyMix(
             allCandidates,
             trackAffinities,
             artistScores,
             albumScores,
-            discoveryMode: true,
             maxPerArtist: 2,
-            limit: 12);
+            maxPerAlbum: 2,
+            limit: 12,
+            exposures: dailyExposures,
+            nowUtc: nowUtc);
+
+        var dailyIdentityKeys = rankedDaily
+            .Select(BuildTrackIdentityKey)
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+        var rankedDiscovery = SelectDiscoveryRadar(
+            allCandidates,
+            trackAffinities,
+            artistScores,
+            albumScores,
+            excludedIdentityKeys: dailyIdentityKeys,
+            maxPerArtist: 1,
+            maxPerAlbum: 1,
+            limit: 12,
+            exposures: radarExposures,
+            nowUtc: nowUtc);
 
         var albums = await BuildRecommendedAlbumsWithArtistFallbackAsync(
             allCandidates,
@@ -936,15 +959,344 @@ public sealed class RecommendationService(
         return SanitizeTracks(results.SelectMany(r => r));
     }
 
-    private static List<YouTubeCatalogTrack> RankWithContentAndDiversity(
+    internal static string BuildTrackIdentityKey(YouTubeCatalogTrack track)
+    {
+        var provider = CatalogPlaybackReference.NormalizeProvider(track.Provider);
+        var externalId = CatalogPlaybackReference.NormalizeExternalId(track.ExternalId);
+        if (!string.IsNullOrWhiteSpace(provider) && !string.IsNullOrWhiteSpace(externalId))
+            return $"{provider}:{externalId}";
+
+        return YouTubeProvider.BuildCanonicalTrackKey(track.Artist, track.Title);
+    }
+
+    internal const string DailyMixShelfId = "daily-mix";
+    internal const string DiscoveryRadarShelfId = "discovery-weekly";
+    internal const int MaxExposureBatchSize = 50;
+    internal const int MaxBatchClaimAttempts = 3;
+    private static readonly HashSet<string> AllowedExposureShelves = new(StringComparer.OrdinalIgnoreCase)
+    {
+        DailyMixShelfId,
+        DiscoveryRadarShelfId
+    };
+    private static readonly TimeSpan ExposureRecentCooldown = TimeSpan.FromHours(48);
+    private static readonly TimeSpan ExposureRecoveryWindow = TimeSpan.FromDays(7);
+
+    internal static bool IsAllowedShelfId(string? shelfId) =>
+        !string.IsNullOrWhiteSpace(shelfId) && AllowedExposureShelves.Contains(shelfId.Trim());
+
+    internal static double CalculateExposurePenalty(
+        UserRecommendationExposure? exposure,
+        DateTime nowUtc,
+        bool isDiscovery,
+        bool isLiked)
+    {
+        if (exposure is null || isLiked || exposure.ShownCount <= 0)
+            return 0.0;
+
+        var age = nowUtc - exposure.LastShownAtUtc;
+        if (age < TimeSpan.Zero) age = TimeSpan.Zero;
+        if (age >= ExposureRecoveryWindow)
+            return 0.0;
+
+        var hasPositiveInteraction = exposure.LastClickedAtUtc is not null || exposure.LastPlayedAtUtc is not null;
+        var extraShows = Math.Max(0, exposure.ShownCount - 1);
+
+        var baseRecentPenalty = hasPositiveInteraction
+            ? (isDiscovery ? 2.0 : 1.0)
+            : isDiscovery
+                ? Math.Min(6.0 + extraShows * 1.0, 10.0)
+                : Math.Min(3.5 + extraShows * 0.5, 6.5);
+
+        if (age <= ExposureRecentCooldown)
+            return baseRecentPenalty;
+
+        // Recuperação linear gradual entre 48h e 7 dias (nunca bane permanentemente).
+        var recoveryProgress = (age - ExposureRecentCooldown).TotalHours /
+                               (ExposureRecoveryWindow - ExposureRecentCooldown).TotalHours;
+        return baseRecentPenalty * (1.0 - Math.Clamp(recoveryProgress, 0.0, 1.0));
+    }
+
+    internal enum ExposureBatchStatus
+    {
+        Processed,
+        Duplicate,
+        Conflict
+    }
+
+    internal readonly record struct ExposureBatchResult(
+        ExposureBatchStatus Status,
+        int Created,
+        int Updated,
+        int Discarded
+    );
+
+    internal static async Task<ExposureBatchResult> RecordExposuresAsync(
+        ListenDbContext db,
+        Guid userId,
+        string shelfId,
+        IReadOnlyList<RecommendationExposureItemRequest> items,
+        string? batchId = null,
+        DateTime? nowOverrideUtc = null,
+        CancellationToken ct = default)
+    {
+        var normalizedShelf = shelfId.Trim().ToLowerInvariant();
+        if (!AllowedExposureShelves.Contains(normalizedShelf) || items.Count == 0)
+            return new ExposureBatchResult(ExposureBatchStatus.Processed, 0, 0, items.Count);
+
+        var normalizedBatchId = string.IsNullOrWhiteSpace(batchId) ? null : batchId.Trim();
+        var now = nowOverrideUtc ?? DateTime.UtcNow;
+        var deduplicated = new Dictionary<string, (string Provider, string ExternalId, bool Shown, bool Clicked, bool Played)>(
+            StringComparer.OrdinalIgnoreCase);
+        var discarded = 0;
+
+        foreach (var raw in items.Take(MaxExposureBatchSize))
+        {
+            var provider = CatalogPlaybackReference.NormalizeProvider(raw.Provider);
+            var externalId = CatalogPlaybackReference.NormalizeExternalId(raw.ExternalId);
+            if (string.IsNullOrWhiteSpace(provider) || string.IsNullOrWhiteSpace(externalId))
+            {
+                discarded++;
+                continue;
+            }
+            if (provider.Length > 40 || externalId.Length > 128)
+            {
+                discarded++;
+                continue;
+            }
+
+            var eventType = (raw.EventType ?? "shown").Trim().ToLowerInvariant();
+            var isShown = eventType == "shown";
+            var isClicked = eventType == "clicked";
+            var isPlayed = eventType == "played";
+            if (!isShown && !isClicked && !isPlayed)
+            {
+                discarded++;
+                continue;
+            }
+
+            var key = $"{provider}:{externalId}";
+            if (deduplicated.TryGetValue(key, out var existingEntry))
+            {
+                deduplicated[key] = (
+                    provider,
+                    externalId,
+                    existingEntry.Shown || isShown,
+                    existingEntry.Clicked || isClicked,
+                    existingEntry.Played || isPlayed);
+            }
+            else
+            {
+                deduplicated[key] = (provider, externalId, isShown, isClicked, isPlayed);
+            }
+        }
+
+        if (items.Count > MaxExposureBatchSize)
+            discarded += items.Count - MaxExposureBatchSize;
+
+        if (deduplicated.Count == 0)
+            return new ExposureBatchResult(ExposureBatchStatus.Processed, 0, 0, discarded);
+
+        var payloadHash = ComputeExposurePayloadHash(normalizedShelf, deduplicated);
+
+        if (db.Database.IsRelational())
+        {
+            await using var tx = await db.Database.BeginTransactionAsync(ct);
+            if (normalizedBatchId is not null)
+            {
+                var claimed = false;
+                for (var attempt = 1; attempt <= MaxBatchClaimAttempts; attempt++)
+                {
+                    var inserted = await db.Database.ExecuteSqlInterpolatedAsync($@"
+                        INSERT INTO ""UserRecommendationExposureBatches"" (""UserId"", ""BatchId"", ""ShelfId"", ""PayloadHash"", ""ProcessedAtUtc"")
+                        VALUES ({userId}, {normalizedBatchId}, {normalizedShelf}, {payloadHash}, {now})
+                        ON CONFLICT (""UserId"", ""BatchId"") DO NOTHING", ct);
+
+                    if (inserted > 0)
+                    {
+                        claimed = true;
+                        break;
+                    }
+
+                    var existingHash = await db.UserRecommendationExposureBatches
+                        .AsNoTracking()
+                        .Where(b => b.UserId == userId && b.BatchId == normalizedBatchId)
+                        .Select(b => b.PayloadHash)
+                        .FirstOrDefaultAsync(ct);
+
+                    var resolvedStatus = ResolveExistingBatchStatus(existingHash, payloadHash);
+                    if (resolvedStatus is not null)
+                    {
+                        await tx.RollbackAsync(ct);
+                        return new ExposureBatchResult(resolvedStatus.Value, 0, 0, 0);
+                    }
+                }
+
+                if (!claimed)
+                {
+                    await tx.RollbackAsync(ct);
+                    throw new InvalidOperationException(
+                        $"Não foi possível confirmar o estado de idempotência do lote '{normalizedBatchId}' após {MaxBatchClaimAttempts} tentativas.");
+                }
+            }
+
+            foreach (var entry in OrderExposureEntries(deduplicated))
+            {
+                var shownIncrement = entry.Shown ? 1 : 0;
+                DateTime? clickedAt = entry.Clicked ? now : null;
+                DateTime? playedAt = entry.Played ? now : null;
+
+                await db.Database.ExecuteSqlInterpolatedAsync($@"
+                    INSERT INTO ""UserRecommendationExposures""
+                        (""UserId"", ""Provider"", ""ExternalId"", ""ShelfId"", ""ShownCount"", ""LastShownAtUtc"", ""LastClickedAtUtc"", ""LastPlayedAtUtc"")
+                    VALUES
+                        ({userId}, {entry.Provider}, {entry.ExternalId}, {normalizedShelf}, {shownIncrement}, {now}, {clickedAt}, {playedAt})
+                    ON CONFLICT (""UserId"", ""Provider"", ""ExternalId"", ""ShelfId"") DO UPDATE SET
+                        ""ShownCount"" = ""UserRecommendationExposures"".""ShownCount"" + EXCLUDED.""ShownCount"",
+                        ""LastShownAtUtc"" = CASE
+                            WHEN EXCLUDED.""ShownCount"" > 0 THEN GREATEST(""UserRecommendationExposures"".""LastShownAtUtc"", EXCLUDED.""LastShownAtUtc"")
+                            ELSE ""UserRecommendationExposures"".""LastShownAtUtc""
+                        END,
+                        ""LastClickedAtUtc"" = CASE
+                            WHEN EXCLUDED.""LastClickedAtUtc"" IS NULL THEN ""UserRecommendationExposures"".""LastClickedAtUtc""
+                            WHEN ""UserRecommendationExposures"".""LastClickedAtUtc"" IS NULL THEN EXCLUDED.""LastClickedAtUtc""
+                            ELSE GREATEST(""UserRecommendationExposures"".""LastClickedAtUtc"", EXCLUDED.""LastClickedAtUtc"")
+                        END,
+                        ""LastPlayedAtUtc"" = CASE
+                            WHEN EXCLUDED.""LastPlayedAtUtc"" IS NULL THEN ""UserRecommendationExposures"".""LastPlayedAtUtc""
+                            WHEN ""UserRecommendationExposures"".""LastPlayedAtUtc"" IS NULL THEN EXCLUDED.""LastPlayedAtUtc""
+                            ELSE GREATEST(""UserRecommendationExposures"".""LastPlayedAtUtc"", EXCLUDED.""LastPlayedAtUtc"")
+                        END", ct);
+            }
+
+            await tx.CommitAsync(ct);
+            return new ExposureBatchResult(ExposureBatchStatus.Processed, deduplicated.Count, 0, discarded);
+        }
+
+        // Fallback para provider não-relacional (ex.: EF Core InMemory em testes unitários).
+        if (normalizedBatchId is not null)
+        {
+            var existingBatch = await db.UserRecommendationExposureBatches
+                .AsNoTracking()
+                .FirstOrDefaultAsync(b => b.UserId == userId && b.BatchId == normalizedBatchId, ct);
+
+            if (existingBatch is not null)
+            {
+                if (!string.Equals(existingBatch.PayloadHash, payloadHash, StringComparison.Ordinal))
+                    return new ExposureBatchResult(ExposureBatchStatus.Conflict, 0, 0, 0);
+
+                return new ExposureBatchResult(ExposureBatchStatus.Duplicate, 0, 0, 0);
+            }
+
+            db.UserRecommendationExposureBatches.Add(new UserRecommendationExposureBatch
+            {
+                UserId = userId,
+                BatchId = normalizedBatchId,
+                ShelfId = normalizedShelf,
+                PayloadHash = payloadHash,
+                ProcessedAtUtc = now
+            });
+        }
+
+        var externalIds = deduplicated.Values.Select(v => v.ExternalId).Distinct().ToList();
+        var existingRows = await db.UserRecommendationExposures
+            .Where(e => e.UserId == userId
+                        && e.ShelfId == normalizedShelf
+                        && externalIds.Contains(e.ExternalId))
+            .ToListAsync(ct);
+
+        var existingMap = existingRows.ToDictionary(
+            e => $"{e.Provider}:{e.ExternalId}",
+            StringComparer.OrdinalIgnoreCase);
+
+        var created = 0;
+        var updated = 0;
+        foreach (var entry in OrderExposureEntries(deduplicated))
+        {
+            var key = $"{entry.Provider}:{entry.ExternalId}";
+            if (existingMap.TryGetValue(key, out var row))
+            {
+                if (entry.Shown)
+                {
+                    row.ShownCount += 1;
+                    if (now > row.LastShownAtUtc) row.LastShownAtUtc = now;
+                }
+                if (entry.Clicked && (row.LastClickedAtUtc is null || now > row.LastClickedAtUtc.Value))
+                    row.LastClickedAtUtc = now;
+                if (entry.Played && (row.LastPlayedAtUtc is null || now > row.LastPlayedAtUtc.Value))
+                    row.LastPlayedAtUtc = now;
+                updated++;
+            }
+            else
+            {
+                db.UserRecommendationExposures.Add(new UserRecommendationExposure
+                {
+                    UserId = userId,
+                    Provider = entry.Provider,
+                    ExternalId = entry.ExternalId,
+                    ShelfId = normalizedShelf,
+                    ShownCount = entry.Shown ? 1 : 0,
+                    LastShownAtUtc = now,
+                    LastClickedAtUtc = entry.Clicked ? now : null,
+                    LastPlayedAtUtc = entry.Played ? now : null
+                });
+                created++;
+            }
+        }
+
+        await db.SaveChangesAsync(ct);
+        return new ExposureBatchResult(ExposureBatchStatus.Processed, created, updated, discarded);
+    }
+
+    internal static ExposureBatchStatus? ResolveExistingBatchStatus(string? existingHash, string payloadHash)
+    {
+        if (existingHash is null)
+            return null;
+
+        return string.Equals(existingHash, payloadHash, StringComparison.Ordinal)
+            ? ExposureBatchStatus.Duplicate
+            : ExposureBatchStatus.Conflict;
+    }
+
+    internal static IReadOnlyList<(string Provider, string ExternalId, bool Shown, bool Clicked, bool Played)> OrderExposureEntries(
+        IReadOnlyDictionary<string, (string Provider, string ExternalId, bool Shown, bool Clicked, bool Played)> deduplicated) =>
+        deduplicated
+            .OrderBy(kv => kv.Key, StringComparer.OrdinalIgnoreCase)
+            .Select(kv => kv.Value)
+            .ToList();
+
+    private static string ComputeExposurePayloadHash(
+        string normalizedShelf,
+        Dictionary<string, (string Provider, string ExternalId, bool Shown, bool Clicked, bool Played)> deduplicated)
+    {
+        var canonical = new System.Text.StringBuilder();
+        canonical.Append(normalizedShelf).Append('|');
+        foreach (var entry in OrderExposureEntries(deduplicated))
+        {
+            canonical
+                .Append(entry.Provider).Append(':')
+                .Append(entry.ExternalId).Append(':')
+                .Append(entry.Shown ? '1' : '0')
+                .Append(entry.Clicked ? '1' : '0')
+                .Append(entry.Played ? '1' : '0')
+                .Append(';');
+        }
+        return Convert.ToHexString(
+            System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(canonical.ToString())))
+            .ToLowerInvariant();
+    }
+
+    internal static List<YouTubeCatalogTrack> SelectDailyMix(
         IReadOnlyList<YouTubeCatalogTrack> candidates,
         IReadOnlyDictionary<string, TrackAffinity> affinities,
-        Dictionary<string, double> artistScores,
-        Dictionary<string, double> albumScores,
-        bool discoveryMode,
-        int maxPerArtist,
-        int limit)
+        IReadOnlyDictionary<string, double> artistScores,
+        IReadOnlyDictionary<string, double> albumScores,
+        int maxPerArtist = 2,
+        int maxPerAlbum = 2,
+        int limit = 12,
+        IReadOnlyDictionary<string, UserRecommendationExposure>? exposures = null,
+        DateTime? nowUtc = null)
     {
+        var effectiveNow = nowUtc ?? DateTime.UtcNow;
         var scored = new List<(YouTubeCatalogTrack Track, double FinalScore)>();
 
         foreach (var track in candidates)
@@ -962,38 +1314,157 @@ public sealed class RecommendationService(
             if (artistScores.TryGetValue(track.Artist, out var aScore))
                 contentScore += aScore * 0.6;
 
-            if (!string.IsNullOrWhiteSpace(track.Album)
-                && albumScores.TryGetValue($"{track.Artist}::{track.Album}", out var alScore))
+            if (HasDistinctAlbum(track)
+                && albumScores.TryGetValue(BuildAlbumDiversityKey(track), out var alScore))
                 contentScore += alScore * 0.5;
 
             var personalScore = affinity?.Score ?? 0.0;
+            UserRecommendationExposure? exposure = null;
+            exposures?.TryGetValue(BuildTrackIdentityKey(track), out exposure);
+            var exposurePenalty = CalculateExposurePenalty(
+                exposure,
+                effectiveNow,
+                isDiscovery: false,
+                isLiked: affinity?.IsLiked == true);
 
-            var finalScore = discoveryMode
-                ? (contentScore * 1.1) + (personalScore <= 0.5 ? 4.0 : personalScore * 0.25)
-                : personalScore + contentScore;
+            scored.Add((track, personalScore + contentScore - exposurePenalty));
+        }
+
+        return ApplyDiversitySelection(
+            scored.OrderByDescending(x => x.FinalScore).Select(x => x.Track),
+            excludedIdentityKeys: null,
+            maxPerArtist: maxPerArtist,
+            maxPerAlbum: maxPerAlbum,
+            limit: limit);
+    }
+
+    internal static List<YouTubeCatalogTrack> SelectDiscoveryRadar(
+        IReadOnlyList<YouTubeCatalogTrack> candidates,
+        IReadOnlyDictionary<string, TrackAffinity> affinities,
+        IReadOnlyDictionary<string, double> artistScores,
+        IReadOnlyDictionary<string, double> albumScores,
+        IReadOnlySet<string>? excludedIdentityKeys = null,
+        int maxPerArtist = 1,
+        int maxPerAlbum = 1,
+        int limit = 12,
+        IReadOnlyDictionary<string, UserRecommendationExposure>? exposures = null,
+        DateTime? nowUtc = null)
+    {
+        var effectiveNow = nowUtc ?? DateTime.UtcNow;
+        var scored = new List<(YouTubeCatalogTrack Track, double FinalScore)>();
+
+        foreach (var track in candidates)
+        {
+            if (IsNoiseTrack(track))
+                continue;
+
+            var identityKey = BuildTrackIdentityKey(track);
+            if (excludedIdentityKeys is not null && excludedIdentityKeys.Contains(identityKey))
+                continue;
+
+            var key = YouTubeProvider.BuildCanonicalTrackKey(track.Artist, track.Title);
+            affinities.TryGetValue(key, out var affinity);
+
+            if (affinity is not null && affinity.MostlySkippedEarly && !affinity.IsLiked)
+                continue;
+
+            artistScores.TryGetValue(track.Artist, out var aScore);
+            var alScore = 0.0;
+            if (HasDistinctAlbum(track))
+                albumScores.TryGetValue(BuildAlbumDiversityKey(track), out alScore);
+
+            // Artistas desconhecidos recebem bônus de exploração; artistas muito escutados são penalizados.
+            var artistExplorationScore = aScore <= 0.0
+                ? 6.0
+                : aScore < 8.0
+                    ? 2.0 + (aScore * 0.15)
+                    : -Math.Min(aScore * 0.5, 6.0);
+
+            var personalScore = affinity?.Score ?? 0.0;
+            // Faixas já curtidas ou muito reproduzidas perdem prioridade no Radar (sem banimento permanente).
+            var noveltyScore = affinity is null || personalScore <= 0.0
+                ? 5.0
+                : affinity.IsLiked
+                    ? -4.0
+                    : personalScore >= 5.0
+                        ? -2.5
+                        : 1.5;
+
+            UserRecommendationExposure? exposure = null;
+            exposures?.TryGetValue(identityKey, out exposure);
+            var exposurePenalty = CalculateExposurePenalty(
+                exposure,
+                effectiveNow,
+                isDiscovery: true,
+                isLiked: affinity?.IsLiked == true);
+
+            var albumAffinityBridge = aScore > 0.0 && aScore < 8.0 ? alScore * 0.15 : 0.0;
+            var finalScore = artistExplorationScore + noveltyScore + albumAffinityBridge - exposurePenalty;
 
             scored.Add((track, finalScore));
         }
 
+        return ApplyDiversitySelection(
+            scored.OrderByDescending(x => x.FinalScore).Select(x => x.Track),
+            excludedIdentityKeys: excludedIdentityKeys,
+            maxPerArtist: maxPerArtist,
+            maxPerAlbum: maxPerAlbum,
+            limit: limit);
+    }
+
+    private static List<YouTubeCatalogTrack> ApplyDiversitySelection(
+        IEnumerable<YouTubeCatalogTrack> orderedCandidates,
+        IReadOnlySet<string>? excludedIdentityKeys,
+        int maxPerArtist,
+        int maxPerAlbum,
+        int limit)
+    {
         var artistCounts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        var albumCounts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        var selectedIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var selected = new List<YouTubeCatalogTrack>();
 
-        foreach (var item in scored.OrderByDescending(x => x.FinalScore))
+        foreach (var track in orderedCandidates)
         {
-            var artistKey = item.Track.Artist.Trim();
-            artistCounts.TryGetValue(artistKey, out var count);
-            if (count >= maxPerArtist)
+            var identityKey = BuildTrackIdentityKey(track);
+            if (excludedIdentityKeys is not null && excludedIdentityKeys.Contains(identityKey))
+                continue;
+            if (!selectedIds.Add(identityKey))
                 continue;
 
-            artistCounts[artistKey] = count + 1;
-            selected.Add(item.Track);
+            var artistKey = track.Artist.Trim();
+            artistCounts.TryGetValue(artistKey, out var artistCount);
+            if (artistCount >= maxPerArtist)
+                continue;
 
+            string? albumKey = null;
+            if (HasDistinctAlbum(track))
+            {
+                albumKey = BuildAlbumDiversityKey(track);
+                albumCounts.TryGetValue(albumKey, out var albumCount);
+                if (albumCount >= maxPerAlbum)
+                    continue;
+            }
+
+            artistCounts[artistKey] = artistCount + 1;
+            if (albumKey is not null)
+                albumCounts[albumKey] = albumCounts.GetValueOrDefault(albumKey) + 1;
+
+            selected.Add(track);
             if (selected.Count >= limit)
                 break;
         }
 
         return selected;
     }
+
+    private static bool HasDistinctAlbum(YouTubeCatalogTrack track) =>
+        !string.IsNullOrWhiteSpace(track.Album)
+        && !track.Album.Equals("YouTube", StringComparison.OrdinalIgnoreCase)
+        && !track.Album.Equals(track.Title, StringComparison.OrdinalIgnoreCase);
+
+    private static string BuildAlbumDiversityKey(YouTubeCatalogTrack track) =>
+        $"{track.Artist.Trim()}::{track.Album.Trim()}";
 
     private async Task<List<RecommendedAlbumResponse>> BuildRecommendedAlbumsWithArtistFallbackAsync(
         IReadOnlyList<YouTubeCatalogTrack> tracks,

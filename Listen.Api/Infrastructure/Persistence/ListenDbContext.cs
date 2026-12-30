@@ -12,6 +12,8 @@ public class ListenDbContext(DbContextOptions<ListenDbContext> options) : DbCont
     public DbSet<PlaylistTrack> PlaylistTracks => Set<PlaylistTrack>();
     public DbSet<PlaybackHistoryItem> PlaybackHistory => Set<PlaybackHistoryItem>();
     public DbSet<UserPlaylistPlay> UserPlaylistPlays => Set<UserPlaylistPlay>();
+    public DbSet<UserRecommendationExposure> UserRecommendationExposures => Set<UserRecommendationExposure>();
+    public DbSet<UserRecommendationExposureBatch> UserRecommendationExposureBatches => Set<UserRecommendationExposureBatch>();
     public DbSet<UserTrackSignal> UserTrackSignals => Set<UserTrackSignal>();
     public DbSet<UserSearchLog> UserSearchLogs => Set<UserSearchLog>();
     public DbSet<UserPlaybackSession> UserPlaybackSessions => Set<UserPlaybackSession>();
@@ -129,6 +131,40 @@ public class ListenDbContext(DbContextOptions<ListenDbContext> options) : DbCont
             entity.HasOne(pp => pp.Playlist)
                 .WithMany()
                 .HasForeignKey(pp => pp.PlaylistId)
+                .OnDelete(DeleteBehavior.Cascade);
+        });
+
+        modelBuilder.Entity<UserRecommendationExposure>(entity =>
+        {
+            entity.HasKey(e => e.Id);
+            entity.Property(e => e.Provider).HasMaxLength(40).IsRequired();
+            entity.Property(e => e.ExternalId).HasMaxLength(128).IsRequired();
+            entity.Property(e => e.ShelfId).HasMaxLength(40).IsRequired();
+            entity.Property(e => e.LastShownAtUtc).IsRequired();
+
+            entity.HasIndex(e => new { e.UserId, e.Provider, e.ExternalId, e.ShelfId }).IsUnique();
+            entity.HasIndex(e => new { e.UserId, e.LastShownAtUtc });
+
+            entity.HasOne(e => e.User)
+                .WithMany(u => u.RecommendationExposures)
+                .HasForeignKey(e => e.UserId)
+                .OnDelete(DeleteBehavior.Cascade);
+        });
+
+        modelBuilder.Entity<UserRecommendationExposureBatch>(entity =>
+        {
+            entity.HasKey(b => b.Id);
+            entity.Property(b => b.BatchId).HasMaxLength(64).IsRequired();
+            entity.Property(b => b.ShelfId).HasMaxLength(40).IsRequired();
+            entity.Property(b => b.PayloadHash).HasMaxLength(64).IsRequired();
+            entity.Property(b => b.ProcessedAtUtc).IsRequired();
+
+            entity.HasIndex(b => new { b.UserId, b.BatchId }).IsUnique();
+            entity.HasIndex(b => b.ProcessedAtUtc);
+
+            entity.HasOne(b => b.User)
+                .WithMany(u => u.RecommendationExposureBatches)
+                .HasForeignKey(b => b.UserId)
                 .OnDelete(DeleteBehavior.Cascade);
         });
 
