@@ -101,17 +101,7 @@ public static class LibraryEndpoints
 
             await db.SaveChangesAsync(ct);
 
-            var overflow = await db.PlaybackHistory
-                .Where(h => h.UserId == userId)
-                .OrderByDescending(h => h.PlayedAtUtc)
-                .Skip(MaxHistoryItemsPerUser)
-                .ToListAsync(ct);
-
-            if (overflow.Count > 0)
-            {
-                db.PlaybackHistory.RemoveRange(overflow);
-                await db.SaveChangesAsync(ct);
-            }
+            await TrimUserHistoryOverflowAsync(db, userId, ct);
 
             return Results.NoContent();
         });
@@ -124,16 +114,7 @@ public static class LibraryEndpoints
             if (!TryGetUserId(principal, out var userId))
                 return Results.Unauthorized();
 
-            var items = await db.PlaybackHistory
-                .Where(h => h.UserId == userId)
-                .ToListAsync(ct);
-
-            if (items.Count > 0)
-            {
-                db.PlaybackHistory.RemoveRange(items);
-                await db.SaveChangesAsync(ct);
-            }
-
+            await ClearUserHistoryAsync(db, userId, ct);
             return Results.NoContent();
         });
 
@@ -374,6 +355,61 @@ public static class LibraryEndpoints
         await recommender.SyncLikeSignalAsync(userId, dto, isLiked, ct);
 
         return Results.Ok(new { externalId = dto.ExternalId, isLiked });
+    }
+
+    internal static async Task TrimUserHistoryOverflowAsync(
+        ListenDbContext db,
+        Guid userId,
+        CancellationToken ct = default)
+    {
+        var overflowIds = await db.PlaybackHistory
+            .Where(h => h.UserId == userId)
+            .OrderByDescending(h => h.PlayedAtUtc)
+            .ThenByDescending(h => h.Id)
+            .Skip(MaxHistoryItemsPerUser)
+            .Select(h => h.Id)
+            .ToListAsync(ct);
+
+        if (overflowIds.Count == 0)
+            return;
+
+        var deleteQuery = db.PlaybackHistory
+            .Where(h => h.UserId == userId && overflowIds.Contains(h.Id));
+
+        if (db.Database.IsRelational())
+        {
+            await deleteQuery.ExecuteDeleteAsync(ct);
+            return;
+        }
+
+        // Fallback exclusivo para providers de teste não-relacionais (ex.: EF Core InMemory).
+        var items = await deleteQuery.ToListAsync(ct);
+        if (items.Count > 0)
+        {
+            db.PlaybackHistory.RemoveRange(items);
+            await db.SaveChangesAsync(ct);
+        }
+    }
+
+    internal static async Task ClearUserHistoryAsync(
+        ListenDbContext db,
+        Guid userId,
+        CancellationToken ct = default)
+    {
+        var query = db.PlaybackHistory.Where(h => h.UserId == userId);
+        if (db.Database.IsRelational())
+        {
+            await query.ExecuteDeleteAsync(ct);
+            return;
+        }
+
+        // Fallback exclusivo para providers de teste não-relacionais (ex.: EF Core InMemory).
+        var items = await query.ToListAsync(ct);
+        if (items.Count > 0)
+        {
+            db.PlaybackHistory.RemoveRange(items);
+            await db.SaveChangesAsync(ct);
+        }
     }
 
     private static bool TryGetUserId(ClaimsPrincipal principal, out Guid userId)
