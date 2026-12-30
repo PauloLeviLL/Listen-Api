@@ -16,7 +16,7 @@ partial class ListenDbContextModelSnapshot : ModelSnapshot
     // If you encounter a merge conflict in the line below, it means you need to
     // discard one of the migration branches and recreate its migrations on top of
     // the other branch. See https://aka.ms/efcore-docs-migrations-conflicts for more info.
-    public override string LastMigrationId => "20261229225820_AddPlaylistCustomCoverKey";
+    public override string LastMigrationId => "20261230172623_AddLikedAlbums";
 
     protected override void BuildModel(ModelBuilder modelBuilder)
     {
@@ -206,6 +206,57 @@ partial class ListenDbContextModelSnapshot : ModelSnapshot
                 b.HasIndex("TrackId", "TrustLevel", "AuthenticityScore");
 
                 b.ToTable("CatalogTrackSources");
+            });
+
+        modelBuilder.Entity("Listen.Api.Domain.LikedAlbum", b =>
+            {
+                var id = b.Property<int>("Id")
+                    .ValueGeneratedOnAdd()
+                    .HasColumnType("integer");
+
+                NpgsqlPropertyBuilderExtensions.UseIdentityByDefaultColumn(id);
+
+                b.Property<string>("Artist")
+                    .IsRequired()
+                    .HasMaxLength(200)
+                    .HasColumnType("character varying(200)");
+
+                b.Property<string>("ArtworkUrl")
+                    .HasMaxLength(512)
+                    .HasColumnType("character varying(512)");
+
+                b.Property<DateTime>("CreatedAtUtc")
+                    .HasColumnType("timestamp with time zone");
+
+                b.Property<string>("ExternalId")
+                    .IsRequired()
+                    .HasMaxLength(128)
+                    .HasColumnType("character varying(128)");
+
+                b.Property<string>("Provider")
+                    .IsRequired()
+                    .HasMaxLength(40)
+                    .HasColumnType("character varying(40)");
+
+                b.Property<string>("Title")
+                    .IsRequired()
+                    .HasMaxLength(250)
+                    .HasColumnType("character varying(250)");
+
+                b.Property<int>("TrackCount")
+                    .HasColumnType("integer");
+
+                b.Property<Guid>("UserId")
+                    .HasColumnType("uuid");
+
+                b.HasKey("Id");
+
+                b.HasIndex("UserId", "CreatedAtUtc");
+
+                b.HasIndex("UserId", "Provider", "ExternalId")
+                    .IsUnique();
+
+                b.ToTable("LikedAlbums");
             });
 
         modelBuilder.Entity("Listen.Api.Domain.PlaybackHistoryItem", b =>
@@ -669,6 +720,17 @@ partial class ListenDbContextModelSnapshot : ModelSnapshot
                 b.Navigation("Track");
             });
 
+        modelBuilder.Entity("Listen.Api.Domain.LikedAlbum", b =>
+            {
+                b.HasOne("Listen.Api.Domain.User", "User")
+                    .WithMany("LikedAlbums")
+                    .HasForeignKey("UserId")
+                    .OnDelete(DeleteBehavior.Cascade)
+                    .IsRequired();
+
+                b.Navigation("User");
+            });
+
         modelBuilder.Entity("Listen.Api.Domain.PlaybackHistoryItem", b =>
             {
                 b.HasOne("Listen.Api.Domain.User", "User")
@@ -792,6 +854,8 @@ partial class ListenDbContextModelSnapshot : ModelSnapshot
                 b.Navigation("Followers");
 
                 b.Navigation("Following");
+
+                b.Navigation("LikedAlbums");
 
                 b.Navigation("LikedTracks");
 

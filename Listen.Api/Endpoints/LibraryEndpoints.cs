@@ -45,6 +45,26 @@ public static class LibraryEndpoints
         libraryGroup.MapPost("/likes", ToggleLikeHandler);
         libraryGroup.MapPost("/likes/toggle", ToggleLikeHandler);
 
+        libraryGroup.MapGet("/likes/albums", async (
+            ClaimsPrincipal principal,
+            ListenDbContext db,
+            CancellationToken ct) =>
+        {
+            if (!TryGetUserId(principal, out var userId))
+                return Results.Unauthorized();
+
+            var albums = await GetLikedAlbumsAsync(db, userId, ct);
+            return Results.Ok(albums);
+        });
+
+        libraryGroup.MapPost("/likes/albums", async (
+            RecommendedAlbumResponse dto,
+            ClaimsPrincipal principal,
+            ListenDbContext db,
+            ILoggerFactory loggerFactory,
+            CancellationToken ct) =>
+            await ToggleLikedAlbumAsync(dto, principal, db, loggerFactory.CreateLogger("Listen.Api.Likes"), ct));
+
         libraryGroup.MapGet("/history", async (
             ClaimsPrincipal principal,
             ListenDbContext db,
@@ -410,6 +430,139 @@ public static class LibraryEndpoints
                 normalized.Artist.Length,
                 normalized.Album.Length,
                 normalized.ArtworkUrl.Length,
+                pg?.SqlState,
+                pg?.ConstraintName);
+            throw;
+        }
+    }
+
+    internal static (string Provider, string ExternalId, string Title, string Artist, string ArtworkUrl, int TrackCount) NormalizeLikedAlbum(
+        RecommendedAlbumResponse dto)
+    {
+        static string Clamp(string? value, int maxLength)
+        {
+            if (string.IsNullOrWhiteSpace(value))
+                return string.Empty;
+            var trimmed = value.Trim();
+            return trimmed.Length <= maxLength ? trimmed : trimmed[..maxLength];
+        }
+
+        var provider = CatalogPlaybackReference.NormalizeProvider(dto.SourceProvider);
+        if (string.IsNullOrEmpty(provider))
+            provider = "listen";
+
+        var externalId = CatalogPlaybackReference.NormalizeExternalId(dto.SourceAlbumId);
+        if (string.IsNullOrEmpty(externalId))
+            externalId = CatalogPlaybackReference.NormalizeExternalId(dto.Id);
+
+        return (
+            provider,
+            externalId,
+            Clamp(dto.Title, 250),
+            Clamp(dto.Artist, 200),
+            Clamp(dto.ArtworkUrl, 512),
+            Math.Max(0, dto.TrackCount));
+    }
+
+    internal static async Task<List<RecommendedAlbumResponse>> GetLikedAlbumsAsync(
+        ListenDbContext db,
+        Guid userId,
+        CancellationToken ct = default)
+    {
+        var rows = await db.LikedAlbums
+            .AsNoTracking()
+            .Where(a => a.UserId == userId)
+            .OrderByDescending(a => a.CreatedAtUtc)
+            .ThenByDescending(a => a.Id)
+            .ToListAsync(ct);
+
+        return rows
+            .Select(a => new RecommendedAlbumResponse(
+                $"{a.Provider}:{a.ExternalId}",
+                a.Title,
+                a.Artist,
+                a.ArtworkUrl ?? string.Empty,
+                a.TrackCount,
+                [],
+                a.Provider == "listen" ? null : a.Provider,
+                a.Provider == "listen" ? null : a.ExternalId,
+                TracksLoaded: false))
+            .ToList();
+    }
+
+    internal static async Task<IResult> ToggleLikedAlbumAsync(
+        RecommendedAlbumResponse dto,
+        ClaimsPrincipal principal,
+        ListenDbContext db,
+        ILogger? logger = null,
+        CancellationToken ct = default)
+    {
+        if (!TryGetUserId(principal, out var userId))
+            return Results.Unauthorized();
+
+        var (provider, externalId, title, artist, artworkUrl, trackCount) = NormalizeLikedAlbum(dto);
+        if (string.IsNullOrEmpty(provider)
+            || string.IsNullOrEmpty(externalId)
+            || provider.Length > 40
+            || externalId.Length > 128)
+        {
+            return Results.BadRequest(new { message = "Referência do álbum inválida." });
+        }
+
+        try
+        {
+            var existing = await db.LikedAlbums.FirstOrDefaultAsync(
+                a => a.UserId == userId && a.Provider == provider && a.ExternalId == externalId,
+                ct);
+
+            bool isLiked;
+            if (existing is not null)
+            {
+                db.LikedAlbums.Remove(existing);
+                isLiked = false;
+            }
+            else
+            {
+                db.LikedAlbums.Add(new LikedAlbum
+                {
+                    UserId = userId,
+                    Provider = provider,
+                    ExternalId = externalId,
+                    Title = title,
+                    Artist = artist,
+                    ArtworkUrl = artworkUrl,
+                    TrackCount = trackCount,
+                    CreatedAtUtc = DateTime.UtcNow
+                });
+                isLiked = true;
+            }
+
+            await db.SaveChangesAsync(ct);
+
+            return Results.Ok(new
+            {
+                id = $"{provider}:{externalId}",
+                provider,
+                externalId,
+                isLiked
+            });
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            var pg = ex.GetBaseException() as PostgresException;
+            logger?.LogError(
+                ex,
+                "Likes.AlbumToggleFailed user_id={UserId} provider={Provider} external_id_len={ExternalIdLen} title_len={TitleLen} artist_len={ArtistLen} artwork_len={ArtworkLen} sql_state={SqlState} constraint={Constraint}",
+                userId,
+                provider,
+                externalId.Length,
+                title.Length,
+                artist.Length,
+                artworkUrl.Length,
                 pg?.SqlState,
                 pg?.ConstraintName);
             throw;
