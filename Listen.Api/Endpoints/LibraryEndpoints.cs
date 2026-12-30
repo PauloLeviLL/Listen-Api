@@ -660,7 +660,7 @@ public static class LibraryEndpoints
     {
         var rows = await db.UserPlaylistPlays
             .AsNoTracking()
-            .Where(h => h.UserId == userId && h.Playlist.UserId != userId)
+            .Where(h => h.UserId == userId)
             .OrderByDescending(h => h.LastPlayedAtUtc)
             .ThenByDescending(h => h.Id)
             .Take(MaxHistoryPlaylistsPerUser)
@@ -717,10 +717,6 @@ public static class LibraryEndpoints
 
         if (playlist is null)
             return false;
-
-        // Playlists próprias não entram no histórico de descoberta da comunidade.
-        if (playlist.UserId == userId)
-            return true;
 
         var now = DateTime.UtcNow;
         var existing = await db.UserPlaylistPlays.FirstOrDefaultAsync(

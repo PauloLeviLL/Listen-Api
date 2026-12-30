@@ -105,16 +105,20 @@ public sealed class LibraryUserPlaylistPlaysTests
     }
 
     [Fact]
-    public async Task RecordPlaylistPlay_DoesNotIncludeOwnPlaylist()
+    public async Task RecordPlaylistPlay_IncludesOwnPlaylistAndOtherUsersPlaylist()
     {
         await using var db = CreateDbContext();
-        var (listener, _, _, ownPlaylist) = await SeedAsync(db);
+        var (listener, _, otherPlaylist, ownPlaylist) = await SeedAsync(db);
 
-        var recorded = await LibraryEndpoints.RecordPlaylistPlayAsync(db, listener.Id, ownPlaylist.Id);
-        Assert.True(recorded);
+        var recordedOwn = await LibraryEndpoints.RecordPlaylistPlayAsync(db, listener.Id, ownPlaylist.Id);
+        var recordedOther = await LibraryEndpoints.RecordPlaylistPlayAsync(db, listener.Id, otherPlaylist.Id);
+        Assert.True(recordedOwn);
+        Assert.True(recordedOther);
 
         var result = await LibraryEndpoints.GetPlayedPlaylistsAsync(db, new StubCoverStorage(), listener.Id);
-        Assert.Empty(result);
+        Assert.Equal(2, result.Count);
+        Assert.Contains(result, p => p.Id == ownPlaylist.Id);
+        Assert.Contains(result, p => p.Id == otherPlaylist.Id);
     }
 
     [Fact]
