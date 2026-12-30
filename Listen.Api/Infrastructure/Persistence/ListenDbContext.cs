@@ -11,6 +11,7 @@ public class ListenDbContext(DbContextOptions<ListenDbContext> options) : DbCont
     public DbSet<Playlist> Playlists => Set<Playlist>();
     public DbSet<PlaylistTrack> PlaylistTracks => Set<PlaylistTrack>();
     public DbSet<PlaybackHistoryItem> PlaybackHistory => Set<PlaybackHistoryItem>();
+    public DbSet<UserPlaylistPlay> UserPlaylistPlays => Set<UserPlaylistPlay>();
     public DbSet<UserTrackSignal> UserTrackSignals => Set<UserTrackSignal>();
     public DbSet<UserSearchLog> UserSearchLogs => Set<UserSearchLog>();
     public DbSet<UserPlaybackSession> UserPlaybackSessions => Set<UserPlaybackSession>();
@@ -109,6 +110,25 @@ public class ListenDbContext(DbContextOptions<ListenDbContext> options) : DbCont
             entity.HasOne(p => p.User)
                 .WithMany(u => u.Playlists)
                 .HasForeignKey(p => p.UserId)
+                .OnDelete(DeleteBehavior.Cascade);
+        });
+
+        modelBuilder.Entity<UserPlaylistPlay>(entity =>
+        {
+            entity.HasKey(pp => pp.Id);
+            entity.Property(pp => pp.LastPlayedAtUtc).IsRequired();
+
+            entity.HasIndex(pp => new { pp.UserId, pp.PlaylistId }).IsUnique();
+            entity.HasIndex(pp => new { pp.UserId, pp.LastPlayedAtUtc });
+
+            entity.HasOne(pp => pp.User)
+                .WithMany(u => u.PlayedPlaylists)
+                .HasForeignKey(pp => pp.UserId)
+                .OnDelete(DeleteBehavior.Cascade);
+
+            entity.HasOne(pp => pp.Playlist)
+                .WithMany()
+                .HasForeignKey(pp => pp.PlaylistId)
                 .OnDelete(DeleteBehavior.Cascade);
         });
 

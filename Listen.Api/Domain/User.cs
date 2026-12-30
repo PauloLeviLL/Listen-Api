@@ -15,6 +15,7 @@ public class User
     public ICollection<LikedAlbum> LikedAlbums { get; set; } = new List<LikedAlbum>();
     public ICollection<Playlist> Playlists { get; set; } = new List<Playlist>();
     public ICollection<PlaybackHistoryItem> PlaybackHistory { get; set; } = new List<PlaybackHistoryItem>();
+    public ICollection<UserPlaylistPlay> PlayedPlaylists { get; set; } = new List<UserPlaylistPlay>();
     public ICollection<UserFollow> Following { get; set; } = new List<UserFollow>();
     public ICollection<UserFollow> Followers { get; set; } = new List<UserFollow>();
 }

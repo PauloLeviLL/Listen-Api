@@ -4,6 +4,7 @@ using Listen.Api.Contracts;
 using Listen.Api.Domain;
 using Listen.Api.Infrastructure.Persistence;
 using Listen.Api.Infrastructure.Providers;
+using Listen.Api.Infrastructure.Storage;
 using Listen.Api.Services;
 using Microsoft.EntityFrameworkCore;
 using Npgsql;
@@ -13,6 +14,7 @@ namespace Listen.Api.Endpoints;
 public static class LibraryEndpoints
 {
     private const int MaxHistoryItemsPerUser = 30;
+    private const int MaxHistoryPlaylistsPerUser = 20;
 
     public static IEndpointRouteBuilder MapLibraryEndpoints(this IEndpointRouteBuilder app)
     {
@@ -138,6 +140,32 @@ public static class LibraryEndpoints
 
             await ClearUserHistoryAsync(db, userId, ct);
             return Results.NoContent();
+        });
+
+        libraryGroup.MapGet("/history/playlists", async (
+            ClaimsPrincipal principal,
+            ListenDbContext db,
+            IPlaylistCoverStorage coverStorage,
+            CancellationToken ct) =>
+        {
+            if (!TryGetUserId(principal, out var userId))
+                return Results.Unauthorized();
+
+            var playlists = await GetPlayedPlaylistsAsync(db, coverStorage, userId, ct);
+            return Results.Ok(playlists);
+        });
+
+        libraryGroup.MapPost("/history/playlists/{playlistId:guid}", async (
+            Guid playlistId,
+            ClaimsPrincipal principal,
+            ListenDbContext db,
+            CancellationToken ct) =>
+        {
+            if (!TryGetUserId(principal, out var userId))
+                return Results.Unauthorized();
+
+            var recorded = await RecordPlaylistPlayAsync(db, userId, playlistId, ct);
+            return recorded ? Results.NoContent() : Results.NotFound();
         });
 
         libraryGroup.MapPost("/searches", async (
@@ -624,11 +652,132 @@ public static class LibraryEndpoints
         }
     }
 
+    internal static async Task<List<PlayedPlaylistResponse>> GetPlayedPlaylistsAsync(
+        ListenDbContext db,
+        IPlaylistCoverStorage coverStorage,
+        Guid userId,
+        CancellationToken ct = default)
+    {
+        var rows = await db.UserPlaylistPlays
+            .AsNoTracking()
+            .Where(h => h.UserId == userId && h.Playlist.UserId != userId)
+            .OrderByDescending(h => h.LastPlayedAtUtc)
+            .ThenByDescending(h => h.Id)
+            .Take(MaxHistoryPlaylistsPerUser)
+            .Select(h => new
+            {
+                h.Playlist.Id,
+                h.Playlist.Name,
+                h.Playlist.Description,
+                TrackCount = h.Playlist.Tracks.Count,
+                h.Playlist.CustomCoverKey,
+                FirstTrackArtwork = h.Playlist.Tracks
+                    .OrderBy(t => t.Position)
+                    .Select(t => t.ArtworkUrl)
+                    .FirstOrDefault(url => url != null && url != ""),
+                CreatorName = h.Playlist.User.Name,
+                CreatorUsername = h.Playlist.User.Username,
+                h.LastPlayedAtUtc
+            })
+            .ToListAsync(ct);
+
+        return rows
+            .Select(r =>
+            {
+                var customCoverUrl = coverStorage.GetPublicUrl(r.CustomCoverKey);
+                var creatorDisplay = !string.IsNullOrWhiteSpace(r.CreatorName)
+                    ? r.CreatorName.Trim()
+                    : r.CreatorUsername;
+                return new PlayedPlaylistResponse(
+                    r.Id,
+                    r.Name,
+                    r.Description,
+                    r.TrackCount,
+                    customCoverUrl ?? r.FirstTrackArtwork,
+                    customCoverUrl,
+                    creatorDisplay,
+                    r.CreatorUsername,
+                    r.LastPlayedAtUtc
+                );
+            })
+            .ToList();
+    }
+
+    internal static async Task<bool> RecordPlaylistPlayAsync(
+        ListenDbContext db,
+        Guid userId,
+        Guid playlistId,
+        CancellationToken ct = default)
+    {
+        var playlist = await db.Playlists
+            .AsNoTracking()
+            .Where(p => p.Id == playlistId)
+            .Select(p => new { p.Id, p.UserId })
+            .FirstOrDefaultAsync(ct);
+
+        if (playlist is null)
+            return false;
+
+        // Playlists próprias não entram no histórico de descoberta da comunidade.
+        if (playlist.UserId == userId)
+            return true;
+
+        var now = DateTime.UtcNow;
+        var existing = await db.UserPlaylistPlays.FirstOrDefaultAsync(
+            h => h.UserId == userId && h.PlaylistId == playlistId,
+            ct);
+
+        if (existing is not null)
+        {
+            existing.LastPlayedAtUtc = now;
+            await db.SaveChangesAsync(ct);
+            return true;
+        }
+
+        db.UserPlaylistPlays.Add(new UserPlaylistPlay
+        {
+            UserId = userId,
+            PlaylistId = playlistId,
+            LastPlayedAtUtc = now
+        });
+
+        try
+        {
+            await db.SaveChangesAsync(ct);
+        }
+        catch (DbUpdateException ex) when (ex.InnerException is PostgresException { SqlState: PostgresErrorCodes.UniqueViolation })
+        {
+            db.ChangeTracker.Clear();
+            var concurrent = await db.UserPlaylistPlays.FirstOrDefaultAsync(
+                h => h.UserId == userId && h.PlaylistId == playlistId,
+                ct);
+            if (concurrent is not null)
+            {
+                concurrent.LastPlayedAtUtc = DateTime.UtcNow;
+                await db.SaveChangesAsync(ct);
+            }
+        }
+
+        return true;
+    }
+
     private static bool TryGetUserId(ClaimsPrincipal principal, out Guid userId)
     {
         var rawId = principal.FindFirstValue(ClaimTypes.NameIdentifier);
         return Guid.TryParse(rawId, out userId);
     }
 }
+
+public sealed record PlayedPlaylistResponse(
+    Guid Id,
+    string Name,
+    string? Description,
+    int TrackCount,
+    string? CoverUrl,
+    string? CustomCoverUrl,
+    string CreatorName,
+    string CreatorUsername,
+    DateTime LastPlayedAtUtc
+);
 
 public sealed record SearchQueryLogRequest(string Query);

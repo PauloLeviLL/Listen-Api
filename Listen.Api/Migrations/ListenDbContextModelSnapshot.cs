@@ -16,7 +16,7 @@ partial class ListenDbContextModelSnapshot : ModelSnapshot
     // If you encounter a merge conflict in the line below, it means you need to
     // discard one of the migration branches and recreate its migrations on top of
     // the other branch. See https://aka.ms/efcore-docs-migrations-conflicts for more info.
-    public override string LastMigrationId => "20261230172623_AddLikedAlbums";
+    public override string LastMigrationId => "20261230190418_AddUserPlaylistPlays";
 
     protected override void BuildModel(ModelBuilder modelBuilder)
     {
@@ -574,6 +574,35 @@ partial class ListenDbContextModelSnapshot : ModelSnapshot
                 b.ToTable("UserPlaybackSessions");
             });
 
+        modelBuilder.Entity("Listen.Api.Domain.UserPlaylistPlay", b =>
+            {
+                var id = b.Property<int>("Id")
+                    .ValueGeneratedOnAdd()
+                    .HasColumnType("integer");
+
+                NpgsqlPropertyBuilderExtensions.UseIdentityByDefaultColumn(id);
+
+                b.Property<DateTime>("LastPlayedAtUtc")
+                    .HasColumnType("timestamp with time zone");
+
+                b.Property<Guid>("PlaylistId")
+                    .HasColumnType("uuid");
+
+                b.Property<Guid>("UserId")
+                    .HasColumnType("uuid");
+
+                b.HasKey("Id");
+
+                b.HasIndex("PlaylistId");
+
+                b.HasIndex("UserId", "LastPlayedAtUtc");
+
+                b.HasIndex("UserId", "PlaylistId")
+                    .IsUnique();
+
+                b.ToTable("UserPlaylistPlays");
+            });
+
         modelBuilder.Entity("Listen.Api.Domain.UserSearchLog", b =>
             {
                 var id = b.Property<int>("Id")
@@ -805,6 +834,25 @@ partial class ListenDbContextModelSnapshot : ModelSnapshot
                 b.Navigation("User");
             });
 
+        modelBuilder.Entity("Listen.Api.Domain.UserPlaylistPlay", b =>
+            {
+                b.HasOne("Listen.Api.Domain.Playlist", "Playlist")
+                    .WithMany()
+                    .HasForeignKey("PlaylistId")
+                    .OnDelete(DeleteBehavior.Cascade)
+                    .IsRequired();
+
+                b.HasOne("Listen.Api.Domain.User", "User")
+                    .WithMany("PlayedPlaylists")
+                    .HasForeignKey("UserId")
+                    .OnDelete(DeleteBehavior.Cascade)
+                    .IsRequired();
+
+                b.Navigation("Playlist");
+
+                b.Navigation("User");
+            });
+
         modelBuilder.Entity("Listen.Api.Domain.UserSearchLog", b =>
             {
                 b.HasOne("Listen.Api.Domain.User", "User")
@@ -860,6 +908,8 @@ partial class ListenDbContextModelSnapshot : ModelSnapshot
                 b.Navigation("LikedTracks");
 
                 b.Navigation("PlaybackHistory");
+
+                b.Navigation("PlayedPlaylists");
 
                 b.Navigation("Playlists");
             });
