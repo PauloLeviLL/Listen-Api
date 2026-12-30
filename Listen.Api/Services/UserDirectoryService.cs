@@ -22,24 +22,31 @@ public sealed class UserDirectoryService(ListenDbContext db)
             return null;
 
         limit = Math.Min(limit, MaximumLimit);
-        var matches = await db.Users
+        var pageQuery = db.Users
             .AsNoTracking()
             .Where(user => user.Username.StartsWith(normalizedQuery) ||
                            user.Name.ToLower().StartsWith(normalizedQuery))
             .OrderBy(user => user.Username)
             .ThenBy(user => user.Id)
             .Skip(offset)
-            .Take(limit)
+            .Take(limit);
+
+        var matches = await BuildSearchUsersWithCountsQuery(db, pageQuery)
+            .ToListAsync(ct);
+
+        return new UserSearchResponse(matches, offset, limit);
+    }
+
+    internal static IQueryable<PublicUserResponse> BuildSearchUsersWithCountsQuery(
+        ListenDbContext db,
+        IQueryable<User> pageQuery) =>
+        pageQuery
             .Select(user => new PublicUserResponse(
                 user.Username,
                 user.Name,
                 user.AvatarUrl,
                 db.UserFollows.Count(follow => follow.FollowedUserId == user.Id),
-                db.UserFollows.Count(follow => follow.FollowerUserId == user.Id)))
-            .ToListAsync(ct);
-
-        return new UserSearchResponse(matches, offset, limit);
-    }
+                db.UserFollows.Count(follow => follow.FollowerUserId == user.Id)));
 
     public async Task<PublicUserResponse?> GetByUsernameAsync(
         string username,

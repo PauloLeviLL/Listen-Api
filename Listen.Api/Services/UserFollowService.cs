@@ -137,35 +137,26 @@ public sealed class UserFollowService(ListenDbContext db)
             return null;
 
         var relationships = following
-            ? db.UserFollows.Where(follow => follow.FollowerUserId == userId)
-            : db.UserFollows.Where(follow => follow.FollowedUserId == userId);
+            ? db.UserFollows.AsNoTracking().Where(follow => follow.FollowerUserId == userId)
+            : db.UserFollows.AsNoTracking().Where(follow => follow.FollowedUserId == userId);
 
         var totalCount = await relationships.CountAsync(ct);
-        var users = following
-            ? await relationships
+        var pageUsers = following
+            ? relationships
                 .OrderBy(follow => follow.Followed.Username)
                 .ThenBy(follow => follow.FollowedUserId)
                 .Skip(offset)
                 .Take(limit)
-                .Select(follow => new PublicUserResponse(
-                    follow.Followed.Username,
-                    follow.Followed.Name,
-                    follow.Followed.AvatarUrl,
-                    db.UserFollows.Count(item => item.FollowedUserId == follow.FollowedUserId),
-                    db.UserFollows.Count(item => item.FollowerUserId == follow.FollowedUserId)))
-                .ToListAsync(ct)
-            : await relationships
+                .Select(follow => follow.Followed)
+            : relationships
                 .OrderBy(follow => follow.Follower.Username)
                 .ThenBy(follow => follow.FollowerUserId)
                 .Skip(offset)
                 .Take(limit)
-                .Select(follow => new PublicUserResponse(
-                    follow.Follower.Username,
-                    follow.Follower.Name,
-                    follow.Follower.AvatarUrl,
-                    db.UserFollows.Count(item => item.FollowedUserId == follow.FollowerUserId),
-                    db.UserFollows.Count(item => item.FollowerUserId == follow.FollowerUserId)))
-                .ToListAsync(ct);
+                .Select(follow => follow.Follower);
+
+        var users = await UserDirectoryService.BuildSearchUsersWithCountsQuery(db, pageUsers)
+            .ToListAsync(ct);
 
         return new UserListResponse(users, offset, limit, totalCount);
     }
@@ -174,6 +165,7 @@ public sealed class UserFollowService(ListenDbContext db)
     {
         var normalizedUsername = UsernameRules.Normalize(username);
         return await db.Users
+            .AsNoTracking()
             .Where(user => user.Username == normalizedUsername)
             .Select(user => (Guid?)user.Id)
             .FirstOrDefaultAsync(ct);

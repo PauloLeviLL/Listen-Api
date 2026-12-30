@@ -16,6 +16,24 @@ public static class CatalogEndpoints
 {
     private static readonly JsonSerializerOptions SseJsonOptions = new(JsonSerializerDefaults.Web);
 
+    internal const string TrendingCacheKey = "catalog:trending:v2";
+
+    internal static IReadOnlyList<YouTubeCatalogTrack> RebindTrackStreamUrls(
+        IReadOnlyList<YouTubeCatalogTrack> tracks,
+        string baseUrl)
+    {
+        if (tracks.Count == 0)
+            return tracks;
+
+        return tracks
+            .Select(track => track with
+            {
+                StreamUrl = CatalogPlaybackReference.BuildCatalogStreamUrl(
+                    baseUrl, track.Provider, track.ExternalId)
+            })
+            .ToList();
+    }
+
     public static IEndpointRouteBuilder MapCatalogEndpoints(this IEndpointRouteBuilder app)
     {
         var group = app.MapGroup("/api/catalog");
@@ -30,13 +48,12 @@ public static class CatalogEndpoints
             CancellationToken ct) =>
         {
             var baseUrl = $"{http.Request.Scheme}://{http.Request.Host}";
-            var cacheKey = $"catalog:trending:v1:{baseUrl}";
 
-            if (cache.TryGetValue(cacheKey, out IReadOnlyList<YouTubeCatalogTrack>? cachedTrending) && cachedTrending is not null)
+            if (cache.TryGetValue(TrendingCacheKey, out IReadOnlyList<YouTubeCatalogTrack>? cachedTrending) && cachedTrending is not null)
             {
                 logger.LogInformation("Perf.Cache correlation_id={CorrelationId} outcome=hit category=trending",
                     PerformanceCorrelation.CurrentId);
-                return Results.Ok(cachedTrending);
+                return Results.Ok(RebindTrackStreamUrls(cachedTrending, baseUrl));
             }
             logger.LogInformation("Perf.Cache correlation_id={CorrelationId} outcome=miss category=trending",
                 PerformanceCorrelation.CurrentId);
@@ -65,10 +82,10 @@ public static class CatalogEndpoints
 
             if (tracks.Count > 0)
             {
-                cache.Set(cacheKey, tracks, TimeSpan.FromMinutes(10));
+                cache.Set(TrendingCacheKey, RebindTrackStreamUrls(tracks, string.Empty), TimeSpan.FromMinutes(10));
             }
 
-            return Results.Ok(tracks);
+            return Results.Ok(RebindTrackStreamUrls(tracks, baseUrl));
         });
 
         group.MapGet("/search", async (
@@ -342,19 +359,13 @@ public static class CatalogEndpoints
                 }, ct);
                 var overviewTask = youtube.SearchOverviewAsync(q ?? string.Empty, baseUrl, async () =>
                 {
-                    if (string.IsNullOrWhiteSpace(q)) return tracks;
-                    var candidates = await SearchTrackCandidatesAsync(youtube, q, baseUrl, limit: 24, logger, ct);
-                    var ranked = ranker.RankAndFilter(candidates, q, includeHighConfidence: true);
-                    try
-                    {
-                        await catalogRepo.PersistRankedCandidatesAsync(ranked, ct);
-                    }
-                    catch (Exception ex)
-                    {
-                        Console.Error.WriteLine($"[CatalogOverviewPersistError] {ex.Message}");
-                    }
-
-                    tracks = ranker.ComposeSearchResults([], ranked, limit: 24);
+                    tracks = await ResolveOverviewTracksAsync(
+                        q ?? string.Empty,
+                        baseUrl,
+                        ranker,
+                        catalogRepo,
+                        (query, url, limit, token) => SearchTrackCandidatesAsync(youtube, query, url, limit, logger, token),
+                        ct);
                     return tracks;
                 }, ct);
                 var overview = await overviewTask;
@@ -723,6 +734,45 @@ public static class CatalogEndpoints
                 upstream?.Dispose();
             }
         }
+    }
+
+    internal static async Task<IReadOnlyList<YouTubeCatalogTrack>> ResolveOverviewTracksAsync(
+        string query,
+        string baseUrl,
+        TrackRankingService ranker,
+        CatalogRepositoryService catalogRepo,
+        Func<string, string, int, CancellationToken, Task<IReadOnlyList<YouTubeSearchCandidate>>> externalSearch,
+        CancellationToken ct)
+    {
+        if (string.IsNullOrWhiteSpace(query))
+            return [];
+
+        var cachedCandidates = await catalogRepo.GetCachedRankedTracksAsync(
+            query, baseUrl, ranker, limit: 24, ct);
+        if (TrackRankingService.HasSixStrongLocalMatches(cachedCandidates, query))
+        {
+            return ranker.ComposeSearchResults(cachedCandidates, [], limit: 24);
+        }
+
+        var candidates = await externalSearch(query, baseUrl, 24, ct);
+        var ranked = ranker.RankAndFilter(candidates, query, includeHighConfidence: true);
+        if (ranked.Count > 0)
+        {
+            try
+            {
+                await catalogRepo.PersistRankedCandidatesAsync(ranked, ct);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                Console.Error.WriteLine($"[CatalogOverviewPersistError] {ex.Message}");
+            }
+        }
+
+        return ranker.ComposeSearchResults(cachedCandidates, ranked, limit: 24);
     }
 
     internal static async Task<IReadOnlyList<YouTubeSearchCandidate>> SearchTrackCandidatesAsync(

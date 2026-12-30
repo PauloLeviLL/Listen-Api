@@ -395,6 +395,11 @@ public sealed class CatalogRepositoryService(ListenDbContext db)
         return rankingService.RankCatalogCandidates(matched, normalizedQuery).Take(limit).ToList();
     }
 
+    private static string EscapeLikePattern(string value) =>
+        value.Replace("\\", "\\\\", StringComparison.Ordinal)
+            .Replace("%", "\\%", StringComparison.Ordinal)
+            .Replace("_", "\\_", StringComparison.Ordinal);
+
     internal IQueryable<CatalogTrackSource> BuildPlayableCachedSourcesQuery(
         string[] terms,
         string normalizedQuery,
@@ -403,41 +408,30 @@ public sealed class CatalogRepositoryService(ListenDbContext db)
     {
         var queryable = db.CatalogTrackSources
             .AsNoTracking()
-            .Include(s => s.Track)
-                .ThenInclude(t => t.Artist)
-            .Include(s => s.Track)
-                .ThenInclude(t => t.Album)
             .Where(s => s.TrustLevel != OfficialTrustLevel.Rejected
                 && s.Provider.Trim().ToLower() == CatalogPlaybackReference.YouTubeProviderName
                 && Regex.IsMatch(s.ProviderTrackId.Trim(), CatalogPlaybackReference.YouTubeVideoIdPattern));
 
         if (useNpgsqlILike)
         {
-            foreach (var rawTerm in terms)
+            var escapedTerms = terms.Select(EscapeLikePattern).ToArray();
+            foreach (var term in escapedTerms)
             {
-                var term = rawTerm.Replace("\\", "\\\\", StringComparison.Ordinal)
-                    .Replace("%", "\\%", StringComparison.Ordinal)
-                    .Replace("_", "\\_", StringComparison.Ordinal);
                 queryable = queryable.Where(s =>
                     EF.Functions.ILike(s.Track.Title, $"%{term}%", "\\")
                     || EF.Functions.ILike(s.Track.Artist.Name, $"%{term}%", "\\")
                     || (s.Track.Album != null && EF.Functions.ILike(s.Track.Album.Title, $"%{term}%", "\\")));
             }
 
-            var escapedQuery = normalizedQuery.Replace("\\", "\\\\", StringComparison.Ordinal)
-                .Replace("%", "\\%", StringComparison.Ordinal)
-                .Replace("_", "\\_", StringComparison.Ordinal);
+            var escapedQuery = EscapeLikePattern(normalizedQuery);
             IOrderedQueryable<CatalogTrackSource> orderedNpgsql = queryable
                 .OrderByDescending(s => EF.Functions.ILike(s.Track.Title, escapedQuery, "\\"))
                 .ThenByDescending(s => EF.Functions.ILike(s.Track.Artist.Name, escapedQuery, "\\"))
                 .ThenByDescending(s => EF.Functions.ILike(s.Track.Title, $"{escapedQuery}%", "\\"))
                 .ThenByDescending(s => EF.Functions.ILike(s.Track.Artist.Name, $"{escapedQuery}%", "\\"));
 
-            foreach (var term in terms)
+            foreach (var escapedTerm in escapedTerms)
             {
-                var escapedTerm = term.Replace("\\", "\\\\", StringComparison.Ordinal)
-                    .Replace("%", "\\%", StringComparison.Ordinal)
-                    .Replace("_", "\\_", StringComparison.Ordinal);
                 orderedNpgsql = orderedNpgsql
                     .ThenByDescending(s => EF.Functions.ILike(s.Track.Title, $"%{escapedTerm}%", "\\"))
                     .ThenByDescending(s => EF.Functions.ILike(s.Track.Artist.Name, $"%{escapedTerm}%", "\\"))
@@ -524,16 +518,35 @@ public sealed class CatalogRepositoryService(ListenDbContext db)
         }
     }
 
+    private readonly record struct PreparedPersistCandidate(
+        RankedCandidate Item,
+        string NormalizedProvider,
+        string NormalizedExternalId,
+        string ArtistName,
+        string NormArtist,
+        string SearchNormArtist,
+        string? AlbumTitle,
+        string? NormAlbum,
+        string ExpectedCanonicalKey,
+        string RequestedCanonicalKey,
+        string? LegacyKey);
+
     private async Task PersistBatchCoreAsync(IReadOnlyList<RankedCandidate> list, CancellationToken ct)
     {
         var nowUtc = DateTime.UtcNow;
-        var artistsByName = new Dictionary<string, CatalogArtist>(StringComparer.Ordinal);
-        var albumsByArtistAndTitle = new Dictionary<(Guid ArtistId, string NormalizedTitle), CatalogAlbum>();
-        var tracksByCanonicalKey = new Dictionary<string, CatalogTrackItem>(StringComparer.Ordinal);
-        var sourcesByProviderAndId = new Dictionary<(string Provider, string ExternalId), CatalogTrackSource>();
+
+        // 1. Preparação e normalização em memória (0 consultas ao banco).
+        var prepared = new List<PreparedPersistCandidate>(list.Count);
+        var artistNamesSet = new HashSet<string>(StringComparer.Ordinal);
+        var albumTitlesSet = new HashSet<string>(StringComparer.Ordinal);
+        var trackKeysSet = new HashSet<string>(StringComparer.Ordinal);
+        var providersSet = new HashSet<string>(StringComparer.Ordinal);
+        var externalIdsSet = new HashSet<string>(StringComparer.Ordinal);
 
         foreach (var item in list)
         {
+            ct.ThrowIfCancellationRequested();
+
             var trackDto = item.Track;
             var normalizedProvider = CatalogPlaybackReference.NormalizeProvider(trackDto.Provider);
             var normalizedExternalId = CatalogPlaybackReference.NormalizeExternalId(trackDto.ExternalId);
@@ -546,31 +559,130 @@ public sealed class CatalogRepositoryService(ListenDbContext db)
             var normArtist = artistName.ToLowerInvariant();
             var searchNormArtist = ArtistNameNormalizer.NormalizeKey(artistName);
 
-            if (!artistsByName.TryGetValue(normArtist, out var artist))
+            string? albumTitle = null;
+            string? normAlbum = null;
+            if (!string.IsNullOrWhiteSpace(trackDto.Album)
+                && !trackDto.Album.Equals("YouTube", StringComparison.OrdinalIgnoreCase))
             {
-                artist = await db.CatalogArtists
-                    .FirstOrDefaultAsync(a => a.NormalizedName == normArtist, ct);
+                albumTitle = trackDto.Album.Trim();
+                normAlbum = albumTitle.ToLowerInvariant();
+                albumTitlesSet.Add(normAlbum);
+            }
 
-                if (artist is null)
-                {
-                    artist = new CatalogArtist
-                    {
-                        Name = artistName,
-                        NormalizedName = normArtist,
-                        SearchNormalizedName = searchNormArtist,
-                        OfficialChannelId = string.IsNullOrWhiteSpace(item.ChannelId) ? null : item.ChannelId,
-                        AvatarUrl = string.IsNullOrWhiteSpace(trackDto.ArtworkUrl) ? null : trackDto.ArtworkUrl,
-                        Verified = item.TrustLevel == OfficialTrustLevel.ConfirmedOfficial,
-                        UpdatedAtUtc = nowUtc
-                    };
-                    db.CatalogArtists.Add(artist);
-                }
-                else if (!string.Equals(artist.SearchNormalizedName, searchNormArtist, StringComparison.Ordinal))
-                {
-                    artist.SearchNormalizedName = searchNormArtist;
-                }
+            var expectedCanonicalKey = YouTubeProvider.BuildCanonicalTrackKey(artistName, trackDto.Title);
+            var requestedCanonicalKey = string.IsNullOrWhiteSpace(item.CanonicalKey)
+                ? expectedCanonicalKey
+                : item.CanonicalKey;
+            var legacyKey = YouTubeProvider.BuildLegacyCanonicalTrackKey(artistName, trackDto.Title);
+            if (string.IsNullOrWhiteSpace(legacyKey)
+                || string.Equals(legacyKey, requestedCanonicalKey, StringComparison.Ordinal)
+                || string.Equals(legacyKey, expectedCanonicalKey, StringComparison.Ordinal))
+            {
+                legacyKey = null;
+            }
 
-                artistsByName.Add(normArtist, artist);
+            artistNamesSet.Add(normArtist);
+            trackKeysSet.Add(expectedCanonicalKey);
+            trackKeysSet.Add(requestedCanonicalKey);
+            if (legacyKey is not null)
+                trackKeysSet.Add(legacyKey);
+            providersSet.Add(normalizedProvider);
+            externalIdsSet.Add(normalizedExternalId);
+
+            prepared.Add(new PreparedPersistCandidate(
+                item,
+                normalizedProvider,
+                normalizedExternalId,
+                artistName,
+                normArtist,
+                searchNormArtist,
+                albumTitle,
+                normAlbum,
+                expectedCanonicalKey,
+                requestedCanonicalKey,
+                legacyKey));
+        }
+
+        if (prepared.Count == 0)
+            return;
+
+        // 2. Pré-carregamento em lote (número fixo de consultas, independente de list.Count).
+        var artistNames = artistNamesSet.ToArray();
+        var existingArtists = await db.CatalogArtists
+            .Where(a => artistNames.Contains(a.NormalizedName))
+            .ToListAsync(ct);
+
+        var artistsByName = new Dictionary<string, CatalogArtist>(existingArtists.Count, StringComparer.Ordinal);
+        foreach (var existingArtist in existingArtists)
+            artistsByName.TryAdd(existingArtist.NormalizedName, existingArtist);
+
+        var albumsByArtistAndTitle = new Dictionary<(Guid ArtistId, string NormalizedTitle), CatalogAlbum>();
+        if (existingArtists.Count > 0 && albumTitlesSet.Count > 0)
+        {
+            var existingArtistIds = existingArtists.Select(a => a.Id).Distinct().ToArray();
+            var albumNormTitles = albumTitlesSet.ToArray();
+            var existingAlbums = await db.CatalogAlbums
+                .Where(al => existingArtistIds.Contains(al.ArtistId) && albumNormTitles.Contains(al.NormalizedTitle))
+                .ToListAsync(ct);
+
+            foreach (var existingAlbum in existingAlbums)
+                albumsByArtistAndTitle.TryAdd((existingAlbum.ArtistId, existingAlbum.NormalizedTitle), existingAlbum);
+        }
+
+        var trackKeys = trackKeysSet.ToArray();
+        var existingTracks = await db.CatalogTrackItems
+            .Include(t => t.Artist)
+            .Where(t => trackKeys.Contains(t.CanonicalKey))
+            .ToListAsync(ct);
+
+        var existingTracksByKey = new Dictionary<string, CatalogTrackItem>(existingTracks.Count, StringComparer.Ordinal);
+        foreach (var existingTrack in existingTracks)
+            existingTracksByKey.TryAdd(existingTrack.CanonicalKey, existingTrack);
+
+        var providers = providersSet.ToArray();
+        var externalIds = externalIdsSet.ToArray();
+        var existingSources = await db.CatalogTrackSources
+            .Where(s => providers.Contains(s.Provider.Trim().ToLower())
+                        && externalIds.Contains(s.ProviderTrackId.Trim()))
+            .ToListAsync(ct);
+
+        var existingSourcesByKey = existingSources
+            .GroupBy(s => (
+                Provider: CatalogPlaybackReference.NormalizeProvider(s.Provider),
+                ExternalId: CatalogPlaybackReference.NormalizeExternalId(s.ProviderTrackId)))
+            .ToDictionary(
+                g => g.Key,
+                g => g
+                    .OrderByDescending(s => s.Provider == g.Key.Provider
+                        && s.ProviderTrackId == g.Key.ExternalId)
+                    .ThenBy(s => s.Provider)
+                    .ThenBy(s => s.ProviderTrackId)
+                    .ThenBy(s => s.Id)
+                    .ToList());
+
+        var tracksByCanonicalKey = new Dictionary<string, CatalogTrackItem>(StringComparer.Ordinal);
+        var sourcesByProviderAndId = new Dictionary<(string Provider, string ExternalId), CatalogTrackSource>();
+
+        // 3. Resolução e merge inteiramente em memória (0 consultas dentro do loop).
+        foreach (var p in prepared)
+        {
+            var item = p.Item;
+            var trackDto = item.Track;
+
+            if (!artistsByName.TryGetValue(p.NormArtist, out var artist))
+            {
+                artist = new CatalogArtist
+                {
+                    Name = p.ArtistName,
+                    NormalizedName = p.NormArtist,
+                    SearchNormalizedName = p.SearchNormArtist,
+                    OfficialChannelId = string.IsNullOrWhiteSpace(item.ChannelId) ? null : item.ChannelId,
+                    AvatarUrl = string.IsNullOrWhiteSpace(trackDto.ArtworkUrl) ? null : trackDto.ArtworkUrl,
+                    Verified = item.TrustLevel == OfficialTrustLevel.ConfirmedOfficial,
+                    UpdatedAtUtc = nowUtc
+                };
+                db.CatalogArtists.Add(artist);
+                artistsByName.Add(p.NormArtist, artist);
             }
             else
             {
@@ -580,95 +692,63 @@ public sealed class CatalogRepositoryService(ListenDbContext db)
                     artist.OfficialChannelId = item.ChannelId;
                 if (string.IsNullOrWhiteSpace(artist.AvatarUrl) && !string.IsNullOrWhiteSpace(trackDto.ArtworkUrl))
                     artist.AvatarUrl = trackDto.ArtworkUrl;
-                if (!string.Equals(artist.SearchNormalizedName, searchNormArtist, StringComparison.Ordinal))
-                    artist.SearchNormalizedName = searchNormArtist;
+                if (!string.Equals(artist.SearchNormalizedName, p.SearchNormArtist, StringComparison.Ordinal))
+                    artist.SearchNormalizedName = p.SearchNormArtist;
                 artist.UpdatedAtUtc = nowUtc;
             }
 
             CatalogAlbum? album = null;
-            if (!string.IsNullOrWhiteSpace(trackDto.Album)
-                && !trackDto.Album.Equals("YouTube", StringComparison.OrdinalIgnoreCase))
+            if (p.AlbumTitle is not null && p.NormAlbum is not null)
             {
-                var albumTitle = trackDto.Album.Trim();
-                var normAlbum = albumTitle.ToLowerInvariant();
-                var albumKey = (artist.Id, normAlbum);
-
+                var albumKey = (artist.Id, p.NormAlbum);
                 if (!albumsByArtistAndTitle.TryGetValue(albumKey, out album))
                 {
-                    album = await db.CatalogAlbums
-                        .FirstOrDefaultAsync(al => al.ArtistId == artist.Id && al.NormalizedTitle == normAlbum, ct);
-
-                    if (album is null)
+                    album = new CatalogAlbum
                     {
-                        album = new CatalogAlbum
-                        {
-                            Artist = artist,
-                            Title = albumTitle,
-                            NormalizedTitle = normAlbum,
-                            CoverUrl = string.IsNullOrWhiteSpace(trackDto.ArtworkUrl) ? null : trackDto.ArtworkUrl,
-                            UpdatedAtUtc = nowUtc
-                        };
-                        db.CatalogAlbums.Add(album);
-                    }
-
+                        Artist = artist,
+                        Title = p.AlbumTitle,
+                        NormalizedTitle = p.NormAlbum,
+                        CoverUrl = string.IsNullOrWhiteSpace(trackDto.ArtworkUrl) ? null : trackDto.ArtworkUrl,
+                        UpdatedAtUtc = nowUtc
+                    };
+                    db.CatalogAlbums.Add(album);
                     albumsByArtistAndTitle.Add(albumKey, album);
                 }
             }
 
-            var expectedCanonicalKey = YouTubeProvider.BuildCanonicalTrackKey(artistName, trackDto.Title);
-            var requestedCanonicalKey = string.IsNullOrWhiteSpace(item.CanonicalKey)
-                ? expectedCanonicalKey
-                : item.CanonicalKey;
-            var hasRequestedTrack = tracksByCanonicalKey.TryGetValue(requestedCanonicalKey, out var catalogTrack);
+            var hasRequestedTrack = tracksByCanonicalKey.TryGetValue(p.RequestedCanonicalKey, out var catalogTrack);
             if (!hasRequestedTrack
-                && !string.Equals(expectedCanonicalKey, requestedCanonicalKey, StringComparison.Ordinal))
+                && !string.Equals(p.ExpectedCanonicalKey, p.RequestedCanonicalKey, StringComparison.Ordinal))
             {
-                catalogTrack = tracksByCanonicalKey.GetValueOrDefault(expectedCanonicalKey);
+                catalogTrack = tracksByCanonicalKey.GetValueOrDefault(p.ExpectedCanonicalKey);
             }
 
             if (catalogTrack is null)
             {
-                if (!string.Equals(requestedCanonicalKey, expectedCanonicalKey, StringComparison.Ordinal))
+                if (!string.Equals(p.RequestedCanonicalKey, p.ExpectedCanonicalKey, StringComparison.Ordinal)
+                    && existingTracksByKey.TryGetValue(p.RequestedCanonicalKey, out var requestedCandidate)
+                    && YouTubeProvider.MatchesCanonicalTrackKey(
+                        requestedCandidate.Artist.Name,
+                        requestedCandidate.Title,
+                        p.ExpectedCanonicalKey))
                 {
-                    var requestedCandidate = await db.CatalogTrackItems
-                        .Include(t => t.Artist)
-                        .FirstOrDefaultAsync(t => t.CanonicalKey == requestedCanonicalKey, ct);
-                    if (requestedCandidate is not null
-                        && YouTubeProvider.MatchesCanonicalTrackKey(
-                            requestedCandidate.Artist.Name,
-                            requestedCandidate.Title,
-                            expectedCanonicalKey))
-                    {
-                        catalogTrack = requestedCandidate;
-                    }
+                    catalogTrack = requestedCandidate;
                 }
 
                 if (catalogTrack is null)
                 {
-                    catalogTrack = await db.CatalogTrackItems
-                        .FirstOrDefaultAsync(t => t.CanonicalKey == expectedCanonicalKey, ct);
+                    existingTracksByKey.TryGetValue(p.ExpectedCanonicalKey, out catalogTrack);
                 }
 
-                if (catalogTrack is null)
+                if (catalogTrack is null
+                    && p.LegacyKey is not null
+                    && existingTracksByKey.TryGetValue(p.LegacyKey, out var legacyCandidate)
+                    && YouTubeProvider.MatchesCanonicalTrackKey(
+                        legacyCandidate.Artist.Name,
+                        legacyCandidate.Title,
+                        p.ExpectedCanonicalKey))
                 {
-                    var legacyKey = YouTubeProvider.BuildLegacyCanonicalTrackKey(artistName, trackDto.Title);
-                    if (!string.IsNullOrWhiteSpace(legacyKey)
-                        && !string.Equals(legacyKey, requestedCanonicalKey, StringComparison.Ordinal)
-                        && !string.Equals(legacyKey, expectedCanonicalKey, StringComparison.Ordinal))
-                    {
-                        var legacyCandidate = await db.CatalogTrackItems
-                            .Include(t => t.Artist)
-                            .FirstOrDefaultAsync(t => t.CanonicalKey == legacyKey, ct);
-
-                        if (legacyCandidate is not null
-                            && YouTubeProvider.MatchesCanonicalTrackKey(
-                                legacyCandidate.Artist.Name,
-                                legacyCandidate.Title,
-                                expectedCanonicalKey))
-                        {
-                            catalogTrack = legacyCandidate;
-                        }
-                    }
+                    catalogTrack = legacyCandidate;
                 }
 
                 if (catalogTrack is null)
@@ -678,7 +758,7 @@ public sealed class CatalogRepositoryService(ListenDbContext db)
                         Artist = artist,
                         Album = album,
                         Title = trackDto.Title.Trim(),
-                        CanonicalKey = expectedCanonicalKey,
+                        CanonicalKey = p.ExpectedCanonicalKey,
                         DurationSeconds = trackDto.DurationSeconds,
                         CoverUrl = string.IsNullOrWhiteSpace(trackDto.ArtworkUrl) ? null : trackDto.ArtworkUrl,
                         UpdatedAtUtc = nowUtc
@@ -696,34 +776,25 @@ public sealed class CatalogRepositoryService(ListenDbContext db)
                     catalogTrack.UpdatedAtUtc = nowUtc;
                 }
 
-                tracksByCanonicalKey.TryAdd(requestedCanonicalKey, catalogTrack);
-                tracksByCanonicalKey.TryAdd(expectedCanonicalKey, catalogTrack);
+                tracksByCanonicalKey.TryAdd(p.RequestedCanonicalKey, catalogTrack);
+                tracksByCanonicalKey.TryAdd(p.ExpectedCanonicalKey, catalogTrack);
             }
 
-            var sourceKey = (normalizedProvider, normalizedExternalId);
+            var sourceKey = (p.NormalizedProvider, p.NormalizedExternalId);
             if (!sourcesByProviderAndId.TryGetValue(sourceKey, out var source))
             {
-                var equivalentSources = await db.CatalogTrackSources
-                    .Where(s => s.Provider.Trim().ToLower() == normalizedProvider
-                                && s.ProviderTrackId.Trim() == normalizedExternalId)
-                    .OrderByDescending(s => s.Provider == normalizedProvider
-                        && s.ProviderTrackId == normalizedExternalId)
-                    .ThenBy(s => s.Provider)
-                    .ThenBy(s => s.ProviderTrackId)
-                    .ThenBy(s => s.Id)
-                    .ToListAsync(ct);
-
-                source = equivalentSources.FirstOrDefault();
+                var equivalentSources = existingSourcesByKey.GetValueOrDefault(sourceKey);
+                source = equivalentSources?.FirstOrDefault();
 
                 if (source is null)
                 {
                     source = new CatalogTrackSource
                     {
                         Track = catalogTrack,
-                        Provider = normalizedProvider,
-                        ProviderTrackId = normalizedExternalId,
+                        Provider = p.NormalizedProvider,
+                        ProviderTrackId = p.NormalizedExternalId,
                         ChannelId = item.ChannelId,
-                        ChannelTitle = string.IsNullOrWhiteSpace(item.ChannelTitle) ? artistName : item.ChannelTitle,
+                        ChannelTitle = string.IsNullOrWhiteSpace(item.ChannelTitle) ? p.ArtistName : item.ChannelTitle,
                         TrustLevel = item.TrustLevel,
                         AuthenticityScore = item.AuthenticityScore,
                         PopularityScore = item.PopularityScore,
@@ -733,7 +804,7 @@ public sealed class CatalogRepositoryService(ListenDbContext db)
                 }
                 else
                 {
-                    var mergeDuplicates = equivalentSources
+                    var mergeDuplicates = equivalentSources!
                         .Skip(1)
                         .Where(duplicate => duplicate.TrackId == catalogTrack.Id)
                         .ToList();
@@ -742,8 +813,8 @@ public sealed class CatalogRepositoryService(ListenDbContext db)
                         MergeSourceMetadata(source, duplicate);
 
                     source.Track = catalogTrack;
-                    source.Provider = normalizedProvider;
-                    source.ProviderTrackId = normalizedExternalId;
+                    source.Provider = p.NormalizedProvider;
+                    source.ProviderTrackId = p.NormalizedExternalId;
                     if (mergeDuplicates.Count > 0)
                     {
                         source.TrustLevel = (OfficialTrustLevel)Math.Max((int)source.TrustLevel, (int)item.TrustLevel);

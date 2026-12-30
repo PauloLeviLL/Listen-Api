@@ -1,4 +1,6 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
+using System.Runtime.CompilerServices;
 using System.Text.RegularExpressions;
 using Listen.Api.Contracts;
 using Listen.Api.Domain;
@@ -28,6 +30,183 @@ public sealed class RecommendationService(
 
     private const int SignalAffinityLimit = 250;
     private const int PlaylistAffinityLimit = 120;
+
+    private static readonly ConditionalWeakTable<IMemoryCache, ConcurrentDictionary<string, RecommendationFlightEntry>>
+        SharedFlightsByCache = new();
+
+    private ConcurrentDictionary<string, RecommendationFlightEntry> GetFlightRegistry() =>
+        SharedFlightsByCache.GetOrCreateValue(cache);
+
+    private sealed class RecommendationFlightEntry(TimeSpan? operationTimeout) : IDisposable
+    {
+        private readonly object _gate = new();
+        private CancellationTokenSource? _cts = operationTimeout is { } timeout && timeout > TimeSpan.Zero
+            ? new CancellationTokenSource(timeout)
+            : new CancellationTokenSource();
+        private int _activeWaiters;
+        private bool _cancelRequested;
+        private bool _cancelling;
+        private bool _taskCompleted;
+        private bool _disposed;
+
+        public Lazy<Task<RecommendationsResponse>> TaskLazy = null!;
+
+        public CancellationToken GetToken()
+        {
+            lock (_gate)
+                return _disposed || _cts is null ? new CancellationToken(canceled: true) : _cts.Token;
+        }
+
+        public bool TryEnterWaiter()
+        {
+            lock (_gate)
+            {
+                if (_cancelRequested || _taskCompleted || _disposed)
+                    return false;
+                _activeWaiters++;
+                return true;
+            }
+        }
+
+        public void MarkTaskCompleted()
+        {
+            CancellationTokenSource? toDispose = null;
+            lock (_gate)
+            {
+                _taskCompleted = true;
+                if (_activeWaiters == 0 && !_cancelling && !_disposed)
+                {
+                    _disposed = true;
+                    toDispose = _cts;
+                    _cts = null;
+                }
+            }
+            toDispose?.Dispose();
+        }
+
+        public void ReleaseWaiter(string key, ConcurrentDictionary<string, RecommendationFlightEntry> registry)
+        {
+            CancellationTokenSource? toCancel = null;
+            CancellationTokenSource? toDispose = null;
+            var removeEntry = false;
+
+            lock (_gate)
+            {
+                _activeWaiters--;
+                if (_activeWaiters == 0)
+                {
+                    if (!_taskCompleted && !_cancelRequested)
+                    {
+                        _cancelRequested = true;
+                        _cancelling = true;
+                        removeEntry = true;
+                        toCancel = _cts;
+                    }
+                    else if (_taskCompleted && !_cancelling && !_disposed)
+                    {
+                        _disposed = true;
+                        toDispose = _cts;
+                        _cts = null;
+                    }
+                }
+            }
+
+            if (removeEntry)
+                registry.TryRemove(new KeyValuePair<string, RecommendationFlightEntry>(key, this));
+
+            if (toCancel is not null)
+            {
+                try
+                {
+                    toCancel.Cancel();
+                }
+                catch (ObjectDisposedException)
+                {
+                }
+                finally
+                {
+                    CancellationTokenSource? deferredDispose = null;
+                    lock (_gate)
+                    {
+                        _cancelling = false;
+                        if (_taskCompleted && _activeWaiters == 0 && !_disposed)
+                        {
+                            _disposed = true;
+                            deferredDispose = _cts;
+                            _cts = null;
+                        }
+                    }
+                    deferredDispose?.Dispose();
+                }
+            }
+
+            toDispose?.Dispose();
+        }
+
+        public void Dispose()
+        {
+            CancellationTokenSource? toDispose;
+            lock (_gate)
+            {
+                if (_disposed || _cancelling) return;
+                _disposed = true;
+                toDispose = _cts;
+                _cts = null;
+            }
+            toDispose?.Dispose();
+        }
+    }
+
+    internal async Task<RecommendationsResponse> RunSingleFlightAsync(
+        string key,
+        Func<CancellationToken, Task<RecommendationsResponse>> factory,
+        CancellationToken callerToken,
+        TimeSpan? operationTimeout = null)
+    {
+        callerToken.ThrowIfCancellationRequested();
+        var registry = GetFlightRegistry();
+
+        RecommendationFlightEntry entry;
+        while (true)
+        {
+            var candidate = new RecommendationFlightEntry(operationTimeout);
+            candidate.TaskLazy = new Lazy<Task<RecommendationsResponse>>(async () =>
+            {
+                try
+                {
+                    return await factory(candidate.GetToken());
+                }
+                finally
+                {
+                    registry.TryRemove(new KeyValuePair<string, RecommendationFlightEntry>(key, candidate));
+                    candidate.MarkTaskCompleted();
+                }
+            }, LazyThreadSafetyMode.ExecutionAndPublication);
+
+            entry = registry.GetOrAdd(key, candidate);
+            if (!ReferenceEquals(candidate, entry))
+                candidate.Dispose();
+
+            if (!entry.TryEnterWaiter())
+            {
+                registry.TryRemove(new KeyValuePair<string, RecommendationFlightEntry>(key, entry));
+                callerToken.ThrowIfCancellationRequested();
+                continue;
+            }
+
+            break;
+        }
+
+        var sharedTask = entry.TaskLazy.Value;
+        try
+        {
+            return await sharedTask.WaitAsync(callerToken);
+        }
+        finally
+        {
+            entry.ReleaseWaiter(key, registry);
+        }
+    }
 
     internal static IQueryable<UserTrackSignal> BuildSignalAffinityPoolQuery(
         ListenDbContext db,
@@ -109,6 +288,47 @@ public sealed class RecommendationService(
         cache.Set(UserVersionCacheKey(userId), nextVersion, TimeSpan.FromHours(6));
     }
 
+    internal static string BuildRecommendationsCacheKey(Guid userId, long version) =>
+        $"recs:v11:{userId}:v{version}";
+
+    internal static RecommendationsResponse RebindRecommendationsStreamUrls(
+        RecommendationsResponse response,
+        string baseUrl)
+    {
+        var shelves = response.Shelves
+            .Select(shelf => shelf with
+            {
+                Tracks = shelf.Tracks
+                    .Select(track => track with
+                    {
+                        StreamUrl = CatalogPlaybackReference.BuildCatalogStreamUrl(
+                            baseUrl, track.Provider, track.ExternalId)
+                    })
+                    .ToList()
+            })
+            .ToList();
+
+        var albums = response.Albums
+            .Select(album => album.Tracks.Count == 0
+                ? album
+                : album with
+                {
+                    Tracks = album.Tracks
+                        .Select(track => track with
+                        {
+                            StreamUrl = CatalogPlaybackReference.BuildCatalogStreamUrl(
+                                baseUrl, track.Provider, track.ExternalId)
+                        })
+                        .ToList()
+                })
+            .ToList();
+
+        return new RecommendationsResponse(shelves, albums)
+        {
+            Artists = response.Artists
+        };
+    }
+
     public async Task<RecommendationsResponse> BuildRecommendationsAsync(
         Guid userId,
         string baseUrl,
@@ -116,13 +336,13 @@ public sealed class RecommendationService(
     {
         var requestTimer = Stopwatch.StartNew();
         var version = GetUserCacheVersion(userId);
-        var cacheKey = $"recs:v10:{userId}:v{version}:{baseUrl}";
+        var cacheKey = BuildRecommendationsCacheKey(userId, version);
         if (cache.TryGetValue(cacheKey, out RecommendationsResponse? cached) && cached is not null)
         {
             logger.LogInformation("Perf.Cache correlation_id={CorrelationId} outcome=hit category=recommendations albums={AlbumCount}", PerformanceCorrelation.CurrentId, cached.Albums.Count);
             logger.LogInformation("Perf.HomeAlbums correlation_id={CorrelationId} outcome=cache_hit requested={Requested} received={Received} duration_ms={DurationMs:F1}",
                 PerformanceCorrelation.CurrentId, 12, cached.Albums.Count, requestTimer.Elapsed.TotalMilliseconds);
-            return cached;
+            return RebindRecommendationsStreamUrls(cached, baseUrl);
         }
         logger.LogInformation("Perf.Cache correlation_id={CorrelationId} outcome=miss category=recommendations", PerformanceCorrelation.CurrentId);
 
@@ -174,13 +394,46 @@ public sealed class RecommendationService(
                 .ToList();
         }
 
+        var sharedResult = await RunSingleFlightAsync(cacheKey, async sharedCt =>
+        {
+            if (cache.TryGetValue(cacheKey, out RecommendationsResponse? doubleChecked) && doubleChecked is not null)
+                return doubleChecked;
+
+            return await BuildRecommendationsFromInputsAsync(
+                userId,
+                version,
+                cacheKey,
+                baseUrl,
+                nowUtc,
+                signals,
+                recentSearches,
+                playlistTracks,
+                requestTimer,
+                sharedCt);
+        }, ct);
+
+        return RebindRecommendationsStreamUrls(sharedResult, baseUrl);
+    }
+
+    private async Task<RecommendationsResponse> BuildRecommendationsFromInputsAsync(
+        Guid userId,
+        long version,
+        string cacheKey,
+        string baseUrl,
+        DateTime nowUtc,
+        List<UserTrackSignal> signals,
+        List<string> recentSearches,
+        List<PlaylistTrack> playlistTracks,
+        Stopwatch requestTimer,
+        CancellationToken ct)
+    {
         Task<IReadOnlyList<YouTubeCatalogTrack>> trendingTask;
         try
         {
             trendingTask = youtube.SearchAsync(
                 "top hits brasil oficial topic",
                 baseUrl,
-                limit: 30,
+                limit: 24,
                 officialOnly: true,
                 ct);
         }
@@ -190,26 +443,26 @@ public sealed class RecommendationService(
             trendingTask = Task.FromResult<IReadOnlyList<YouTubeCatalogTrack>>(Array.Empty<YouTubeCatalogTrack>());
         }
 
-        IReadOnlyList<YouTubeCatalogTrack> trendingRaw;
-        try
-        {
-            trendingRaw = await trendingTask;
-        }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested)
-        {
-            throw;
-        }
-        catch (Exception ex)
-        {
-            logger.LogWarning(ex, "Perf.Recommendations trending source failed");
-            trendingRaw = Array.Empty<YouTubeCatalogTrack>();
-        }
-        var officialTrending = SanitizeTracks(trendingRaw);
-
         if (signals.Count == 0 && playlistTracks.Count == 0)
         {
+            IReadOnlyList<YouTubeCatalogTrack> coldTrendingRaw;
+            try
+            {
+                coldTrendingRaw = await trendingTask;
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                logger.LogWarning(ex, "Perf.Recommendations trending source failed");
+                coldTrendingRaw = Array.Empty<YouTubeCatalogTrack>();
+            }
+            var coldOfficialTrending = SanitizeTracks(coldTrendingRaw);
+
             var coldSeed = await FetchCandidatePoolAsync(recentSearches, [], baseUrl, ct);
-            var coldCombined = MergeAndDeduplicate([.. officialTrending, .. coldSeed])
+            var coldCombined = MergeAndDeduplicate([.. coldOfficialTrending, .. coldSeed])
                 .Where(CatalogPlaybackReference.HasPlayableYouTubeReference)
                 .ToList();
             var coldAlbums = await BuildRecommendedAlbumsWithArtistFallbackAsync(
@@ -251,10 +504,12 @@ public sealed class RecommendationService(
                 Artists = coldArtists
             };
 
-            cache.Set(cacheKey, coldPayload, TimeSpan.FromMinutes(coldAlbums.Count == 0 ? 0.5 : 10));
+            var storedCold = RebindRecommendationsStreamUrls(coldPayload, string.Empty);
+            if (GetUserCacheVersion(userId) == version)
+                cache.Set(cacheKey, storedCold, TimeSpan.FromMinutes(coldAlbums.Count == 0 ? 0.5 : 10));
             logger.LogInformation("Perf.HomeAlbums correlation_id={CorrelationId} outcome=completed requested={Requested} received={Received} duration_ms={DurationMs:F1}",
                 PerformanceCorrelation.CurrentId, 12, coldAlbums.Count, requestTimer.Elapsed.TotalMilliseconds);
-            return coldPayload;
+            return storedCold;
         }
 
         var artistScores = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
@@ -383,7 +638,26 @@ public sealed class RecommendationService(
             .Select(kv => kv.Key)
             .ToList();
 
-        var candidatePool = await FetchCandidatePoolAsync(recentSearches, topArtists, baseUrl, ct);
+        // Dispara o pool de candidatos em paralelo com trendingTask (já iniciada).
+        var candidatePoolTask = FetchCandidatePoolAsync(recentSearches, topArtists, baseUrl, ct);
+
+        IReadOnlyList<YouTubeCatalogTrack> trendingRaw;
+        try
+        {
+            trendingRaw = await trendingTask;
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            try { await candidatePoolTask; } catch { }
+            throw;
+        }
+        catch (Exception ex)
+        {
+            logger.LogWarning(ex, "Perf.Recommendations trending source failed");
+            trendingRaw = Array.Empty<YouTubeCatalogTrack>();
+        }
+        var officialTrending = SanitizeTracks(trendingRaw);
+        var candidatePool = await candidatePoolTask;
         var allCandidates = MergeAndDeduplicate([
             .. trackAffinities.Values
                 .Where(a => a.Score > 0 && CatalogPlaybackReference.HasPlayableYouTubeReference(a.Track))
@@ -442,10 +716,12 @@ public sealed class RecommendationService(
             Artists = recommendedArtists
         };
 
-        cache.Set(cacheKey, payload, TimeSpan.FromMinutes(albums.Count == 0 ? 0.5 : 10));
+        var storedPayload = RebindRecommendationsStreamUrls(payload, string.Empty);
+        if (GetUserCacheVersion(userId) == version)
+            cache.Set(cacheKey, storedPayload, TimeSpan.FromMinutes(albums.Count == 0 ? 0.5 : 10));
         logger.LogInformation("Perf.HomeAlbums correlation_id={CorrelationId} outcome=completed requested={Requested} received={Received} duration_ms={DurationMs:F1}",
             PerformanceCorrelation.CurrentId, 12, albums.Count, requestTimer.Elapsed.TotalMilliseconds);
-        return payload;
+        return storedPayload;
     }
 
     public async Task RecordEventAsync(
@@ -628,7 +904,22 @@ public sealed class RecommendationService(
         var tasks = queries
             .Distinct(StringComparer.OrdinalIgnoreCase)
             .Take(4)
-            .Select(q => youtube.SearchAsync(q, baseUrl, limit: 12, officialOnly: true, ct));
+            .Select(async q =>
+            {
+                try
+                {
+                    return await youtube.SearchAsync(q, baseUrl, limit: 12, officialOnly: true, ct);
+                }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    logger.LogWarning(ex, "Perf.Recommendations candidate query failed query={Query}", q);
+                    return (IReadOnlyList<YouTubeCatalogTrack>)Array.Empty<YouTubeCatalogTrack>();
+                }
+            });
 
         var results = await Task.WhenAll(tasks);
         return SanitizeTracks(results.SelectMany(r => r));
