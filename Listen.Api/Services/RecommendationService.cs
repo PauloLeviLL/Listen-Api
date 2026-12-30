@@ -765,12 +765,23 @@ public sealed class RecommendationService(
         if (string.IsNullOrWhiteSpace(track.ExternalId))
             return;
 
+        await StageLikeSignalAsync(userId, track, isLiked, ct);
+        await db.SaveChangesAsync(ct);
+        InvalidateUserRecommendations(userId);
+    }
+
+    internal async Task StageLikeSignalAsync(
+        Guid userId,
+        YouTubeCatalogTrack track,
+        bool isLiked,
+        CancellationToken ct = default)
+    {
+        if (string.IsNullOrWhiteSpace(track.ExternalId))
+            return;
+
         var signal = await GetOrCreateSignalAsync(userId, track, ct);
         signal.IsLiked = isLiked;
         signal.LastInteractedAtUtc = DateTime.UtcNow;
-
-        await db.SaveChangesAsync(ct);
-        InvalidateUserRecommendations(userId);
     }
 
     public async Task SyncPlaylistAddSignalAsync(

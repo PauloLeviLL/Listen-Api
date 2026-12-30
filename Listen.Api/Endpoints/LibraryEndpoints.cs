@@ -6,6 +6,7 @@ using Listen.Api.Infrastructure.Persistence;
 using Listen.Api.Infrastructure.Providers;
 using Listen.Api.Services;
 using Microsoft.EntityFrameworkCore;
+using Npgsql;
 
 namespace Listen.Api.Endpoints;
 
@@ -38,7 +39,8 @@ public static class LibraryEndpoints
             ClaimsPrincipal principal,
             ListenDbContext db,
             RecommendationService recommender,
-            CancellationToken ct) => ToggleLikeAsync(dto, principal, db, recommender, ct);
+            ILoggerFactory loggerFactory,
+            CancellationToken ct) => ToggleLikeAsync(dto, principal, db, recommender, loggerFactory.CreateLogger("Listen.Api.Likes"), ct);
 
         libraryGroup.MapPost("/likes", ToggleLikeHandler);
         libraryGroup.MapPost("/likes/toggle", ToggleLikeHandler);
@@ -315,46 +317,103 @@ public static class LibraryEndpoints
         return Results.NoContent();
     }
 
-    private static async Task<IResult> ToggleLikeAsync(
+    internal static YouTubeCatalogTrack NormalizeLikeTrack(YouTubeCatalogTrack dto)
+    {
+        static string Clamp(string? value, int maxLength)
+        {
+            if (string.IsNullOrWhiteSpace(value))
+                return string.Empty;
+            var trimmed = value.Trim();
+            return trimmed.Length <= maxLength ? trimmed : trimmed[..maxLength];
+        }
+
+        return dto with
+        {
+            Provider = CatalogPlaybackReference.NormalizeProvider(dto.Provider),
+            ExternalId = CatalogPlaybackReference.NormalizeExternalId(dto.ExternalId),
+            Title = Clamp(dto.Title, 300),
+            Artist = Clamp(dto.Artist, 200),
+            Album = Clamp(dto.Album, 200),
+            ArtworkUrl = Clamp(dto.ArtworkUrl, 512),
+            DurationSeconds = Math.Max(0, dto.DurationSeconds)
+        };
+    }
+
+    internal static async Task<IResult> ToggleLikeAsync(
         YouTubeCatalogTrack dto,
         ClaimsPrincipal principal,
         ListenDbContext db,
         RecommendationService recommender,
-        CancellationToken ct)
+        ILogger? logger = null,
+        CancellationToken ct = default)
     {
         if (!TryGetUserId(principal, out var userId))
             return Results.Unauthorized();
 
-        var existing = await db.TrackReferences.FirstOrDefaultAsync(
-            t => t.UserId == userId && t.Provider == dto.Provider && t.ExternalId == dto.ExternalId,
-            ct);
-
-        bool isLiked;
-        if (existing is not null)
+        var normalized = NormalizeLikeTrack(dto);
+        if (string.IsNullOrEmpty(normalized.Provider)
+            || string.IsNullOrEmpty(normalized.ExternalId)
+            || normalized.Provider.Length > 40
+            || normalized.ExternalId.Length > 128)
         {
-            db.TrackReferences.Remove(existing);
-            isLiked = false;
+            return Results.BadRequest(new { message = "Referência da faixa inválida." });
         }
-        else
+
+        try
         {
-            db.TrackReferences.Add(new TrackReference
+            var existing = await db.TrackReferences.FirstOrDefaultAsync(
+                t => t.UserId == userId && t.Provider == normalized.Provider && t.ExternalId == normalized.ExternalId,
+                ct);
+
+            bool isLiked;
+            if (existing is not null)
             {
-                UserId = userId,
-                Provider = dto.Provider,
-                ExternalId = dto.ExternalId,
-                Title = dto.Title,
-                Artist = dto.Artist,
-                Album = dto.Album,
-                DurationSeconds = dto.DurationSeconds,
-                ArtworkUrl = dto.ArtworkUrl
-            });
-            isLiked = true;
+                db.TrackReferences.Remove(existing);
+                isLiked = false;
+            }
+            else
+            {
+                db.TrackReferences.Add(new TrackReference
+                {
+                    UserId = userId,
+                    Provider = normalized.Provider,
+                    ExternalId = normalized.ExternalId,
+                    Title = normalized.Title,
+                    Artist = normalized.Artist,
+                    Album = normalized.Album,
+                    DurationSeconds = normalized.DurationSeconds,
+                    ArtworkUrl = normalized.ArtworkUrl
+                });
+                isLiked = true;
+            }
+
+            await recommender.StageLikeSignalAsync(userId, normalized, isLiked, ct);
+            await db.SaveChangesAsync(ct);
+            recommender.InvalidateUserRecommendations(userId);
+
+            return Results.Ok(new { externalId = normalized.ExternalId, isLiked });
         }
-
-        await db.SaveChangesAsync(ct);
-        await recommender.SyncLikeSignalAsync(userId, dto, isLiked, ct);
-
-        return Results.Ok(new { externalId = dto.ExternalId, isLiked });
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            var pg = ex.GetBaseException() as PostgresException;
+            logger?.LogError(
+                ex,
+                "Likes.ToggleFailed user_id={UserId} provider={Provider} external_id_len={ExternalIdLen} title_len={TitleLen} artist_len={ArtistLen} album_len={AlbumLen} artwork_len={ArtworkLen} sql_state={SqlState} constraint={Constraint}",
+                userId,
+                normalized.Provider,
+                normalized.ExternalId.Length,
+                normalized.Title.Length,
+                normalized.Artist.Length,
+                normalized.Album.Length,
+                normalized.ArtworkUrl.Length,
+                pg?.SqlState,
+                pg?.ConstraintName);
+            throw;
+        }
     }
 
     internal static async Task TrimUserHistoryOverflowAsync(
