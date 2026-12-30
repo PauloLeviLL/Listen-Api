@@ -9,13 +9,18 @@ using Microsoft.Extensions.Options;
 namespace Listen.Api.Infrastructure.Storage;
 
 /// <summary>
-/// Cliente S3-compatível mínimo para Cloudflare R2 usando HttpClient e
-/// assinatura AWS Signature V4 (HMAC-SHA256 nativo), sem dependências NuGet extras.
+/// Cliente S3-compatível mínimo (Backblaze B2 / Cloudflare R2) usando HttpClient
+/// e assinatura AWS Signature V4 (HMAC-SHA256 nativo), sem dependências NuGet extras.
+///
+/// Suporta bucket privado gerando URLs pré-assinadas GET (SigV4 Query String Auth)
+/// com validade configurável (padrão 7 dias). Se <see cref="PlaylistCoverStorageOptions.PublicBaseUrl"/>
+/// for definida, utiliza a URL pública diretamente.
 /// </summary>
 public sealed partial class R2PlaylistCoverStorage : IPlaylistCoverStorage
 {
     private const string ServiceName = "s3";
     private const string Algorithm = "AWS4-HMAC-SHA256";
+    private const string UnsignedPayload = "UNSIGNED-PAYLOAD";
     private const int MaxErrorBodyChars = 2048;
 
     private readonly HttpClient _httpClient;
@@ -34,7 +39,72 @@ public sealed partial class R2PlaylistCoverStorage : IPlaylistCoverStorage
 
     public bool IsConfigured => _options.IsConfigured;
 
-    public string? GetPublicUrl(string? objectKey) => _options.BuildPublicUrl(objectKey);
+    public string? GetPublicUrl(string? objectKey)
+    {
+        if (string.IsNullOrWhiteSpace(objectKey))
+            return null;
+
+        if (_options.HasPublicBaseUrl)
+            return _options.BuildPublicUrl(objectKey);
+
+        if (!IsConfigured)
+            return null;
+
+        return BuildPresignedGetUrl(objectKey);
+    }
+
+    public string BuildPresignedGetUrl(string objectKey)
+    {
+        EnsureConfigured();
+
+        var endpoint = new Uri(_options.Endpoint.Trim().TrimEnd('/'), UriKind.Absolute);
+        var cleanKey = objectKey.Trim().Trim('/');
+        var canonicalPath = $"/{EncodePathSegment(_options.Bucket.Trim())}/{EncodeObjectKey(cleanKey)}";
+
+        var utcNow = _timeProvider.GetUtcNow().UtcDateTime;
+        var amzDate = utcNow.ToString("yyyyMMddTHHmmssZ", CultureInfo.InvariantCulture);
+        var dateStamp = utcNow.ToString("yyyyMMdd", CultureInfo.InvariantCulture);
+        var region = string.IsNullOrWhiteSpace(_options.Region) ? "auto" : _options.Region.Trim();
+        var expiresSeconds = _options.GetClampedExpirySeconds();
+        var credentialScope = $"{dateStamp}/{region}/{ServiceName}/aws4_request";
+        var credential = $"{_options.AccessKeyId.Trim()}/{credentialScope}";
+
+        // Parâmetros SigV4 obrigatoriamente em ordem alfabética crescente.
+        var queryParams = new (string Key, string Value)[]
+        {
+            ("X-Amz-Algorithm", Algorithm),
+            ("X-Amz-Credential", credential),
+            ("X-Amz-Date", amzDate),
+            ("X-Amz-Expires", expiresSeconds.ToString(CultureInfo.InvariantCulture)),
+            ("X-Amz-SignedHeaders", "host")
+        };
+
+        var canonicalQueryString = string.Join(
+            '&',
+            queryParams.Select(p => $"{EncodePathSegment(p.Key)}={EncodePathSegment(p.Value)}"));
+
+        var canonicalHeaders = $"host:{endpoint.Authority}\n";
+        const string signedHeaders = "host";
+
+        var canonicalRequest = string.Join('\n',
+            "GET",
+            canonicalPath,
+            canonicalQueryString,
+            canonicalHeaders,
+            signedHeaders,
+            UnsignedPayload);
+
+        var stringToSign = string.Join('\n',
+            Algorithm,
+            amzDate,
+            credentialScope,
+            Sha256Hex(Encoding.UTF8.GetBytes(canonicalRequest)));
+
+        var signingKey = DeriveSigningKey(_options.SecretAccessKey.Trim(), dateStamp, region, ServiceName);
+        var signature = Convert.ToHexString(HmacSha256(signingKey, stringToSign)).ToLowerInvariant();
+
+        return $"{endpoint.Scheme}://{endpoint.Authority}{canonicalPath}?{canonicalQueryString}&X-Amz-Signature={signature}";
+    }
 
     public async Task UploadAsync(
         string objectKey,
@@ -97,7 +167,7 @@ public sealed partial class R2PlaylistCoverStorage : IPlaylistCoverStorage
         if (!IsConfigured)
         {
             throw new InvalidOperationException(
-                "Armazenamento de capas de playlist (R2) não está configurado ou possui URL inválida.");
+                "Armazenamento de capas de playlist não está configurado ou possui URL inválida.");
         }
     }
 

@@ -323,4 +323,94 @@ public sealed class PlaylistCoverStorageAndConcurrencyTests
         Assert.NotNull(storedKey);
         Assert.NotEqual("playlists/old.png", storedKey);
     }
+
+    [Fact]
+    public void BackblazePrivateBucket_IsConfiguredWithoutPublicBaseUrl_AndGeneratesValidPresignedGetUrl()
+    {
+        var fixedNow = new DateTimeOffset(2026, 12, 29, 21, 0, 0, TimeSpan.Zero);
+        var opts = new PlaylistCoverStorageOptions
+        {
+            Endpoint = "https://s3.us-east-005.backblazeb2.com",
+            Bucket = "listen-playlist-covers",
+            AccessKeyId = "005testkeyid",
+            SecretAccessKey = "K005supersecretappkey",
+            PublicBaseUrl = "",
+            Region = "us-east-005"
+        };
+
+        Assert.True(opts.IsConfigured);
+        Assert.False(opts.HasPublicBaseUrl);
+        Assert.Equal(604800, opts.GetClampedExpirySeconds());
+
+        var storage = new R2PlaylistCoverStorage(
+            new HttpClient(new StubHttpMessageHandler((_, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)))),
+            Options.Create(opts),
+            new FixedTimeProvider(fixedNow));
+
+        var url = storage.GetPublicUrl("playlists/abc/cover 1.jpg");
+        Assert.NotNull(url);
+        Assert.StartsWith("https://s3.us-east-005.backblazeb2.com/listen-playlist-covers/playlists/abc/cover%201.jpg?", url);
+        Assert.Contains("X-Amz-Algorithm=AWS4-HMAC-SHA256", url);
+        Assert.Contains("X-Amz-Credential=005testkeyid%2F20261229%2Fus-east-005%2Fs3%2Faws4_request", url);
+        Assert.Contains("X-Amz-Date=20261229T210000Z", url);
+        Assert.Contains("X-Amz-Expires=604800", url);
+        Assert.Contains("X-Amz-SignedHeaders=host", url);
+        Assert.Contains("X-Amz-Signature=", url);
+        Assert.DoesNotContain(opts.SecretAccessKey, url);
+
+        // Recálculo independente da assinatura SigV4 para garantir compatibilidade exata.
+        var canonicalQuery =
+            "X-Amz-Algorithm=AWS4-HMAC-SHA256" +
+            "&X-Amz-Credential=005testkeyid%2F20261229%2Fus-east-005%2Fs3%2Faws4_request" +
+            "&X-Amz-Date=20261229T210000Z" +
+            "&X-Amz-Expires=604800" +
+            "&X-Amz-SignedHeaders=host";
+        var canonicalRequest =
+            "GET\n" +
+            "/listen-playlist-covers/playlists/abc/cover%201.jpg\n" +
+            canonicalQuery + "\n" +
+            "host:s3.us-east-005.backblazeb2.com\n\n" +
+            "host\n" +
+            "UNSIGNED-PAYLOAD";
+        var stringToSign =
+            "AWS4-HMAC-SHA256\n" +
+            "20261229T210000Z\n" +
+            "20261229/us-east-005/s3/aws4_request\n" +
+            Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(canonicalRequest))).ToLowerInvariant();
+        var kDate = HMACSHA256.HashData(Encoding.UTF8.GetBytes("AWS4K005supersecretappkey"), Encoding.UTF8.GetBytes("20261229"));
+        var kRegion = HMACSHA256.HashData(kDate, Encoding.UTF8.GetBytes("us-east-005"));
+        var kService = HMACSHA256.HashData(kRegion, Encoding.UTF8.GetBytes("s3"));
+        var kSigning = HMACSHA256.HashData(kService, Encoding.UTF8.GetBytes("aws4_request"));
+        var expectedSig = Convert.ToHexString(HMACSHA256.HashData(kSigning, Encoding.UTF8.GetBytes(stringToSign))).ToLowerInvariant();
+
+        Assert.EndsWith($"&X-Amz-Signature={expectedSig}", url);
+    }
+
+    [Fact]
+    public void PresignedUrlExpirySeconds_ClampsToValidSigV4Range()
+    {
+        var opts = ValidOptions();
+        opts.PresignedUrlExpirySeconds = 0;
+        Assert.Equal(1, opts.GetClampedExpirySeconds());
+
+        opts.PresignedUrlExpirySeconds = 9999999;
+        Assert.Equal(604800, opts.GetClampedExpirySeconds());
+
+        opts.PresignedUrlExpirySeconds = 3600;
+        Assert.Equal(3600, opts.GetClampedExpirySeconds());
+    }
+
+    [Fact]
+    public void GetPublicUrl_PrefersPublicBaseUrlWhenConfigured()
+    {
+        var opts = ValidOptions();
+        var storage = new R2PlaylistCoverStorage(
+            new HttpClient(new StubHttpMessageHandler((_, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)))),
+            Options.Create(opts),
+            TimeProvider.System);
+
+        var url = storage.GetPublicUrl("playlists/p1/c.jpg");
+        Assert.Equal("https://cdn.example.com/playlists/p1/c.jpg", url);
+        Assert.DoesNotContain("X-Amz-Signature", url);
+    }
 }
