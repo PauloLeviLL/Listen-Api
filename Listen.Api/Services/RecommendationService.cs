@@ -290,7 +290,7 @@ public sealed class RecommendationService(
     }
 
     internal static string BuildRecommendationsCacheKey(Guid userId, long version) =>
-        $"recs:v12:{userId}:v{version}";
+        $"recs:v13:{userId}:v{version}";
 
     internal static RecommendationsResponse RebindRecommendationsStreamUrls(
         RecommendationsResponse response,
@@ -698,6 +698,9 @@ public sealed class RecommendationService(
         var dailyMusicalKeys = rankedDaily
             .Select(BuildMusicalIdentityKey)
             .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var dailyBaseSongKeys = rankedDaily
+            .Select(BuildBaseSongIdentityKey)
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
 
         var rankedDiscovery = SelectDiscoveryRadar(
             allCandidates,
@@ -710,7 +713,8 @@ public sealed class RecommendationService(
             maxPerAlbum: 1,
             limit: 12,
             exposures: radarExposures,
-            nowUtc: nowUtc);
+            nowUtc: nowUtc,
+            excludedBaseSongKeys: dailyBaseSongKeys);
 
         var albums = await BuildRecommendedAlbumsWithArtistFallbackAsync(
             allCandidates,
@@ -958,7 +962,7 @@ public sealed class RecommendationService(
             {
                 var found = await youtube.SearchAsync(entry.Query, baseUrl, limit: entry.Limit, officialOnly: true, ct);
                 return SanitizeTracks(found)
-                    .DistinctBy(BuildMusicalIdentityKey, StringComparer.OrdinalIgnoreCase)
+                    .DistinctBy(BuildBaseSongIdentityKey, StringComparer.OrdinalIgnoreCase)
                     .Take(entry.MaxDistinctPerQuery)
                     .ToList();
             }
@@ -977,6 +981,18 @@ public sealed class RecommendationService(
         return SanitizeTracks(results.SelectMany(r => r));
     }
 
+    private static readonly System.Text.RegularExpressions.Regex ArtistEditorialSuffixRegex = new(
+        @"(?:\s*-\s*topic\b|\btopic\b|\bofficial(?:\s+(?:audio|video|music|channel))?\b|\bmusic\s+channel\b|\bmusic\b|\blyrics?\b|\bvevo\b|\baudio\b|\brecords\b|\btv\b|\bhd\b|\b4k\b)+$",
+        System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.Compiled);
+
+    private static readonly System.Text.RegularExpressions.Regex TitleBracketedMetadataRegex = new(
+        @"\s*[\(\[]\s*(?:official(?:\s+(?:audio|video|music\s+video|lyric\s+video|visualizer))?|lyrics?(?:\s+video)?|audio|video|hd|4k|hq|visualizer|remaster(?:ed)?(?:\s+\d{4})?|(?:\d{4}\s+)?remaster(?:ed)?|live(?:\s+(?:at|in|from|on)\b[^\)\]]*)?|ao\s+vivo(?:\s+(?:em|no|na)\b[^\)\]]*)?|acoustic|ac[uú]stico|unplugged|remix|cover|instrumental|radio\s+edit|single\s+version|album\s+version|explicit|clean|demo|feat\.?\s+[^\)\]]+|ft\.?\s+[^\)\]]+)\s*[\)\]]",
+        System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.Compiled);
+
+    private static readonly System.Text.RegularExpressions.Regex TitleTrailingEditorialRegex = new(
+        @"\s*[-–|]\s*(?:official(?:\s+(?:audio|video|music\s+video|lyric\s+video))?|lyrics?|audio|hd|4k|remaster(?:ed)?(?:\s+\d{4})?|live(?:\s+at\b.*)?|ao\s+vivo(?:\s+em\b.*)?|acoustic|ac[uú]stico|remix|cover|instrumental)\s*$",
+        System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.Compiled);
+
     internal static string BuildCanonicalArtistKey(string? artist)
     {
         if (string.IsNullOrWhiteSpace(artist))
@@ -984,7 +1000,67 @@ public sealed class RecommendationService(
 
         var key = YouTubeProvider.BuildCanonicalTrackKey(artist, string.Empty);
         var sep = key.IndexOf("::", StringComparison.Ordinal);
-        return sep >= 0 ? key[..sep] : key;
+        var raw = sep >= 0 ? key[..sep] : key;
+        var stripped = raw;
+        while (true)
+        {
+            var next = ArtistEditorialSuffixRegex.Replace(stripped, string.Empty).Trim();
+            if (next.Length == stripped.Length || string.IsNullOrWhiteSpace(next))
+                break;
+            stripped = next;
+        }
+        return TrackIdentityNormalizer.Normalize(stripped);
+    }
+
+    internal static string BuildCanonicalBaseTitle(string? title)
+    {
+        if (string.IsNullOrWhiteSpace(title))
+            return string.Empty;
+
+        var cleaned = title.Trim();
+        // Remove sufixos editoriais/versões entre parênteses ou colchetes: (Official Audio), (Live), [Lyrics], etc.
+        cleaned = TitleBracketedMetadataRegex.Replace(cleaned, string.Empty).Trim();
+        // Remove sufixos editoriais após hífen/barra vertical.
+        while (true)
+        {
+            var next = TitleTrailingEditorialRegex.Replace(cleaned, string.Empty).Trim();
+            if (next.Length == cleaned.Length || string.IsNullOrWhiteSpace(next))
+                break;
+            cleaned = next;
+        }
+        return TrackIdentityNormalizer.Normalize(cleaned);
+    }
+
+    /// <summary>
+    /// Identidade da música-base (artista canônico + título-base normalizado).
+    /// Quando metadados são incompletos, cai para a identidade da publicação para evitar falsos agrupamentos.
+    /// </summary>
+    internal static string BuildBaseSongIdentityKey(YouTubeCatalogTrack track)
+    {
+        var artistKey = BuildCanonicalArtistKey(track.Artist);
+        var titleKey = BuildCanonicalBaseTitle(track.Title);
+        if (string.IsNullOrWhiteSpace(artistKey) || string.IsNullOrWhiteSpace(titleKey))
+            return BuildTrackIdentityKey(track);
+
+        return $"{artistKey}::{titleKey}";
+    }
+
+    /// <summary>
+    /// Identidade da gravação: prioriza ISRC / MusicBrainz Recording ID quando disponíveis;
+    /// na ausência deles, usa artista canônico + título-base + tag opcional de versão.
+    /// </summary>
+    internal static string BuildRecordingIdentityKey(
+        YouTubeCatalogTrack track,
+        string? isrc = null,
+        string? musicBrainzRecordingId = null)
+    {
+        if (!string.IsNullOrWhiteSpace(isrc))
+            return $"isrc:{isrc.Trim().ToUpperInvariant()}";
+
+        if (!string.IsNullOrWhiteSpace(musicBrainzRecordingId))
+            return $"mbid:{musicBrainzRecordingId.Trim().ToLowerInvariant()}";
+
+        return BuildMusicalIdentityKey(track);
     }
 
     internal static string? DetectTitleVariantTag(string? title)
@@ -1014,8 +1090,13 @@ public sealed class RecommendationService(
     /// </summary>
     internal static string BuildMusicalIdentityKey(YouTubeCatalogTrack track)
     {
-        var baseKey = YouTubeProvider.BuildCanonicalTrackKey(track.Artist, track.Title);
+        var artistKey = BuildCanonicalArtistKey(track.Artist);
+        var titleKey = BuildCanonicalBaseTitle(track.Title);
+        if (string.IsNullOrWhiteSpace(artistKey) || string.IsNullOrWhiteSpace(titleKey))
+            return BuildTrackIdentityKey(track);
+
         var variant = DetectTitleVariantTag(track.Title);
+        var baseKey = $"{artistKey}::{titleKey}";
         return variant is null ? baseKey : $"{baseKey}::{variant}";
     }
 
@@ -1394,6 +1475,7 @@ public sealed class RecommendationService(
             scored.OrderByDescending(x => x.FinalScore).Select(x => x.Track),
             excludedIdentityKeys: null,
             excludedMusicalKeys: null,
+            excludedBaseSongKeys: null,
             maxPerArtist: maxPerArtist,
             maxPerAlbum: maxPerAlbum,
             limit: limit);
@@ -1410,7 +1492,8 @@ public sealed class RecommendationService(
         int limit = 12,
         IReadOnlyDictionary<string, UserRecommendationExposure>? exposures = null,
         DateTime? nowUtc = null,
-        IReadOnlySet<string>? excludedMusicalKeys = null)
+        IReadOnlySet<string>? excludedMusicalKeys = null,
+        IReadOnlySet<string>? excludedBaseSongKeys = null)
     {
         var effectiveNow = nowUtc ?? DateTime.UtcNow;
         var scored = new List<(YouTubeCatalogTrack Track, double FinalScore)>();
@@ -1422,9 +1505,12 @@ public sealed class RecommendationService(
 
             var identityKey = BuildTrackIdentityKey(track);
             var musicalKey = BuildMusicalIdentityKey(track);
+            var baseSongKey = BuildBaseSongIdentityKey(track);
             if (excludedIdentityKeys is not null && excludedIdentityKeys.Contains(identityKey))
                 continue;
             if (excludedMusicalKeys is not null && excludedMusicalKeys.Contains(musicalKey))
+                continue;
+            if (excludedBaseSongKeys is not null && excludedBaseSongKeys.Contains(baseSongKey))
                 continue;
 
             var key = YouTubeProvider.BuildCanonicalTrackKey(track.Artist, track.Title);
@@ -1473,6 +1559,7 @@ public sealed class RecommendationService(
             scored.OrderByDescending(x => x.FinalScore).Select(x => x.Track),
             excludedIdentityKeys: excludedIdentityKeys,
             excludedMusicalKeys: excludedMusicalKeys,
+            excludedBaseSongKeys: excludedBaseSongKeys,
             maxPerArtist: maxPerArtist,
             maxPerAlbum: maxPerAlbum,
             limit: limit);
@@ -1482,6 +1569,7 @@ public sealed class RecommendationService(
         IEnumerable<YouTubeCatalogTrack> orderedCandidates,
         IReadOnlySet<string>? excludedIdentityKeys,
         IReadOnlySet<string>? excludedMusicalKeys,
+        IReadOnlySet<string>? excludedBaseSongKeys,
         int maxPerArtist,
         int maxPerAlbum,
         int limit)
@@ -1490,19 +1578,25 @@ public sealed class RecommendationService(
         var albumCounts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
         var selectedIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var selectedMusicalKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var selectedBaseSongKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var selected = new List<YouTubeCatalogTrack>();
 
         foreach (var track in orderedCandidates)
         {
             var identityKey = BuildTrackIdentityKey(track);
             var musicalKey = BuildMusicalIdentityKey(track);
+            var baseSongKey = BuildBaseSongIdentityKey(track);
             if (excludedIdentityKeys is not null && excludedIdentityKeys.Contains(identityKey))
                 continue;
             if (excludedMusicalKeys is not null && excludedMusicalKeys.Contains(musicalKey))
                 continue;
+            if (excludedBaseSongKeys is not null && excludedBaseSongKeys.Contains(baseSongKey))
+                continue;
             if (!selectedIds.Add(identityKey))
                 continue;
             if (!selectedMusicalKeys.Add(musicalKey))
+                continue;
+            if (!selectedBaseSongKeys.Add(baseSongKey))
                 continue;
 
             var artistKey = BuildCanonicalArtistKey(track.Artist);
@@ -1683,12 +1777,14 @@ public sealed class RecommendationService(
         IReadOnlySet<string>? playlistTrackKeys = null)
     {
         var seedKey = YouTubeProvider.BuildCanonicalTrackKey(seed.Artist, seed.Title);
+        var seedBaseSongKey = BuildBaseSongIdentityKey(seed);
         var inputCandidates = candidates.ToArray();
         var validCandidates = inputCandidates
             .Where(candidate => candidate.Track is not null
                 && !string.IsNullOrWhiteSpace(candidate.Track.ExternalId)
                 && !string.IsNullOrWhiteSpace(candidate.Track.Title)
-                && YouTubeProvider.BuildCanonicalTrackKey(candidate.Track.Artist, candidate.Track.Title) != seedKey)
+                && YouTubeProvider.BuildCanonicalTrackKey(candidate.Track.Artist, candidate.Track.Title) != seedKey
+                && BuildBaseSongIdentityKey(candidate.Track) != seedBaseSongKey)
             .ToArray();
 
         var artistAffinity = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
@@ -1720,29 +1816,55 @@ public sealed class RecommendationService(
             .Select((candidate, index) =>
             {
                 var trackKey = YouTubeProvider.BuildCanonicalTrackKey(candidate.Track.Artist, candidate.Track.Title);
-                var artistKey = YouTubeProvider.BuildCanonicalTrackKey(candidate.Track.Artist, string.Empty);
+                var artistKey = BuildCanonicalArtistKey(candidate.Track.Artist);
                 var hasSignal = trackAffinity.TryGetValue(trackKey, out var sig);
                 var isSkippedTrack = hasSignal && sig.MostlySkippedEarly;
-                var personalScore = (hasSignal ? sig.Score : 0.0)
+                // A preferência pessoal entra apenas como desempate secundário limitado,
+                // para nunca substituir a relevância musical da faixa inicial (seed).
+                var rawPersonal = (hasSignal ? sig.Score : 0.0)
                     + (artistAffinity.TryGetValue(artistKey, out var aScore) ? Math.Clamp(aScore, -4.0, 6.0) : 0.0)
                     + (playlistTrackKeys is not null && playlistTrackKeys.Contains(trackKey) ? 1.5 : 0.0);
-                return (candidate, index, isSkippedTrack, personalScore);
+                var boundedPersonal = Math.Clamp(rawPersonal, -2.0, 2.5);
+                return (candidate, index, isSkippedTrack, personalScore: boundedPersonal);
             })
             .Where(item => !item.isSkippedTrack)
             .OrderByDescending(item => item.candidate.Source)
             .ThenByDescending(item => item.personalScore)
             .ThenBy(item => item.index)
-            .Select(item => item.candidate);
+            .Select(item => item.candidate)
+            .ToList();
 
         var artistCounts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
-        var result = new List<TrackRadioDiscoveryCandidate>();
+        var seenBaseSongKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var seenPublicationKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var eligible = new List<TrackRadioDiscoveryCandidate>();
         foreach (var candidate in ordered)
         {
-            var artistKey = YouTubeProvider.BuildCanonicalTrackKey(candidate.Track.Artist, string.Empty);
+            var pubKey = BuildTrackIdentityKey(candidate.Track);
+            var baseSongKey = BuildBaseSongIdentityKey(candidate.Track);
+            if (!seenPublicationKeys.Add(pubKey)) continue;
+            if (!seenBaseSongKeys.Add(baseSongKey)) continue;
+
+            var artistKey = BuildCanonicalArtistKey(candidate.Track.Artist);
             artistCounts.TryGetValue(artistKey, out var count);
             if (count >= 2) continue;
             artistCounts[artistKey] = count + 1;
-            result.Add(candidate);
+            eligible.Add(candidate);
+        }
+
+        // Intercala artistas para evitar faixas consecutivas do mesmo artista quando houver variedade.
+        var result = new List<TrackRadioDiscoveryCandidate>(eligible.Count);
+        var remaining = new List<TrackRadioDiscoveryCandidate>(eligible);
+        string? lastArtistKey = null;
+        while (remaining.Count > 0)
+        {
+            var pickIndex = remaining.FindIndex(c =>
+                !string.Equals(BuildCanonicalArtistKey(c.Track.Artist), lastArtistKey, StringComparison.OrdinalIgnoreCase));
+            if (pickIndex < 0) pickIndex = 0;
+            var picked = remaining[pickIndex];
+            remaining.RemoveAt(pickIndex);
+            result.Add(picked);
+            lastArtistKey = BuildCanonicalArtistKey(picked.Track.Artist);
         }
 
         logger.LogInformation(
