@@ -19,6 +19,59 @@ public sealed record ListenBrainzRadioRecordingDto
     public long TotalListenCount { get; init; }
 }
 
+public sealed record ListenBrainzTagRadioQuery(
+    IReadOnlyList<string> Tags,
+    string Operator = "OR",
+    int Count = 25,
+    int PopularityBegin = 0,
+    int PopularityEnd = 100)
+{
+    public IReadOnlyList<string> NormalizeTags() =>
+        (Tags ?? Array.Empty<string>())
+            .Where(t => !string.IsNullOrWhiteSpace(t))
+            .Select(t => t.Trim().ToLowerInvariant())
+            .Distinct(StringComparer.Ordinal)
+            .OrderBy(t => t, StringComparer.Ordinal)
+            .ToArray();
+
+    public string NormalizeOperator() =>
+        (Operator ?? "OR").Trim().ToUpperInvariant();
+
+    public void Validate()
+    {
+        if (NormalizeTags().Count == 0)
+            throw new ArgumentException("At least one non-empty tag is required.", nameof(Tags));
+        var op = NormalizeOperator();
+        if (op is not ("AND" or "OR"))
+            throw new ArgumentException("Operator must be AND or OR.", nameof(Operator));
+        if (Count is < 1 or > 100)
+            throw new ArgumentOutOfRangeException(nameof(Count), "Must be between 1 and 100.");
+        if (PopularityBegin is < 0 or > 100)
+            throw new ArgumentOutOfRangeException(nameof(PopularityBegin), "Must be between 0 and 100.");
+        if (PopularityEnd is < 0 or > 100 || PopularityBegin >= PopularityEnd)
+            throw new ArgumentOutOfRangeException(nameof(PopularityEnd), "Must be between 0 and 100 and greater than PopularityBegin.");
+    }
+}
+
+public sealed record ListenBrainzTagRadioRecordingDto
+{
+    [JsonPropertyName("recording_mbid")]
+    public string? RecordingMbid { get; init; }
+
+    [JsonPropertyName("percent")]
+    public double Percent { get; init; }
+
+    [JsonPropertyName("tag_count")]
+    public int TagCount { get; init; }
+}
+
+public sealed record ListenBrainzTagRadioCandidate(
+    string RecordingMbid,
+    double Percent,
+    int TagCount,
+    IReadOnlyList<string> QueryTags,
+    string Operator);
+
 public sealed record ListenBrainzRadioCandidate(
     string? RecordingMbid,
     string? SimilarArtistMbid,

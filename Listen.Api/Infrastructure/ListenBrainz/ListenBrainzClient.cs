@@ -87,6 +87,77 @@ public sealed class ListenBrainzClient(
         return result;
     }
 
+    public async Task<IReadOnlyList<ListenBrainzTagRadioCandidate>> GetTagRadioAsync(
+        ListenBrainzTagRadioQuery query,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(query);
+        _options.Validate();
+        query.Validate();
+
+        var normalizedTags = query.NormalizeTags();
+        var normalizedOperator = query.NormalizeOperator();
+        var cacheKey = BuildTagRadioCacheKey(normalizedTags, normalizedOperator, query);
+
+        if (_options.TagRadioCacheMinutes > 0
+            && cache.TryGetValue(cacheKey, out IReadOnlyList<ListenBrainzTagRadioCandidate>? cached)
+            && cached is not null)
+        {
+            return cached;
+        }
+
+        var queryParts = normalizedTags
+            .Select(t => $"tag={Uri.EscapeDataString(t)}")
+            .Append($"operator={Uri.EscapeDataString(normalizedOperator)}")
+            .Append($"count={query.Count.ToString(CultureInfo.InvariantCulture)}")
+            .Append($"pop_begin={query.PopularityBegin.ToString(CultureInfo.InvariantCulture)}")
+            .Append($"pop_end={query.PopularityEnd.ToString(CultureInfo.InvariantCulture)}");
+        var uri = $"/1/lb-radio/tags?{string.Join('&', queryParts)}";
+
+        using var request = new HttpRequestMessage(HttpMethod.Get, uri);
+        var json = await SendForJsonAsync(request, cancellationToken);
+        List<ListenBrainzTagRadioRecordingDto>? payload;
+        try
+        {
+            using var document = JsonDocument.Parse(json);
+            ThrowIfApiError(document.RootElement);
+            payload = document.RootElement.ValueKind == JsonValueKind.Array
+                ? JsonSerializer.Deserialize<List<ListenBrainzTagRadioRecordingDto>>(json, JsonOptions)
+                : throw new ListenBrainzApiException(
+                    "ListenBrainz tag radio returned an unexpected JSON payload.",
+                    HttpStatusCode.OK);
+        }
+        catch (JsonException ex)
+        {
+            throw new ListenBrainzApiException(
+                $"ListenBrainz returned invalid tag radio JSON ({ex.GetType().Name}).",
+                HttpStatusCode.OK);
+        }
+
+        var candidates = new List<ListenBrainzTagRadioCandidate>();
+        if (payload is not null)
+        {
+            foreach (var item in payload)
+            {
+                if (!Guid.TryParse(item.RecordingMbid, out var parsedMbid))
+                    continue;
+
+                candidates.Add(new ListenBrainzTagRadioCandidate(
+                    parsedMbid.ToString("D"),
+                    item.Percent,
+                    item.TagCount,
+                    normalizedTags,
+                    normalizedOperator));
+            }
+        }
+
+        IReadOnlyList<ListenBrainzTagRadioCandidate> result = Array.AsReadOnly(candidates.ToArray());
+        if (_options.TagRadioCacheMinutes > 0)
+            cache.Set(cacheKey, result, TimeSpan.FromMinutes(_options.TagRadioCacheMinutes));
+
+        return result;
+    }
+
     public async Task<IReadOnlyDictionary<string, ListenBrainzRecordingMetadataDto>> GetRecordingMetadataAsync(
         IReadOnlyCollection<string> recordingMbids,
         CancellationToken cancellationToken = default)
@@ -100,14 +171,24 @@ public sealed class ListenBrainzClient(
         if (validMbids.Length == 0)
             return new Dictionary<string, ListenBrainzRecordingMetadataDto>();
 
-        var cacheKey = $"listenbrainz:recording-metadata:{string.Join(',', validMbids)}";
-        if (_options.CacheMinutes > 0
-            && cache.TryGetValue(cacheKey, out IReadOnlyDictionary<string, ListenBrainzRecordingMetadataDto>? cached)
-            && cached is not null)
-            return cached;
-
         var result = new Dictionary<string, ListenBrainzRecordingMetadataDto>(StringComparer.OrdinalIgnoreCase);
-        foreach (var batch in validMbids.Chunk(50))
+        var missingMbids = new List<string>();
+        foreach (var mbid in validMbids)
+        {
+            var perMbidKey = BuildRecordingMetadataItemCacheKey(mbid);
+            if (_options.MetadataCacheMinutes > 0
+                && cache.TryGetValue(perMbidKey, out ListenBrainzRecordingMetadataDto? cachedItem)
+                && cachedItem is not null)
+            {
+                result[mbid] = cachedItem;
+            }
+            else
+            {
+                missingMbids.Add(mbid);
+            }
+        }
+
+        foreach (var batch in missingMbids.Chunk(50))
         {
             cancellationToken.ThrowIfCancellationRequested();
             var body = JsonSerializer.Serialize(new
@@ -128,7 +209,12 @@ public sealed class ListenBrainzClient(
                 if (metadata is not null)
                 {
                     foreach (var (mbid, value) in metadata)
-                        result[mbid] = value;
+                    {
+                        var canonicalMbid = Guid.TryParse(mbid, out var parsed) ? parsed.ToString("D") : mbid;
+                        result[canonicalMbid] = value;
+                        if (_options.MetadataCacheMinutes > 0)
+                            cache.Set(BuildRecordingMetadataItemCacheKey(canonicalMbid), value, TimeSpan.FromMinutes(_options.MetadataCacheMinutes));
+                    }
                 }
             }
             catch (JsonException ex)
@@ -139,12 +225,7 @@ public sealed class ListenBrainzClient(
             }
         }
 
-        IReadOnlyDictionary<string, ListenBrainzRecordingMetadataDto> readOnlyResult =
-            new Dictionary<string, ListenBrainzRecordingMetadataDto>(result, StringComparer.OrdinalIgnoreCase);
-        if (_options.CacheMinutes > 0)
-            cache.Set(cacheKey, readOnlyResult, TimeSpan.FromMinutes(_options.CacheMinutes));
-
-        return readOnlyResult;
+        return new Dictionary<string, ListenBrainzRecordingMetadataDto>(result, StringComparer.OrdinalIgnoreCase);
     }
 
     private async Task<string> SendForJsonAsync(HttpRequestMessage request, CancellationToken cancellationToken)
@@ -166,7 +247,8 @@ public sealed class ListenBrainzClient(
             {
                 var retryAfterHeader = response.Headers.RetryAfter;
                 var retryAfter = retryAfterHeader?.Delta
-                    ?? (retryAfterHeader?.Date is { } retryDate ? retryDate - DateTimeOffset.UtcNow : null);
+                    ?? (retryAfterHeader?.Date is { } retryDate ? (TimeSpan?)(retryDate - DateTimeOffset.UtcNow) : null)
+                    ?? ParseRateLimitResetIn(response);
                 if (retryAfter is { } delay && delay < TimeSpan.Zero)
                     retryAfter = TimeSpan.Zero;
                 throw new ListenBrainzApiException(
@@ -204,6 +286,27 @@ public sealed class ListenBrainzClient(
                 HttpStatusCode.OK);
         }
     }
+
+    private static TimeSpan? ParseRateLimitResetIn(HttpResponseMessage response)
+    {
+        if (response.Headers.TryGetValues("X-RateLimit-Reset-In", out var values))
+        {
+            var raw = values.FirstOrDefault()?.Trim();
+            if (int.TryParse(raw, NumberStyles.Integer, CultureInfo.InvariantCulture, out var seconds) && seconds >= 0)
+                return TimeSpan.FromSeconds(seconds);
+        }
+        return null;
+    }
+
+    internal static string BuildTagRadioCacheKey(
+        IReadOnlyList<string> normalizedTags,
+        string normalizedOperator,
+        ListenBrainzTagRadioQuery query) =>
+        $"listenbrainz:lb-radio:tags:{normalizedOperator}:{query.PopularityBegin}:{query.PopularityEnd}:"
+        + $"{query.Count}:{string.Join(',', normalizedTags)}";
+
+    internal static string BuildRecordingMetadataItemCacheKey(string canonicalMbid) =>
+        $"listenbrainz:recording-metadata:mbid:{canonicalMbid}";
 
     private static string BuildCacheKey(string seedArtistMbid, ListenBrainzRadioQuery query) =>
         $"listenbrainz:lb-radio:artist:{seedArtistMbid}:{query.Mode}:{query.MaxSimilarArtists}:"

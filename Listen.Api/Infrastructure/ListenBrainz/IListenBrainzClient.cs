@@ -10,4 +10,9 @@ public interface IListenBrainzClient
     Task<IReadOnlyDictionary<string, ListenBrainzRecordingMetadataDto>> GetRecordingMetadataAsync(
         IReadOnlyCollection<string> recordingMbids,
         CancellationToken cancellationToken = default);
+
+    Task<IReadOnlyList<ListenBrainzTagRadioCandidate>> GetTagRadioAsync(
+        ListenBrainzTagRadioQuery query,
+        CancellationToken cancellationToken = default) =>
+        Task.FromResult<IReadOnlyList<ListenBrainzTagRadioCandidate>>([]);
 }

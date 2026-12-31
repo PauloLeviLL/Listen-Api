@@ -11,6 +11,8 @@ public sealed class ListenBrainzOptions
     public string? ApplicationVersion { get; set; }
     public int TimeoutSeconds { get; set; } = 15;
     public int CacheMinutes { get; set; } = 30;
+    public int TagRadioCacheMinutes { get; set; } = 360;
+    public int MetadataCacheMinutes { get; set; } = 1440;
     public TimeSpan MinimumRequestInterval { get; set; } = TimeSpan.FromSeconds(1);
     public string Mode { get; set; } = "easy";
     public int MaxSimilarArtists { get; set; } = 15;
@@ -37,6 +39,10 @@ public sealed class ListenBrainzOptions
             throw new InvalidOperationException("ListenBrainz:TimeoutSeconds must be greater than zero.");
         if (CacheMinutes < 0)
             throw new InvalidOperationException("ListenBrainz:CacheMinutes cannot be negative.");
+        if (TagRadioCacheMinutes < 0)
+            throw new InvalidOperationException("ListenBrainz:TagRadioCacheMinutes cannot be negative.");
+        if (MetadataCacheMinutes < 0)
+            throw new InvalidOperationException("ListenBrainz:MetadataCacheMinutes cannot be negative.");
         if (MinimumRequestInterval < TimeSpan.FromSeconds(1))
             throw new InvalidOperationException("ListenBrainz:MinimumRequestInterval must be at least one second.");
         if (MaxTrackRadioCandidatesToResolve is < 1 or > 100)
