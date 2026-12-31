@@ -20,7 +20,7 @@ public sealed class RecommendationCacheKeyTests
         var keyA2 = RecommendationService.BuildRecommendationsCacheKey(userA, 2);
         var keyB1 = RecommendationService.BuildRecommendationsCacheKey(userB, 1);
 
-        Assert.StartsWith("recs:v15:", keyA1, StringComparison.Ordinal);
+        Assert.StartsWith("recs:v16:", keyA1, StringComparison.Ordinal);
         Assert.DoesNotContain("http", keyA1, StringComparison.OrdinalIgnoreCase);
         Assert.NotEqual(keyA1, keyA2);
         Assert.NotEqual(keyA1, keyB1);

@@ -293,7 +293,7 @@ public sealed class RecommendationService(
     }
 
     internal static string BuildRecommendationsCacheKey(Guid userId, long version) =>
-        $"recs:v15:{userId}:v{version}";
+        $"recs:v16:{userId}:v{version}";
 
     internal static RecommendationsResponse RebindRecommendationsStreamUrls(
         RecommendationsResponse response,
@@ -724,8 +724,8 @@ public sealed class RecommendationService(
             MusicalKeys: dailyMusicalKeys,
             BaseSongKeys: dailyBaseSongKeys);
 
-        IReadOnlyList<YouTubeCatalogTrack> radarCandidates = Array.Empty<YouTubeCatalogTrack>();
-        Dictionary<string, string>? radarTagsByIdentity = null;
+        IReadOnlyList<DiscoveryRadarCandidate> radarCandidates = Array.Empty<DiscoveryRadarCandidate>();
+        IReadOnlyList<DiscoveryRadarWeightedTag> radarSelectedTags = Array.Empty<DiscoveryRadarWeightedTag>();
         try
         {
             var radarResult = await discoveryRadar.DiscoverPoolAsync(
@@ -744,17 +744,10 @@ public sealed class RecommendationService(
                     userId, radarResult.Reason);
             }
 
-            var playableRadar = radarResult.Candidates
+            radarCandidates = radarResult.Candidates
                 .Where(c => CatalogPlaybackReference.HasPlayableYouTubeReference(c.Track))
                 .ToArray();
-
-            radarCandidates = playableRadar.Select(c => c.Track).ToArray();
-            if (playableRadar.Length > 0)
-            {
-                radarTagsByIdentity = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-                foreach (var item in playableRadar)
-                    radarTagsByIdentity.TryAdd(BuildTrackIdentityKey(item.Track), item.SourceTag);
-            }
+            radarSelectedTags = radarResult.SelectedTags;
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
@@ -769,21 +762,20 @@ public sealed class RecommendationService(
         }
 
         var rankedDiscovery = radarCandidates.Count > 0
-            ? SelectDiscoveryRadar(
+            ? RankDiscoveryRadarCandidates(
                 radarCandidates,
+                radarSelectedTags,
                 trackAffinities,
                 artistScores,
-                albumScores,
                 excludedIdentityKeys: dailyIdentityKeys,
                 excludedMusicalKeys: dailyMusicalKeys,
+                excludedBaseSongKeys: dailyBaseSongKeys,
                 maxPerArtist: DiscoveryRadarService.MaxPerArtist,
                 maxPerAlbum: DiscoveryRadarService.MaxPerAlbum,
+                maxPerTag: DiscoveryRadarService.MaxPerTag,
                 limit: DiscoveryRadarService.DefaultLimit,
                 exposures: radarExposures,
-                nowUtc: nowUtc,
-                excludedBaseSongKeys: dailyBaseSongKeys,
-                trackTagsByIdentity: radarTagsByIdentity,
-                maxPerTag: DiscoveryRadarService.MaxPerTag)
+                nowUtc: nowUtc)
             : [];
 
         var albums = await BuildRecommendedAlbumsWithArtistFallbackAsync(
@@ -1590,6 +1582,166 @@ public sealed class RecommendationService(
             maxPerArtist: maxPerArtist,
             maxPerAlbum: maxPerAlbum,
             limit: limit);
+    }
+
+    internal const double RadarTagRelevanceWeight = 0.35;
+    internal const double RadarListenBrainzMatchWeight = 0.25;
+    internal const double RadarNoveltyWeight = 0.25;
+    internal const double RadarSpecificityWeight = 0.15;
+    internal const double RadarQualityScale = 10.0;
+    private const double RadarNeutralTagRelevance = 0.5;
+    private static readonly double Log2TagCountDenominator = Math.Log2(11.0);
+
+    internal static double ComputeListenBrainzMatchScore(double percent, int tagCount)
+    {
+        var percentNormalized = double.IsFinite(percent)
+            ? Math.Clamp(percent / 100.0, 0.0, 1.0)
+            : 0.0;
+        var tagCountNormalized = Math.Clamp(
+            Math.Log2(1.0 + Math.Max(0, tagCount)) / Log2TagCountDenominator,
+            0.0,
+            1.0);
+        return (0.75 * percentNormalized) + (0.25 * tagCountNormalized);
+    }
+
+    internal static double ComputeRadarNoveltyScore(TrackAffinity? affinity, double artistScore)
+    {
+        if (affinity?.IsLiked == true)
+            return 0.0;
+
+        var safeArtistScore = double.IsFinite(artistScore) ? artistScore : 0.0;
+        if (safeArtistScore >= 8.0 || (affinity is not null && affinity.Score >= 5.0))
+            return 0.2;
+
+        if (safeArtistScore > 0.0)
+            return 0.6;
+
+        return 1.0;
+    }
+
+    internal static double ComputeRadarTagRelevance(
+        string? sourceTag,
+        IReadOnlyDictionary<string, double> tagScoresByName,
+        double maxTagScore)
+    {
+        if (tagScoresByName.Count == 0 || !double.IsFinite(maxTagScore) || maxTagScore <= 0.0)
+            return RadarNeutralTagRelevance;
+
+        var normalizedTag = sourceTag?.Trim().ToLowerInvariant();
+        if (string.IsNullOrWhiteSpace(normalizedTag) || !tagScoresByName.TryGetValue(normalizedTag, out var tagScore))
+            return RadarNeutralTagRelevance;
+
+        if (!double.IsFinite(tagScore) || tagScore <= 0.0)
+            return 0.0;
+
+        // Com uma única tag válida (tagScore == maxTagScore), o resultado é 1.0 (determinístico).
+        return Math.Clamp(tagScore / maxTagScore, 0.0, 1.0);
+    }
+
+    internal static List<YouTubeCatalogTrack> RankDiscoveryRadarCandidates(
+        IReadOnlyList<DiscoveryRadarCandidate> candidates,
+        IReadOnlyList<DiscoveryRadarWeightedTag> selectedTags,
+        IReadOnlyDictionary<string, TrackAffinity> affinities,
+        IReadOnlyDictionary<string, double> artistScores,
+        IReadOnlySet<string>? excludedIdentityKeys = null,
+        IReadOnlySet<string>? excludedMusicalKeys = null,
+        IReadOnlySet<string>? excludedBaseSongKeys = null,
+        int maxPerArtist = DiscoveryRadarService.MaxPerArtist,
+        int maxPerAlbum = DiscoveryRadarService.MaxPerAlbum,
+        int maxPerTag = DiscoveryRadarService.MaxPerTag,
+        int limit = DiscoveryRadarService.DefaultLimit,
+        IReadOnlyDictionary<string, UserRecommendationExposure>? exposures = null,
+        DateTime? nowUtc = null)
+    {
+        var effectiveNow = nowUtc ?? DateTime.UtcNow;
+
+        var tagScoresByName = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
+        var maxTagScore = 0.0;
+        if (selectedTags is { Count: > 0 })
+        {
+            foreach (var weightedTag in selectedTags)
+            {
+                var normalized = weightedTag.Tag?.Trim().ToLowerInvariant();
+                if (string.IsNullOrWhiteSpace(normalized) || !double.IsFinite(weightedTag.Score) || weightedTag.Score <= 0.0)
+                    continue;
+
+                tagScoresByName[normalized] = weightedTag.Score;
+                if (weightedTag.Score > maxTagScore)
+                    maxTagScore = weightedTag.Score;
+            }
+        }
+
+        var trackTagsByIdentity = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        var scored = new List<(YouTubeCatalogTrack Track, double FinalScore, string RecordingMbid, string IdentityKey)>(candidates.Count);
+
+        foreach (var candidate in candidates)
+        {
+            var track = candidate.Track;
+            if (IsNoiseTrack(track))
+                continue;
+
+            var identityKey = BuildTrackIdentityKey(track);
+            var musicalKey = BuildMusicalIdentityKey(track);
+            var baseSongKey = BuildBaseSongIdentityKey(track);
+
+            if (excludedIdentityKeys is not null && excludedIdentityKeys.Contains(identityKey))
+                continue;
+            if (excludedMusicalKeys is not null && excludedMusicalKeys.Contains(musicalKey))
+                continue;
+            if (excludedBaseSongKeys is not null && excludedBaseSongKeys.Contains(baseSongKey))
+                continue;
+
+            var canonicalKey = YouTubeProvider.BuildCanonicalTrackKey(track.Artist, track.Title);
+            affinities.TryGetValue(canonicalKey, out var affinity);
+            if (affinity is not null && affinity.MostlySkippedEarly && !affinity.IsLiked)
+                continue;
+
+            artistScores.TryGetValue(track.Artist, out var artistScore);
+
+            var tagRelevance = ComputeRadarTagRelevance(candidate.SourceTag, tagScoresByName, maxTagScore);
+            var lbMatch = ComputeListenBrainzMatchScore(candidate.Percent, candidate.TagCount);
+            var novelty = ComputeRadarNoveltyScore(affinity, artistScore);
+            var specificity = DiscoveryRadarTagSelector.IsBroadGenericTag(candidate.SourceTag)
+                ? DiscoveryRadarTagSelector.BroadTagWeightMultiplier
+                : 1.0;
+
+            var baseQuality =
+                (RadarTagRelevanceWeight * tagRelevance)
+                + (RadarListenBrainzMatchWeight * lbMatch)
+                + (RadarNoveltyWeight * novelty)
+                + (RadarSpecificityWeight * specificity);
+
+            UserRecommendationExposure? exposure = null;
+            exposures?.TryGetValue(identityKey, out exposure);
+            var exposurePenalty = CalculateExposurePenalty(
+                exposure,
+                effectiveNow,
+                isDiscovery: true,
+                isLiked: affinity?.IsLiked == true);
+
+            var finalScore = (baseQuality * RadarQualityScale) - exposurePenalty;
+            if (!string.IsNullOrWhiteSpace(candidate.SourceTag))
+                trackTagsByIdentity.TryAdd(identityKey, candidate.SourceTag);
+
+            scored.Add((track, finalScore, candidate.RecordingMbid ?? string.Empty, identityKey));
+        }
+
+        var orderedTracks = scored
+            .OrderByDescending(x => x.FinalScore)
+            .ThenBy(x => x.RecordingMbid, StringComparer.OrdinalIgnoreCase)
+            .ThenBy(x => x.IdentityKey, StringComparer.OrdinalIgnoreCase)
+            .Select(x => x.Track);
+
+        return ApplyDiversitySelection(
+            orderedTracks,
+            excludedIdentityKeys: excludedIdentityKeys,
+            excludedMusicalKeys: excludedMusicalKeys,
+            excludedBaseSongKeys: excludedBaseSongKeys,
+            maxPerArtist: maxPerArtist,
+            maxPerAlbum: maxPerAlbum,
+            limit: limit,
+            trackTagsByIdentity: trackTagsByIdentity,
+            maxPerTag: maxPerTag);
     }
 
     internal static List<YouTubeCatalogTrack> SelectDiscoveryRadar(

@@ -228,6 +228,12 @@ public sealed class DiscoveryRadarTagSelector(
         return new DiscoveryRadarTagSelectionResult(seedArtists, selectedTags);
     }
 
+    internal static bool IsBroadGenericTag(string? tag)
+    {
+        var normalized = NormalizeTag(tag);
+        return normalized is not null && BroadGenericTags.Contains(normalized);
+    }
+
     internal static bool IsValidMusicalTag(string? normalizedTag)
     {
         if (string.IsNullOrWhiteSpace(normalizedTag))
