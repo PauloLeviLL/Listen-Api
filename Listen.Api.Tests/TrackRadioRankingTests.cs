@@ -18,7 +18,9 @@ public class TrackRadioRankingTests
     [Fact]
     public void SameArtistDoesNotReceiveAnArtificialRankingBoost()
     {
-        var svc = new RecommendationService(new ListenDbContext(new DbContextOptionsBuilder<ListenDbContext>().UseInMemoryDatabase(Guid.NewGuid().ToString()).Options), new FakeYouTubeProvider(), new MemoryCache(new MemoryCacheOptions()), LoggerFactory.Create(b => { }).CreateLogger<RecommendationService>());
+        var db = new ListenDbContext(new DbContextOptionsBuilder<ListenDbContext>().UseInMemoryDatabase(Guid.NewGuid().ToString()).Options);
+        var cache = new MemoryCache(new MemoryCacheOptions());
+        var svc = new RecommendationService(db, new FakeYouTubeProvider(), cache, LoggerFactory.Create(b => { }).CreateLogger<RecommendationService>(), TestDiscoveryRadarFactory.CreateEmpty(db, cache));
         var seed = T("Song", "ArtistA");
         var c1 = T("Other", "ArtistA", "id1");
         var c2 = T("Other", "ArtistB", "id2");
@@ -29,7 +31,9 @@ public class TrackRadioRankingTests
     [Fact]
     public void NoHistory_StillRanks()
     {
-        var svc = new RecommendationService(new ListenDbContext(new DbContextOptionsBuilder<ListenDbContext>().UseInMemoryDatabase(Guid.NewGuid().ToString()).Options), new FakeYouTubeProvider(), new MemoryCache(new MemoryCacheOptions()), LoggerFactory.Create(b => { }).CreateLogger<RecommendationService>());
+        var db = new ListenDbContext(new DbContextOptionsBuilder<ListenDbContext>().UseInMemoryDatabase(Guid.NewGuid().ToString()).Options);
+        var cache = new MemoryCache(new MemoryCacheOptions());
+        var svc = new RecommendationService(db, new FakeYouTubeProvider(), cache, LoggerFactory.Create(b => { }).CreateLogger<RecommendationService>(), TestDiscoveryRadarFactory.CreateEmpty(db, cache));
         var seed = T("Song", "ArtistA");
         var c1 = T("Song2", "ArtistA", "id1");
         var res = svc.RankTrackRadioCandidates(seed, new[] { Candidate(c1) });
@@ -39,7 +43,9 @@ public class TrackRadioRankingTests
     [Fact]
     public void Diversity_CapsPerArtist()
     {
-        var svc = new RecommendationService(new ListenDbContext(new DbContextOptionsBuilder<ListenDbContext>().UseInMemoryDatabase(Guid.NewGuid().ToString()).Options), new FakeYouTubeProvider(), new MemoryCache(new MemoryCacheOptions()), LoggerFactory.Create(b => { }).CreateLogger<RecommendationService>());
+        var db = new ListenDbContext(new DbContextOptionsBuilder<ListenDbContext>().UseInMemoryDatabase(Guid.NewGuid().ToString()).Options);
+        var cache = new MemoryCache(new MemoryCacheOptions());
+        var svc = new RecommendationService(db, new FakeYouTubeProvider(), cache, LoggerFactory.Create(b => { }).CreateLogger<RecommendationService>(), TestDiscoveryRadarFactory.CreateEmpty(db, cache));
         var seed = T("Song", "ArtistA");
         var c = Enumerable.Range(0, 5).Select(i => T($"T{i}", "ArtistB", $"id{i}")).ToArray();
         var res = svc.RankTrackRadioCandidates(seed, c.Select(Candidate));
@@ -49,7 +55,9 @@ public class TrackRadioRankingTests
     [Fact]
     public void Deterministic_SameInput()
     {
-        var svc = new RecommendationService(new ListenDbContext(new DbContextOptionsBuilder<ListenDbContext>().UseInMemoryDatabase(Guid.NewGuid().ToString()).Options), new FakeYouTubeProvider(), new MemoryCache(new MemoryCacheOptions()), LoggerFactory.Create(b => { }).CreateLogger<RecommendationService>());
+        var db = new ListenDbContext(new DbContextOptionsBuilder<ListenDbContext>().UseInMemoryDatabase(Guid.NewGuid().ToString()).Options);
+        var cache = new MemoryCache(new MemoryCacheOptions());
+        var svc = new RecommendationService(db, new FakeYouTubeProvider(), cache, LoggerFactory.Create(b => { }).CreateLogger<RecommendationService>(), TestDiscoveryRadarFactory.CreateEmpty(db, cache));
         var seed = T("Song", "ArtistA");
         var c = new[] { T("X", "B", "i1"), T("Y", "C", "i2") };
         var r1 = svc.RankTrackRadioCandidates(seed, c.Select(Candidate));

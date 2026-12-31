@@ -41,7 +41,7 @@ public class RecommendationServiceConstructionTests
         var youtube = new FakeYouTubeProvider();
         var cache = new MemoryCache(new MemoryCacheOptions());
         var logger = LoggerFactory.Create(b => { }).CreateLogger<RecommendationService>();
-        var svc = new RecommendationService(db, youtube, cache, logger);
+        var svc = new RecommendationService(db, youtube, cache, logger, TestDiscoveryRadarFactory.CreateEmpty(db, cache));
         Assert.NotNull(svc);
     }
 }

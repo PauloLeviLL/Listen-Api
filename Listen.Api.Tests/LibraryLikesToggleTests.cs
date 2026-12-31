@@ -46,7 +46,7 @@ public sealed class LibraryLikesToggleTests
     {
         await using var db = CreateDbContext();
         using var cache = new MemoryCache(new MemoryCacheOptions());
-        var recommender = new RecommendationService(db, new StubYouTubeProvider(), cache, NullLogger<RecommendationService>.Instance);
+        var recommender = new RecommendationService(db, new StubYouTubeProvider(), cache, NullLogger<RecommendationService>.Instance, TestDiscoveryRadarFactory.CreateEmpty(db, cache));
         var userId = Guid.NewGuid();
         var principal = CreatePrincipal(userId);
 
@@ -89,7 +89,7 @@ public sealed class LibraryLikesToggleTests
     {
         await using var db = CreateDbContext();
         using var cache = new MemoryCache(new MemoryCacheOptions());
-        var recommender = new RecommendationService(db, new StubYouTubeProvider(), cache, NullLogger<RecommendationService>.Instance);
+        var recommender = new RecommendationService(db, new StubYouTubeProvider(), cache, NullLogger<RecommendationService>.Instance, TestDiscoveryRadarFactory.CreateEmpty(db, cache));
         var principal = CreatePrincipal(Guid.NewGuid());
 
         var emptyResult = await LibraryEndpoints.ToggleLikeAsync(
@@ -110,7 +110,7 @@ public sealed class LibraryLikesToggleTests
     {
         await using var db = CreateDbContext();
         using var cache = new MemoryCache(new MemoryCacheOptions());
-        var recommender = new RecommendationService(db, new StubYouTubeProvider(), cache, NullLogger<RecommendationService>.Instance);
+        var recommender = new RecommendationService(db, new StubYouTubeProvider(), cache, NullLogger<RecommendationService>.Instance, TestDiscoveryRadarFactory.CreateEmpty(db, cache));
         var principal = CreatePrincipal(Guid.NewGuid());
 
         await LibraryEndpoints.ToggleLikeAsync(

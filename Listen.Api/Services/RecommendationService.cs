@@ -18,7 +18,8 @@ public sealed class RecommendationService(
     ListenDbContext db,
     IYouTubeProvider youtube,
     IMemoryCache cache,
-    ILogger<RecommendationService> logger)
+    ILogger<RecommendationService> logger,
+    DiscoveryRadarService discoveryRadar)
 {
     internal sealed record TrackAffinity(
         string Key,
@@ -290,7 +291,7 @@ public sealed class RecommendationService(
     }
 
     internal static string BuildRecommendationsCacheKey(Guid userId, long version) =>
-        $"recs:v14:{userId}:v{version}";
+        $"recs:v15:{userId}:v{version}";
 
     internal static RecommendationsResponse RebindRecommendationsStreamUrls(
         RecommendationsResponse response,
@@ -704,19 +705,61 @@ public sealed class RecommendationService(
             .Select(BuildBaseSongIdentityKey)
             .ToHashSet(StringComparer.OrdinalIgnoreCase);
 
-        var rankedDiscovery = SelectDiscoveryRadar(
-            allCandidates,
-            trackAffinities,
-            artistScores,
-            albumScores,
-            excludedIdentityKeys: dailyIdentityKeys,
-            excludedMusicalKeys: dailyMusicalKeys,
-            maxPerArtist: 1,
-            maxPerAlbum: 1,
-            limit: 12,
-            exposures: radarExposures,
-            nowUtc: nowUtc,
-            excludedBaseSongKeys: dailyBaseSongKeys);
+        var radarExclusions = new DiscoveryRadarExclusions(
+            IdentityKeys: dailyIdentityKeys,
+            MusicalKeys: dailyMusicalKeys,
+            BaseSongKeys: dailyBaseSongKeys);
+
+        IReadOnlyList<YouTubeCatalogTrack> radarCandidates = Array.Empty<YouTubeCatalogTrack>();
+        try
+        {
+            var radarResult = await discoveryRadar.DiscoverAsync(
+                artistScores,
+                baseUrl,
+                limit: 24,
+                exclusions: radarExclusions,
+                nowUtc: nowUtc,
+                cancellationToken: ct);
+
+            if (radarResult.TemporarilyUnavailable)
+            {
+                logger.LogWarning(
+                    "DiscoveryRadar: unavailable during recommendations build; returning empty/independent radar without generic fallback. userId={UserId} reason={Reason}",
+                    userId, radarResult.Reason);
+            }
+
+            radarCandidates = radarResult.Candidates
+                .Select(c => c.Track)
+                .Where(CatalogPlaybackReference.HasPlayableYouTubeReference)
+                .ToArray();
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            logger.LogWarning(
+                ex,
+                "DiscoveryRadar: unexpected failure during recommendations build; returning empty radar without Daily Mix or generic fallback. userId={UserId}",
+                userId);
+        }
+
+        var rankedDiscovery = radarCandidates.Count > 0
+            ? SelectDiscoveryRadar(
+                radarCandidates,
+                trackAffinities,
+                artistScores,
+                albumScores,
+                excludedIdentityKeys: dailyIdentityKeys,
+                excludedMusicalKeys: dailyMusicalKeys,
+                maxPerArtist: 1,
+                maxPerAlbum: 1,
+                limit: 12,
+                exposures: radarExposures,
+                nowUtc: nowUtc,
+                excludedBaseSongKeys: dailyBaseSongKeys)
+            : [];
 
         var albums = await BuildRecommendedAlbumsWithArtistFallbackAsync(
             allCandidates,

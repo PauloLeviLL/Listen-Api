@@ -14,10 +14,15 @@ public class TrackRadioAvailabilityTests
     private static YouTubeCatalogTrack T(string title, string artist, string id = "abc12345678") =>
         new("youtube", id, title, artist, "Album", 200, "", "");
 
-    private static RecommendationService NewSvc() =>
-        new(new ListenDbContext(new DbContextOptionsBuilder<ListenDbContext>().UseInMemoryDatabase(Guid.NewGuid().ToString()).Options),
-            new FakeYouTubeProvider(), new MemoryCache(new MemoryCacheOptions()),
-            LoggerFactory.Create(b => { }).CreateLogger<RecommendationService>());
+    private static RecommendationService NewSvc()
+    {
+        var db = new ListenDbContext(new DbContextOptionsBuilder<ListenDbContext>().UseInMemoryDatabase(Guid.NewGuid().ToString()).Options);
+        var cache = new MemoryCache(new MemoryCacheOptions());
+        return new(db,
+            new FakeYouTubeProvider(), cache,
+            LoggerFactory.Create(b => { }).CreateLogger<RecommendationService>(),
+            TestDiscoveryRadarFactory.CreateEmpty(db, cache));
+    }
 
     [Fact]
     public async Task AllPlayable_ReturnsAll()

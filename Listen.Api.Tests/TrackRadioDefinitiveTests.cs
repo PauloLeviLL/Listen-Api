@@ -292,11 +292,13 @@ public sealed class TrackRadioDefinitiveTests
     public async Task RankingPersonalizesWithRealSignals_ExcludesSkippedAndPreservesDiversity()
     {
         await using var db = NewDb();
+        var cache = new MemoryCache(new MemoryCacheOptions());
         var svc = new RecommendationService(
             db,
             new FakeYouTubeProvider(),
-            new MemoryCache(new MemoryCacheOptions()),
-            NullLogger<RecommendationService>.Instance);
+            cache,
+            NullLogger<RecommendationService>.Instance,
+            TestDiscoveryRadarFactory.CreateEmpty(db, cache));
 
         var seed = Track("seedVid0001", "Seed Artist", "Seed Song");
         var candidates = new[]

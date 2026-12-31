@@ -109,6 +109,8 @@ builder.Services.AddSingleton<TrackRadioDiscoverySessionStore>();
 builder.Services.AddScoped<TrackRadioDiscoveryPipeline>();
 builder.Services.AddScoped<TrackRadioBatchSelector>();
 builder.Services.AddSingleton<MusicBrainzRequestGate>();
+builder.Services.AddScoped<DiscoveryRadarTagSelector>();
+builder.Services.AddScoped<DiscoveryRadarService>();
 builder.Services.AddHttpClient<MusicBrainzSeedArtistResolver>((services, client) =>
 {
     client.BaseAddress = new Uri("https://musicbrainz.org/ws/2/", UriKind.Absolute);

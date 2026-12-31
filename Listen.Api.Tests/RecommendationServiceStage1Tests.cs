@@ -56,7 +56,7 @@ public sealed class RecommendationServiceStage1Tests
         });
 
         using var cache = new MemoryCache(new MemoryCacheOptions());
-        var service = new RecommendationService(db, provider, cache, NullLogger<RecommendationService>.Instance);
+        var service = new RecommendationService(db, provider, cache, NullLogger<RecommendationService>.Instance, TestDiscoveryRadarFactory.CreateEmpty(db, cache));
 
         var recTask = service.BuildRecommendationsAsync(user.Id, BaseUrl, CancellationToken.None);
 
@@ -101,7 +101,7 @@ public sealed class RecommendationServiceStage1Tests
         });
 
         using var cache = new MemoryCache(new MemoryCacheOptions());
-        var service = new RecommendationService(db, provider, cache, NullLogger<RecommendationService>.Instance);
+        var service = new RecommendationService(db, provider, cache, NullLogger<RecommendationService>.Instance, TestDiscoveryRadarFactory.CreateEmpty(db, cache));
 
         var response = await service.BuildRecommendationsAsync(user.Id, BaseUrl, CancellationToken.None);
         var allIds = response.Shelves.SelectMany(s => s.Tracks).Select(t => t.ExternalId).ToHashSet();
@@ -127,7 +127,7 @@ public sealed class RecommendationServiceStage1Tests
         });
 
         using var cache = new MemoryCache(new MemoryCacheOptions());
-        var service = new RecommendationService(db, provider, cache, NullLogger<RecommendationService>.Instance);
+        var service = new RecommendationService(db, provider, cache, NullLogger<RecommendationService>.Instance, TestDiscoveryRadarFactory.CreateEmpty(db, cache));
 
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
             service.BuildRecommendationsAsync(user.Id, BaseUrl, cts.Token));

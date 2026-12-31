@@ -32,8 +32,8 @@ public sealed class RecommendationServiceSingleFlightTests
         });
 
         using var cache = new MemoryCache(new MemoryCacheOptions());
-        var svc1 = new RecommendationService(db1, provider, cache, NullLogger<RecommendationService>.Instance);
-        var svc2 = new RecommendationService(db2, provider, cache, NullLogger<RecommendationService>.Instance);
+        var svc1 = new RecommendationService(db1, provider, cache, NullLogger<RecommendationService>.Instance, TestDiscoveryRadarFactory.CreateEmpty(db1, cache));
+        var svc2 = new RecommendationService(db2, provider, cache, NullLogger<RecommendationService>.Instance, TestDiscoveryRadarFactory.CreateEmpty(db2, cache));
 
         var t1 = svc1.BuildRecommendationsAsync(userId, BaseUrl, CancellationToken.None);
         await started.Task;
@@ -63,8 +63,8 @@ public sealed class RecommendationServiceSingleFlightTests
         });
 
         using var cache = new MemoryCache(new MemoryCacheOptions());
-        var svc1 = new RecommendationService(db1, provider, cache, NullLogger<RecommendationService>.Instance);
-        var svc2 = new RecommendationService(db2, provider, cache, NullLogger<RecommendationService>.Instance);
+        var svc1 = new RecommendationService(db1, provider, cache, NullLogger<RecommendationService>.Instance, TestDiscoveryRadarFactory.CreateEmpty(db1, cache));
+        var svc2 = new RecommendationService(db2, provider, cache, NullLogger<RecommendationService>.Instance, TestDiscoveryRadarFactory.CreateEmpty(db2, cache));
 
         using var cts1 = new CancellationTokenSource();
         var t1 = svc1.BuildRecommendationsAsync(userId, BaseUrl, cts1.Token);
@@ -99,8 +99,8 @@ public sealed class RecommendationServiceSingleFlightTests
         });
 
         using var cache = new MemoryCache(new MemoryCacheOptions());
-        var svc1 = new RecommendationService(db1, provider, cache, NullLogger<RecommendationService>.Instance);
-        var svc2 = new RecommendationService(db2, provider, cache, NullLogger<RecommendationService>.Instance);
+        var svc1 = new RecommendationService(db1, provider, cache, NullLogger<RecommendationService>.Instance, TestDiscoveryRadarFactory.CreateEmpty(db1, cache));
+        var svc2 = new RecommendationService(db2, provider, cache, NullLogger<RecommendationService>.Instance, TestDiscoveryRadarFactory.CreateEmpty(db2, cache));
 
         var t1 = svc1.BuildRecommendationsAsync(Guid.NewGuid(), BaseUrl, CancellationToken.None);
         var t2 = svc2.BuildRecommendationsAsync(Guid.NewGuid(), BaseUrl, CancellationToken.None);
@@ -133,7 +133,7 @@ public sealed class RecommendationServiceSingleFlightTests
         });
 
         using var cache = new MemoryCache(new MemoryCacheOptions());
-        var svc = new RecommendationService(db, provider, cache, NullLogger<RecommendationService>.Instance);
+        var svc = new RecommendationService(db, provider, cache, NullLogger<RecommendationService>.Instance, TestDiscoveryRadarFactory.CreateEmpty(db, cache));
 
         var oldTask = svc.BuildRecommendationsAsync(userId, BaseUrl, CancellationToken.None);
         await started.Task;
@@ -168,7 +168,7 @@ public sealed class RecommendationServiceSingleFlightTests
         });
 
         using var cache = new MemoryCache(new MemoryCacheOptions());
-        var svc = new RecommendationService(db, provider, cache, NullLogger<RecommendationService>.Instance);
+        var svc = new RecommendationService(db, provider, cache, NullLogger<RecommendationService>.Instance, TestDiscoveryRadarFactory.CreateEmpty(db, cache));
 
         // Trending failure is caught inside BuildRecommendationsFromInputsAsync and produces safe fallback.
         var first = await svc.BuildRecommendationsAsync(userId, BaseUrl, CancellationToken.None);

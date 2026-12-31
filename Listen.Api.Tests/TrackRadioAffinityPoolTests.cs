@@ -17,11 +17,16 @@ public sealed class TrackRadioAffinityPoolTests
             .UseInMemoryDatabase(Guid.NewGuid().ToString())
             .Options);
 
-    private static RecommendationService CreateService(ListenDbContext db) => new(
-        db,
-        new FakeYouTubeProvider(),
-        new MemoryCache(new MemoryCacheOptions()),
-        NullLogger<RecommendationService>.Instance);
+    private static RecommendationService CreateService(ListenDbContext db)
+    {
+        var cache = new MemoryCache(new MemoryCacheOptions());
+        return new(
+            db,
+            new FakeYouTubeProvider(),
+            cache,
+            NullLogger<RecommendationService>.Instance,
+            TestDiscoveryRadarFactory.CreateEmpty(db, cache));
+    }
 
     private static User NewUser(string username) => new()
     {

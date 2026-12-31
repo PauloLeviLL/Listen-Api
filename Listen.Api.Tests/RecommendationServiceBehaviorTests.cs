@@ -20,7 +20,7 @@ public class RecommendationServiceBehaviorTests
         var youtube = new FakeYouTubeProvider { SearchResults = new[] { new YouTubeCatalogTrack("youtube", "abc12345678", "T", "A", "Alb", 200, "", "") } };
         var cache = new MemoryCache(new MemoryCacheOptions());
         var logger = LoggerFactory.Create(b => { }).CreateLogger<RecommendationService>();
-        var svc = new RecommendationService(db, youtube, cache, logger);
+        var svc = new RecommendationService(db, youtube, cache, logger, TestDiscoveryRadarFactory.CreateEmpty(db, cache));
 
         var res = await svc.BuildRecommendationsAsync(Guid.NewGuid(), "http://localhost", CancellationToken.None);
         Assert.NotNull(res);
@@ -34,7 +34,7 @@ public class RecommendationServiceBehaviorTests
         var youtube = new FakeYouTubeProvider { SearchResults = Array.Empty<YouTubeCatalogTrack>() };
         var cache = new MemoryCache(new MemoryCacheOptions());
         var logger = LoggerFactory.Create(b => { }).CreateLogger<RecommendationService>();
-        var svc = new RecommendationService(db, youtube, cache, logger);
+        var svc = new RecommendationService(db, youtube, cache, logger, TestDiscoveryRadarFactory.CreateEmpty(db, cache));
 
         var res = await svc.BuildRecommendationsAsync(Guid.NewGuid(), "http://localhost", CancellationToken.None);
         Assert.NotNull(res);
@@ -47,7 +47,7 @@ public class RecommendationServiceBehaviorTests
         var youtube = new FakeYouTubeProvider { ThrowOnSearch = new HttpRequestException("boom") };
         var cache = new MemoryCache(new MemoryCacheOptions());
         var logger = LoggerFactory.Create(b => { }).CreateLogger<RecommendationService>();
-        var svc = new RecommendationService(db, youtube, cache, logger);
+        var svc = new RecommendationService(db, youtube, cache, logger, TestDiscoveryRadarFactory.CreateEmpty(db, cache));
 
         var res = await svc.BuildRecommendationsAsync(Guid.NewGuid(), "http://localhost", CancellationToken.None);
         Assert.NotNull(res);
@@ -92,7 +92,7 @@ public class RecommendationServiceBehaviorTests
         };
         var cache = new MemoryCache(new MemoryCacheOptions());
         var logger = LoggerFactory.Create(b => { }).CreateLogger<RecommendationService>();
-        var svc = new RecommendationService(db, youtube, cache, logger);
+        var svc = new RecommendationService(db, youtube, cache, logger, TestDiscoveryRadarFactory.CreateEmpty(db, cache));
 
         var response = await svc.BuildRecommendationsAsync(
             Guid.NewGuid(),
@@ -156,7 +156,7 @@ public class RecommendationServiceBehaviorTests
         var youtube = new FakeYouTubeProvider { SearchResults = Array.Empty<YouTubeCatalogTrack>() };
         var cache = new MemoryCache(new MemoryCacheOptions());
         var logger = LoggerFactory.Create(b => { }).CreateLogger<RecommendationService>();
-        var svc = new RecommendationService(db, youtube, cache, logger);
+        var svc = new RecommendationService(db, youtube, cache, logger, TestDiscoveryRadarFactory.CreateEmpty(db, cache));
 
         var response = await svc.BuildRecommendationsAsync(
             userId,
@@ -224,7 +224,7 @@ public class RecommendationServiceBehaviorTests
         var youtube = new FakeYouTubeProvider { SearchResults = Array.Empty<YouTubeCatalogTrack>() };
         var cache = new MemoryCache(new MemoryCacheOptions());
         var logger = LoggerFactory.Create(b => { }).CreateLogger<RecommendationService>();
-        var svc = new RecommendationService(db, youtube, cache, logger);
+        var svc = new RecommendationService(db, youtube, cache, logger, TestDiscoveryRadarFactory.CreateEmpty(db, cache));
 
         var response = await svc.BuildRecommendationsAsync(
             userId,
@@ -292,7 +292,7 @@ public class RecommendationServiceBehaviorTests
         var youtube = new FakeYouTubeProvider { SearchResults = Array.Empty<YouTubeCatalogTrack>() };
         var cache = new MemoryCache(new MemoryCacheOptions());
         var logger = LoggerFactory.Create(b => { }).CreateLogger<RecommendationService>();
-        var svc = new RecommendationService(db, youtube, cache, logger);
+        var svc = new RecommendationService(db, youtube, cache, logger, TestDiscoveryRadarFactory.CreateEmpty(db, cache));
 
         var response = await svc.BuildRecommendationsAsync(
             userId,

@@ -20,7 +20,7 @@ public sealed class RecommendationCacheKeyTests
         var keyA2 = RecommendationService.BuildRecommendationsCacheKey(userA, 2);
         var keyB1 = RecommendationService.BuildRecommendationsCacheKey(userB, 1);
 
-        Assert.StartsWith("recs:v14:", keyA1, StringComparison.Ordinal);
+        Assert.StartsWith("recs:v15:", keyA1, StringComparison.Ordinal);
         Assert.DoesNotContain("http", keyA1, StringComparison.OrdinalIgnoreCase);
         Assert.NotEqual(keyA1, keyA2);
         Assert.NotEqual(keyA1, keyB1);
@@ -45,8 +45,8 @@ public sealed class RecommendationCacheKeyTests
         });
 
         using var cache = new MemoryCache(new MemoryCacheOptions());
-        var svc1 = new RecommendationService(db1, provider, cache, NullLogger<RecommendationService>.Instance);
-        var svc2 = new RecommendationService(db2, provider, cache, NullLogger<RecommendationService>.Instance);
+        var svc1 = new RecommendationService(db1, provider, cache, NullLogger<RecommendationService>.Instance, TestDiscoveryRadarFactory.CreateEmpty(db1, cache));
+        var svc2 = new RecommendationService(db2, provider, cache, NullLogger<RecommendationService>.Instance, TestDiscoveryRadarFactory.CreateEmpty(db2, cache));
 
         var t1 = svc1.BuildRecommendationsAsync(userId, "http://host-a", CancellationToken.None);
         await started.Task;

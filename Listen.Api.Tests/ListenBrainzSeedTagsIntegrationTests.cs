@@ -270,11 +270,14 @@ public sealed class ListenBrainzSeedTagsIntegrationTests
         builder.Services.AddScoped<TrackRadioDiscoveryPipeline>();
         builder.Services.AddSingleton<TrackRadioBatchSelector>();
         builder.Services.AddSingleton<IYouTubeProvider>(new StubYouTubeProvider(seedTrack));
+        builder.Services.AddScoped<DiscoveryRadarTagSelector>();
+        builder.Services.AddScoped<DiscoveryRadarService>();
         builder.Services.AddScoped<RecommendationService>(sp => new RecommendationService(
             sp.GetRequiredService<ListenDbContext>(),
             sp.GetRequiredService<IYouTubeProvider>(),
             sp.GetRequiredService<IMemoryCache>(),
-            NullLogger<RecommendationService>.Instance));
+            NullLogger<RecommendationService>.Instance,
+            sp.GetRequiredService<DiscoveryRadarService>()));
 
         await using var app = builder.Build();
         app.MapRecommendationEndpoints();
@@ -367,11 +370,14 @@ public sealed class ListenBrainzSeedTagsIntegrationTests
         builder.Services.AddScoped<TrackRadioDiscoveryPipeline>();
         builder.Services.AddSingleton<TrackRadioBatchSelector>();
         builder.Services.AddSingleton<IYouTubeProvider>(new StubYouTubeProvider(seedTrack));
+        builder.Services.AddScoped<DiscoveryRadarTagSelector>();
+        builder.Services.AddScoped<DiscoveryRadarService>();
         builder.Services.AddScoped<RecommendationService>(sp => new RecommendationService(
             sp.GetRequiredService<ListenDbContext>(),
             sp.GetRequiredService<IYouTubeProvider>(),
             sp.GetRequiredService<IMemoryCache>(),
-            NullLogger<RecommendationService>.Instance));
+            NullLogger<RecommendationService>.Instance,
+            sp.GetRequiredService<DiscoveryRadarService>()));
 
         await using var app = builder.Build();
         app.MapRecommendationEndpoints();
