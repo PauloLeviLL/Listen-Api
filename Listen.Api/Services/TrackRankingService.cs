@@ -301,7 +301,19 @@ public sealed partial class TrackRankingService
         return topSix.Length == 6 && topSix.All(candidate => candidate.TextRelevanceScore >= minimumScore);
     }
 
-    private static string BuildSearchIdentity(YouTubeCatalogTrack track)
+    internal static bool ContainsRejectedKeyword(string title, string channelTitle)
+    {
+        var titleLower = (title ?? string.Empty).ToLowerInvariant();
+        var channelLower = (channelTitle ?? string.Empty).ToLowerInvariant();
+        foreach (var blocked in RejectedKeywords)
+        {
+            if (ContainsTerm(titleLower, blocked) || ContainsTerm(channelLower, blocked))
+                return true;
+        }
+        return false;
+    }
+
+    internal static string BuildSearchIdentity(YouTubeCatalogTrack track)
     {
         var cleanTitle = EditionIdentityRegex().Replace(track.Title, string.Empty);
         var normTitle = Normalize(cleanTitle);

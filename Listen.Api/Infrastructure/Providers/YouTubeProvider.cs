@@ -244,6 +244,7 @@ public sealed partial class YouTubeProvider : IDisposable, Listen.Api.Services.I
     ];
 
     private readonly IMemoryCache _cache;
+    private readonly PlaybackEmbedCandidateCache _embedCandidateCache;
     private readonly IHttpClientFactory? _httpClientFactory;
     private readonly IConfiguration? _configuration;
     private readonly ILogger<YouTubeProvider>? _logger;
@@ -399,9 +400,11 @@ public sealed partial class YouTubeProvider : IDisposable, Listen.Api.Services.I
         IHttpClientFactory? httpClientFactory = null,
         IConfiguration? configuration = null,
         ILogger<YouTubeProvider>? logger = null,
-        YouTubeRateLimitCircuit? rateLimitCircuit = null)
+        YouTubeRateLimitCircuit? rateLimitCircuit = null,
+        PlaybackEmbedCandidateCache? embedCandidateCache = null)
     {
         _cache = cache;
+        _embedCandidateCache = embedCandidateCache ?? new PlaybackEmbedCandidateCache(cache);
         _httpClientFactory = httpClientFactory;
         _configuration = configuration;
         _logger = logger;
@@ -1235,6 +1238,10 @@ public sealed partial class YouTubeProvider : IDisposable, Listen.Api.Services.I
                 .OrderByDescending(candidate => candidate.Score)
                 .Select(candidate => candidate.Candidate)
                 .ToList();
+            if (filtered.Count > 1)
+            {
+                _embedCandidateCache.StoreCandidates(filtered);
+            }
             var distinctCandidates = filtered
                 .Where(c => seenCanonicalKeys.Add(BuildCanonicalTrackKey(c.Track.Artist, c.Track.Title)))
                 .ToList();
@@ -4437,7 +4444,7 @@ public sealed partial class YouTubeProvider : IDisposable, Listen.Api.Services.I
         return a.Count == 0 || b.Count == 0 ? 0 : (double)a.Intersect(b).Count() / Math.Max(a.Count, b.Count);
     }
 
-    private static bool VersionsMatchForAlbum(string candidateTitle, string targetTitle)
+    internal static bool VersionsMatchForAlbum(string candidateTitle, string targetTitle)
     {
         var candidate = NormalizeForComparison(candidateTitle);
         var target = NormalizeForComparison(targetTitle);

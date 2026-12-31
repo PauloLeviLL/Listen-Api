@@ -30,6 +30,7 @@ builder.Services.AddSingleton<YouTubeRateLimitCircuit>();
 builder.Services.AddTransient<YouTubeRateLimitCircuitHandler>();
 
 builder.Services.AddMemoryCache();
+builder.Services.AddSingleton<PlaybackEmbedCandidateCache>();
 
 static SocketsHttpHandler CreatePooledHandler() => new()
 {

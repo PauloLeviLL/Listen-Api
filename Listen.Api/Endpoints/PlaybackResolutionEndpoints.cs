@@ -1,4 +1,5 @@
 using System.Text.RegularExpressions;
+using Listen.Api.Services;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Routing;
@@ -14,7 +15,8 @@ public static partial class PlaybackResolutionEndpoints
     {
         var group = app.MapGroup("/api/playback");
 
-        group.MapPost("/resolve", ResolvePlayback)
+        group.MapPost("/resolve", (PlaybackResolveRequest request, PlaybackEmbedCandidateCache candidateCache) =>
+                ResolvePlayback(request, candidateCache))
             .WithName("ResolvePlayback")
             .Produces<PlaybackResolutionDto>(StatusCodes.Status200OK);
 
@@ -25,7 +27,12 @@ public static partial class PlaybackResolutionEndpoints
         return app;
     }
 
-    internal static IResult ResolvePlayback(PlaybackResolveRequest request)
+    internal static IResult ResolvePlayback(PlaybackResolveRequest request) =>
+        ResolvePlayback(request, candidateCache: null);
+
+    internal static IResult ResolvePlayback(
+        PlaybackResolveRequest request,
+        PlaybackEmbedCandidateCache? candidateCache)
     {
         var provider = (request.Provider ?? string.Empty).Trim();
         var externalId = (request.ExternalId ?? string.Empty).Trim();
@@ -43,6 +50,12 @@ public static partial class PlaybackResolutionEndpoints
         var videoId = ExtractYouTubeVideoId(provider, externalId);
         if (!string.IsNullOrEmpty(videoId))
         {
+            var alternatives = candidateCache?.GetAlternatives(
+                videoId,
+                request.Title,
+                request.Artist,
+                request.DurationSeconds);
+
             return Results.Ok(new PlaybackResolutionDto(
                 Provider: provider,
                 ExternalId: externalId,
@@ -53,7 +66,8 @@ public static partial class PlaybackResolutionEndpoints
                 ExpiresAtUtc: null,
                 Reason: null,
                 DownloadAvailable: true,
-                DownloadReason: null
+                DownloadReason: null,
+                EmbedCandidates: alternatives is { Count: > 0 } ? alternatives : null
             ));
         }
 
@@ -198,6 +212,12 @@ public sealed record PlaybackResolveRequest(
     string? StreamUrl
 );
 
+public sealed record PlaybackEmbedCandidateDto(
+    string VideoId,
+    int Rank,
+    bool? Embeddable = null
+);
+
 public sealed record PlaybackResolutionDto(
     string Provider,
     string ExternalId,
@@ -208,7 +228,8 @@ public sealed record PlaybackResolutionDto(
     DateTimeOffset? ExpiresAtUtc,
     string? Reason,
     bool DownloadAvailable = false,
-    string? DownloadReason = null
+    string? DownloadReason = null,
+    IReadOnlyList<PlaybackEmbedCandidateDto>? EmbedCandidates = null
 );
 
 public sealed record TrackAvailabilityDto(

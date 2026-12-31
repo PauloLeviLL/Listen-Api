@@ -1,0 +1,251 @@
+using Listen.Api.Endpoints;
+using Listen.Api.Infrastructure.Providers;
+using Microsoft.Extensions.Caching.Memory;
+
+namespace Listen.Api.Services;
+
+/// <summary>
+/// Shared in-memory cache of validated alternative YouTube embed candidates for the same recording.
+/// Uses the existing <see cref="IMemoryCache"/> instance so search ingestion and
+/// <c>/api/playback/resolve</c> always read and write the exact same backing store.
+/// </summary>
+public sealed class PlaybackEmbedCandidateCache(IMemoryCache cache)
+{
+    public const int MaxAlternatives = 4;
+    public static readonly TimeSpan DefaultTtl = TimeSpan.FromMinutes(20);
+
+    private const string IdentityKeyPrefix = "yt:embed-alts:id:";
+    private const string VideoKeyPrefix = "yt:embed-alts:vid:";
+
+    internal sealed record CachedEmbedCandidate(
+        string VideoId,
+        string Title,
+        string Artist,
+        int DurationSeconds,
+        int Order
+    );
+
+    internal sealed record CachedEmbedCandidateGroup(
+        string IdentityKey,
+        IReadOnlyList<CachedEmbedCandidate> Candidates
+    );
+
+    public void StoreCandidates(
+        IEnumerable<YouTubeSearchCandidate> candidates,
+        TimeSpan? ttl = null)
+    {
+        ArgumentNullException.ThrowIfNull(candidates);
+
+        var effectiveTtl = ttl is { } customTtl && customTtl > TimeSpan.Zero
+            ? customTtl
+            : DefaultTtl;
+
+        var indexed = candidates
+            .Where(c => c?.Track is not null
+                && CatalogPlaybackReference.HasPlayableYouTubeReference(c.Track)
+                && !string.IsNullOrWhiteSpace(c.Track.Title)
+                && !string.IsNullOrWhiteSpace(c.Track.Artist)
+                && !TrackRankingService.ContainsRejectedKeyword(c.Track.Title, c.ChannelTitle))
+            .Select((candidate, order) => (Candidate: candidate, Order: order))
+            .ToList();
+
+        if (indexed.Count < 2)
+            return;
+
+        foreach (var group in indexed.GroupBy(
+            item => TrackRankingService.BuildSearchIdentity(item.Candidate.Track),
+            StringComparer.OrdinalIgnoreCase))
+        {
+            if (string.IsNullOrWhiteSpace(group.Key))
+                continue;
+
+            var distinctOrdered = new List<(YouTubeSearchCandidate Candidate, int Order)>();
+            var seenVideoIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            foreach (var item in group.OrderBy(i => i.Order).ThenBy(i => i.Candidate.Track.ExternalId, StringComparer.OrdinalIgnoreCase))
+            {
+                var videoId = CatalogPlaybackReference.NormalizeExternalId(item.Candidate.Track.ExternalId);
+                if (seenVideoIds.Add(videoId))
+                    distinctOrdered.Add(item);
+            }
+
+            if (distinctOrdered.Count < 2)
+                continue;
+
+            var primary = distinctOrdered[0].Candidate.Track;
+            var validated = new List<CachedEmbedCandidate>
+            {
+                ToCachedCandidate(distinctOrdered[0].Candidate.Track, distinctOrdered[0].Order)
+            };
+
+            foreach (var item in distinctOrdered.Skip(1))
+            {
+                if (!AreCompatibleRecordings(
+                    primary.Title,
+                    primary.Artist,
+                    primary.DurationSeconds,
+                    item.Candidate.Track.Title,
+                    item.Candidate.Track.Artist,
+                    item.Candidate.Track.DurationSeconds))
+                {
+                    continue;
+                }
+
+                validated.Add(ToCachedCandidate(item.Candidate.Track, item.Order));
+                if (validated.Count >= MaxAlternatives + 1)
+                    break;
+            }
+
+            if (validated.Count < 2)
+                continue;
+
+            var identityKey = group.Key;
+            var groupEntry = new CachedEmbedCandidateGroup(identityKey, validated);
+            cache.Set(IdentityKeyPrefix + identityKey, groupEntry, effectiveTtl);
+
+            foreach (var candidate in validated)
+            {
+                cache.Set(VideoKeyPrefix + candidate.VideoId.ToLowerInvariant(), identityKey, effectiveTtl);
+            }
+        }
+    }
+
+    public IReadOnlyList<PlaybackEmbedCandidateDto> GetAlternatives(
+        string primaryVideoId,
+        string? title = null,
+        string? artist = null,
+        double? durationSeconds = null)
+    {
+        var cleanPrimaryId = CatalogPlaybackReference.NormalizeExternalId(primaryVideoId);
+        if (!CatalogPlaybackReference.HasPlayableYouTubeReference(CatalogPlaybackReference.YouTubeProviderName, cleanPrimaryId))
+            return [];
+
+        CachedEmbedCandidateGroup? group = null;
+        var hasIdentityMetadata = !string.IsNullOrWhiteSpace(title) && !string.IsNullOrWhiteSpace(artist);
+
+        if (hasIdentityMetadata)
+        {
+            var requestedIdentity = BuildIdentityKey(artist!, title!);
+            if (!string.IsNullOrWhiteSpace(requestedIdentity))
+            {
+                cache.TryGetValue(IdentityKeyPrefix + requestedIdentity, out group);
+            }
+        }
+
+        if (group is null &&
+            cache.TryGetValue(VideoKeyPrefix + cleanPrimaryId.ToLowerInvariant(), out string? reverseIdentityKey) &&
+            !string.IsNullOrWhiteSpace(reverseIdentityKey))
+        {
+            cache.TryGetValue(IdentityKeyPrefix + reverseIdentityKey, out group);
+        }
+
+        if (group is null || group.Candidates.Count == 0)
+            return [];
+
+        var targetDuration = durationSeconds is { } dur && dur > 0
+            ? (int)Math.Round(dur)
+            : group.Candidates.FirstOrDefault(c => string.Equals(c.VideoId, cleanPrimaryId, StringComparison.OrdinalIgnoreCase))?.DurationSeconds
+              ?? group.Candidates[0].DurationSeconds;
+
+        var referenceTitle = !string.IsNullOrWhiteSpace(title)
+            ? title.Trim()
+            : group.Candidates.FirstOrDefault(c => string.Equals(c.VideoId, cleanPrimaryId, StringComparison.OrdinalIgnoreCase))?.Title
+              ?? group.Candidates[0].Title;
+
+        var referenceArtist = !string.IsNullOrWhiteSpace(artist)
+            ? artist.Trim()
+            : group.Candidates.FirstOrDefault(c => string.Equals(c.VideoId, cleanPrimaryId, StringComparison.OrdinalIgnoreCase))?.Artist
+              ?? group.Candidates[0].Artist;
+
+        var alternatives = new List<PlaybackEmbedCandidateDto>();
+        var seenVideoIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { cleanPrimaryId };
+
+        var ordered = group.Candidates
+            .OrderBy(c => c.Order)
+            .ThenBy(c => c.VideoId, StringComparer.OrdinalIgnoreCase);
+
+        foreach (var candidate in ordered)
+        {
+            if (!seenVideoIds.Add(candidate.VideoId))
+                continue;
+
+            if (!AreCompatibleRecordings(
+                referenceTitle,
+                referenceArtist,
+                targetDuration,
+                candidate.Title,
+                candidate.Artist,
+                candidate.DurationSeconds))
+            {
+                continue;
+            }
+
+            alternatives.Add(new PlaybackEmbedCandidateDto(
+                VideoId: candidate.VideoId,
+                Rank: alternatives.Count + 1,
+                Embeddable: null));
+
+            if (alternatives.Count >= MaxAlternatives)
+                break;
+        }
+
+        return alternatives;
+    }
+
+    internal static bool AreCompatibleRecordings(
+        string referenceTitle,
+        string referenceArtist,
+        int referenceDurationSeconds,
+        string candidateTitle,
+        string candidateArtist,
+        int candidateDurationSeconds)
+    {
+        if (string.IsNullOrWhiteSpace(referenceTitle) || string.IsNullOrWhiteSpace(referenceArtist) ||
+            string.IsNullOrWhiteSpace(candidateTitle) || string.IsNullOrWhiteSpace(candidateArtist))
+        {
+            return false;
+        }
+
+        if (TrackRankingService.ContainsRejectedKeyword(candidateTitle, candidateArtist))
+            return false;
+
+        if (!string.Equals(
+            BuildIdentityKey(referenceArtist, referenceTitle),
+            BuildIdentityKey(candidateArtist, candidateTitle),
+            StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        if (!YouTubeProvider.VersionsMatchForAlbum(candidateTitle, referenceTitle))
+            return false;
+
+        if (referenceDurationSeconds > 0 && candidateDurationSeconds > 0)
+        {
+            var tolerance = Math.Max(15, (int)Math.Ceiling(referenceDurationSeconds * 0.08));
+            if (Math.Abs(candidateDurationSeconds - referenceDurationSeconds) > tolerance)
+                return false;
+        }
+
+        return true;
+    }
+
+    internal static string BuildIdentityKey(string artist, string title) =>
+        TrackRankingService.BuildSearchIdentity(new YouTubeCatalogTrack(
+            Provider: CatalogPlaybackReference.YouTubeProviderName,
+            ExternalId: string.Empty,
+            Title: title,
+            Artist: artist,
+            Album: string.Empty,
+            DurationSeconds: 0,
+            ArtworkUrl: string.Empty,
+            StreamUrl: string.Empty));
+
+    private static CachedEmbedCandidate ToCachedCandidate(YouTubeCatalogTrack track, int order) =>
+        new(
+            VideoId: CatalogPlaybackReference.NormalizeExternalId(track.ExternalId),
+            Title: track.Title,
+            Artist: track.Artist,
+            DurationSeconds: track.DurationSeconds,
+            Order: order);
+}
