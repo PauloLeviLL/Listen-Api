@@ -265,12 +265,11 @@ public sealed class CanonicalTrackKeyCompatibilityTests
             10,
             "https://api");
 
-        Assert.Equal(2, candidates.Count);
-        Assert.Equal(
-            new[] { "otherKin001", "oceanSrc001" }.OrderBy(id => id, StringComparer.Ordinal),
-            candidates.Select(candidate => candidate.Track.ExternalId).OrderBy(id => id, StringComparer.Ordinal));
+        // Etapa A: fallback restrito ao artista-semente ("Кино"); artistas não relacionados ("Океан Ельзи") não são retornados.
+        Assert.Single(candidates);
+        Assert.Equal("otherKin001", candidates[0].Track.ExternalId);
         Assert.DoesNotContain(candidates,
-            candidate => candidate.Track.ExternalId is "legacySd001" or "curSeed0001");
+            candidate => candidate.Track.ExternalId is "legacySd001" or "curSeed0001" or "oceanSrc001");
     }
 
     [Fact]
@@ -345,12 +344,11 @@ public sealed class CanonicalTrackKeyCompatibilityTests
             10,
             "https://api");
 
-        Assert.Equal(2, candidates.Count);
-        Assert.Equal(
-            new[] { "legacySd001", "oceanSrc001" }.OrderBy(id => id, StringComparer.Ordinal),
-            candidates.Select(candidate => candidate.Track.ExternalId).OrderBy(id => id, StringComparer.Ordinal));
+        // Etapa A: fallback restrito ao artista-semente ("Кино"); artistas não relacionados ("Океан Ельзи") não são retornados.
+        Assert.Single(candidates);
+        Assert.Equal("legacySd001", candidates[0].Track.ExternalId);
         Assert.DoesNotContain(candidates,
-            candidate => candidate.Track.ExternalId is "curSeed0001" or "seedOther01");
+            candidate => candidate.Track.ExternalId is "curSeed0001" or "seedOther01" or "oceanSrc001");
     }
 
     private static CatalogTrackSource Source(

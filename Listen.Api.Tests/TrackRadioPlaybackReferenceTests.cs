@@ -461,21 +461,8 @@ public sealed class TrackRadioPlaybackReferenceTests
             limit: 10,
             baseUrl: "https://api.test");
 
-        Assert.Equal(2, candidates.Count);
-        Assert.All(candidates, candidate =>
-        {
-            Assert.Equal("youtube", candidate.Track.Provider);
-            Assert.DoesNotContain("deezer", candidate.Track.Provider, StringComparison.OrdinalIgnoreCase);
-            Assert.StartsWith("https://api.test/api/catalog/stream/", candidate.Track.StreamUrl, StringComparison.Ordinal);
-        });
-
-        var signalCandidate = Assert.Single(candidates, candidate => candidate.Track.ExternalId == "SigVid00001");
-        Assert.Equal("Signal Song", signalCandidate.Track.Title);
-        Assert.Equal("https://api.test/api/catalog/stream/SigVid00001", signalCandidate.Track.StreamUrl);
-
-        var playlistCandidate = Assert.Single(candidates, candidate => candidate.Track.ExternalId == "PlsVid00001");
-        Assert.Equal("Playlist Song", playlistCandidate.Track.Title);
-        Assert.Equal("https://api.test/api/catalog/stream/PlsVid00001", playlistCandidate.Track.StreamUrl);
+        // Etapa A: user-signals e user-playlist não são mais usados como fallback do Track Radio.
+        Assert.Empty(candidates);
     }
 
     [Fact]
@@ -628,13 +615,12 @@ public sealed class TrackRadioPlaybackReferenceTests
             limit: 2,
             baseUrl: "https://api.test/");
 
-        Assert.Equal(2, candidates.Count);
+        // Etapa A: fallback restrito a catalog-artist; catalog-fallback global foi removido.
+        Assert.Single(candidates);
         var sameArtist = Assert.Single(candidates, candidate => candidate.Track.ExternalId == "3M_Gg1xAHE4");
         Assert.Equal("catalog-artist", sameArtist.DiscoverySource);
         Assert.Equal("Pyramid Song", sameArtist.Track.Title);
-        var globalFallback = Assert.Single(candidates, candidate => candidate.Track.ExternalId == "otherVid001");
-        Assert.Equal("catalog-fallback", globalFallback.DiscoverySource);
-        Assert.Equal("Glory Box", globalFallback.Track.Title);
+        Assert.DoesNotContain(candidates, candidate => candidate.Track.ExternalId == "otherVid001");
     }
 
     [Fact]
@@ -727,10 +713,7 @@ public sealed class TrackRadioPlaybackReferenceTests
             limit: 2,
             baseUrl: "https://api.test");
 
-        Assert.Equal(2, candidates.Count);
-        var signalCandidate = Assert.Single(candidates, candidate => candidate.Track.ExternalId == "SigVid00001");
-        Assert.Equal("user-signals", signalCandidate.DiscoverySource);
-        var playlistCandidate = Assert.Single(candidates, candidate => candidate.Track.ExternalId == "PlsVid00001");
-        Assert.Equal("user-playlist", playlistCandidate.DiscoverySource);
+        // Etapa A: user-signals e user-playlist não são mais usados como fallback do Track Radio.
+        Assert.Empty(candidates);
     }
 }

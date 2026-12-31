@@ -290,7 +290,7 @@ public sealed class RecommendationService(
     }
 
     internal static string BuildRecommendationsCacheKey(Guid userId, long version) =>
-        $"recs:v13:{userId}:v{version}";
+        $"recs:v14:{userId}:v{version}";
 
     internal static RecommendationsResponse RebindRecommendationsStreamUrls(
         RecommendationsResponse response,
@@ -484,19 +484,21 @@ public sealed class RecommendationService(
                 .ToList();
             var coldArtists = BuildRecommendedArtists(coldTopArtists, coldCombined, 4);
 
+            var (coldDaily, coldDiscovery) = BuildColdStartShelves(coldCombined, limit: 12);
+
             var coldPayload = new RecommendationsResponse(
                 [
                     new RecommendationShelfResponse(
                         "daily-mix",
                         "Mix Inicial",
                         "Faixas oficiais para começar a moldar o seu gosto.",
-                        coldCombined.Take(12).ToList()
+                        coldDaily
                     ),
                     new RecommendationShelfResponse(
                         "discovery-weekly",
                         "Descobertas",
                         "Novas faixas oficiais para explorar.",
-                        coldCombined.Skip(6).Take(12).ToList()
+                        coldDiscovery
                     )
                 ],
                 coldAlbums
@@ -1424,6 +1426,47 @@ public sealed class RecommendationService(
         return Convert.ToHexString(
             System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(canonical.ToString())))
             .ToLowerInvariant();
+    }
+
+    internal static (List<YouTubeCatalogTrack> DailyMix, List<YouTubeCatalogTrack> DiscoveryRadar) BuildColdStartShelves(
+        IReadOnlyList<YouTubeCatalogTrack> candidates,
+        int limit = 12)
+    {
+        var emptyAffinities = new Dictionary<string, TrackAffinity>(StringComparer.OrdinalIgnoreCase);
+        var emptyScores = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
+
+        var dailyMix = SelectDailyMix(
+            candidates,
+            emptyAffinities,
+            emptyScores,
+            emptyScores,
+            maxPerArtist: 2,
+            maxPerAlbum: 2,
+            limit: limit);
+
+        var dailyIdentityKeys = dailyMix
+            .Select(BuildTrackIdentityKey)
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var dailyMusicalKeys = dailyMix
+            .Select(BuildMusicalIdentityKey)
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var dailyBaseSongKeys = dailyMix
+            .Select(BuildBaseSongIdentityKey)
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+        var discovery = SelectDiscoveryRadar(
+            candidates,
+            emptyAffinities,
+            emptyScores,
+            emptyScores,
+            excludedIdentityKeys: dailyIdentityKeys,
+            excludedMusicalKeys: dailyMusicalKeys,
+            maxPerArtist: 1,
+            maxPerAlbum: 1,
+            limit: limit,
+            excludedBaseSongKeys: dailyBaseSongKeys);
+
+        return (dailyMix, discovery);
     }
 
     internal static List<YouTubeCatalogTrack> SelectDailyMix(

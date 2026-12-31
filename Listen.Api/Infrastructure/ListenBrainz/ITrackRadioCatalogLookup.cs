@@ -137,6 +137,8 @@ public sealed class EfTrackRadioCatalogLookup(ListenDbContext db) : ITrackRadioC
         return null;
     }
 
+    internal const int MaxCatalogArtistFallbackCandidates = 3;
+
     public async Task<IReadOnlyList<TrackRadioDiscoveryCandidate>> FindFallbackCandidatesAsync(
         Guid userId,
         YouTubeCatalogTrack seed,
@@ -146,170 +148,84 @@ public sealed class EfTrackRadioCatalogLookup(ListenDbContext db) : ITrackRadioC
         string baseUrl,
         CancellationToken cancellationToken = default)
     {
-        var takeLimit = Math.Clamp(limit, 1, 50) * 3;
-        var seedKey = YouTubeProvider.BuildCanonicalTrackKey(seed.Artist, seed.Title);
+        var maxResults = Math.Clamp(limit, 1, MaxCatalogArtistFallbackCandidates);
         var normalizedSeedArtist = ArtistNameNormalizer.NormalizeKey(seedArtistName);
         var legacyNormalizedSeedArtist = seedArtistName.Trim().ToLowerInvariant();
-        var candidates = new List<TrackRadioDiscoveryCandidate>();
+        var canonicalSeedArtist = RecommendationService.BuildCanonicalArtistKey(seedArtistName);
+        if (string.IsNullOrWhiteSpace(normalizedSeedArtist) || string.IsNullOrWhiteSpace(canonicalSeedArtist))
+            return [];
+
+        var seedKey = YouTubeProvider.BuildCanonicalTrackKey(seed.Artist, seed.Title);
+        var seedBaseSongKey = RecommendationService.BuildBaseSongIdentityKey(seed);
+        var candidates = new List<TrackRadioDiscoveryCandidate>(maxResults);
         var seenTrackKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var seenBaseSongKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
-        void TryAddPlayable(
-            string? rawProvider,
-            string? rawExternalId,
-            string title,
-            string artist,
-            string album,
-            int durationSeconds,
-            string? artworkUrl,
-            string discoverySource)
+        var sameArtistSources = await db.CatalogTrackSources
+            .AsNoTracking()
+            .Include(s => s.Track).ThenInclude(t => t.Artist)
+            .Include(s => s.Track).ThenInclude(t => t.Album)
+            .Where(s => s.TrustLevel != OfficialTrustLevel.Rejected
+                && (s.Track.Artist.SearchNormalizedName == normalizedSeedArtist
+                    || s.Track.Artist.NormalizedName == legacyNormalizedSeedArtist)
+                && s.Provider.Trim().ToLower() == CatalogPlaybackReference.YouTubeProviderName
+                && Regex.IsMatch(s.ProviderTrackId.Trim(), CatalogPlaybackReference.YouTubeVideoIdPattern))
+            .OrderByDescending(s => s.TrustLevel)
+            .ThenByDescending(s => s.PopularityScore)
+            .ThenBy(s => s.ProviderTrackId)
+            .Take(maxResults * 6)
+            .ToListAsync(cancellationToken);
+
+        foreach (var source in sameArtistSources)
         {
-            if (!CatalogPlaybackReference.HasPlayableYouTubeReference(rawProvider, rawExternalId))
-                return;
+            if (candidates.Count >= maxResults)
+                break;
 
-            var cleanId = CatalogPlaybackReference.NormalizeExternalId(rawExternalId);
-            var streamUrl = CatalogPlaybackReference.BuildCatalogStreamUrl(baseUrl, rawProvider, cleanId);
+            var artistName = source.Track.Artist.Name;
+            if (!string.Equals(
+                    RecommendationService.BuildCanonicalArtistKey(artistName),
+                    canonicalSeedArtist,
+                    StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            if (!CatalogPlaybackReference.HasPlayableYouTubeReference(source.Provider, source.ProviderTrackId))
+                continue;
+
+            var cleanId = CatalogPlaybackReference.NormalizeExternalId(source.ProviderTrackId);
+            var streamUrl = CatalogPlaybackReference.BuildCatalogStreamUrl(baseUrl, source.Provider, cleanId);
             if (string.IsNullOrEmpty(streamUrl))
-                return;
+                continue;
 
             var track = new YouTubeCatalogTrack(
                 CatalogPlaybackReference.YouTubeProviderName,
                 cleanId,
-                title,
-                artist,
-                album,
-                durationSeconds,
-                artworkUrl ?? string.Empty,
+                source.Track.Title,
+                artistName,
+                source.Track.Album?.Title ?? string.Empty,
+                source.Track.DurationSeconds,
+                source.Track.CoverUrl ?? string.Empty,
                 streamUrl);
 
             if (!TrackRadioProviderReference.HasValidShape(track))
-                return;
+                continue;
             if (YouTubeProvider.IsOfficialOrVariantNoise(track.Title, track.Artist, track.DurationSeconds, string.Empty))
-                return;
+                continue;
             if (excludedIdentifiers.Contains($"{track.Provider}::{track.ExternalId}"))
-                return;
+                continue;
+
             var key = YouTubeProvider.BuildCanonicalTrackKey(track.Artist, track.Title);
-            if (string.IsNullOrWhiteSpace(key) || key == seedKey || !seenTrackKeys.Add(key))
-                return;
+            var baseSongKey = RecommendationService.BuildBaseSongIdentityKey(track);
+            if (string.IsNullOrWhiteSpace(key) || key == seedKey || baseSongKey == seedBaseSongKey)
+                continue;
+            if (!seenTrackKeys.Add(key) || !seenBaseSongKeys.Add(baseSongKey))
+                continue;
 
             candidates.Add(new TrackRadioDiscoveryCandidate(
                 track,
                 TrackRadioCandidateSource.CatalogFallback,
-                DiscoverySource: discoverySource));
-        }
-
-        if (!string.IsNullOrWhiteSpace(normalizedSeedArtist))
-        {
-            var sameArtistSources = await db.CatalogTrackSources
-                .AsNoTracking()
-                .Include(s => s.Track).ThenInclude(t => t.Artist)
-                .Include(s => s.Track).ThenInclude(t => t.Album)
-                .Where(s => s.TrustLevel != OfficialTrustLevel.Rejected
-                    && (s.Track.Artist.SearchNormalizedName == normalizedSeedArtist
-                        || s.Track.Artist.NormalizedName == legacyNormalizedSeedArtist)
-                    && s.Provider.Trim().ToLower() == CatalogPlaybackReference.YouTubeProviderName
-                    && Regex.IsMatch(s.ProviderTrackId.Trim(), CatalogPlaybackReference.YouTubeVideoIdPattern))
-                .OrderByDescending(s => s.TrustLevel)
-                .ThenByDescending(s => s.PopularityScore)
-                .Take(takeLimit)
-                .ToListAsync(cancellationToken);
-
-            foreach (var source in sameArtistSources)
-            {
-                TryAddPlayable(
-                    source.Provider,
-                    source.ProviderTrackId,
-                    source.Track.Title,
-                    source.Track.Artist.Name,
-                    source.Track.Album?.Title ?? string.Empty,
-                    source.Track.DurationSeconds,
-                    source.Track.CoverUrl,
-                    "catalog-artist");
-            }
-        }
-
-        if (userId != Guid.Empty && candidates.Count < takeLimit)
-        {
-            var signals = await db.UserTrackSignals
-                .AsNoTracking()
-                .Where(s => s.UserId == userId
-                    && s.Provider.Trim().ToLower() == CatalogPlaybackReference.YouTubeProviderName
-                    && Regex.IsMatch(s.ExternalId.Trim(), CatalogPlaybackReference.YouTubeVideoIdPattern))
-                .OrderByDescending(s => s.IsLiked)
-                .ThenByDescending(s => s.CompletedCount)
-                .ThenByDescending(s => s.LastInteractedAtUtc)
-                .Take(takeLimit)
-                .ToListAsync(cancellationToken);
-
-            foreach (var signal in signals)
-            {
-                var listens = Math.Max(signal.PlayCount, signal.CompletedCount + signal.EarlySkipCount);
-                var skipRate = listens > 0 ? (double)signal.EarlySkipCount / listens : 0.0;
-                if (!signal.IsLiked && skipRate >= 0.65 && signal.CompletedCount == 0)
-                    continue;
-
-                TryAddPlayable(
-                    signal.Provider,
-                    signal.ExternalId,
-                    signal.Title,
-                    signal.Artist,
-                    signal.Album,
-                    signal.DurationSeconds,
-                    signal.ArtworkUrl,
-                    "user-signals");
-            }
-
-            if (candidates.Count < takeLimit)
-            {
-                var playlistTracks = await db.Playlists
-                    .AsNoTracking()
-                    .Where(p => p.UserId == userId)
-                    .SelectMany(p => p.Tracks)
-                    .Where(pt => pt.Provider.Trim().ToLower() == CatalogPlaybackReference.YouTubeProviderName
-                        && Regex.IsMatch(pt.ExternalId.Trim(), CatalogPlaybackReference.YouTubeVideoIdPattern))
-                    .Take(takeLimit)
-                    .ToListAsync(cancellationToken);
-
-                foreach (var pt in playlistTracks)
-                {
-                    TryAddPlayable(
-                        pt.Provider,
-                        pt.ExternalId,
-                        pt.Title,
-                        pt.Artist,
-                        pt.Album,
-                        pt.DurationSeconds,
-                        pt.ArtworkUrl,
-                        "user-playlist");
-                }
-            }
-        }
-
-        if (candidates.Count < takeLimit)
-        {
-            var catalogTracks = await db.CatalogTrackSources
-                .AsNoTracking()
-                .Include(s => s.Track).ThenInclude(t => t.Artist)
-                .Include(s => s.Track).ThenInclude(t => t.Album)
-                .Where(s => s.TrustLevel != OfficialTrustLevel.Rejected
-                    && s.Provider.Trim().ToLower() == CatalogPlaybackReference.YouTubeProviderName
-                    && Regex.IsMatch(s.ProviderTrackId.Trim(), CatalogPlaybackReference.YouTubeVideoIdPattern))
-                .OrderByDescending(s => s.TrustLevel)
-                .ThenByDescending(s => s.PopularityScore)
-                .Take(takeLimit)
-                .ToListAsync(cancellationToken);
-
-            foreach (var source in catalogTracks)
-            {
-                TryAddPlayable(
-                    source.Provider,
-                    source.ProviderTrackId,
-                    source.Track.Title,
-                    source.Track.Artist.Name,
-                    source.Track.Album?.Title ?? string.Empty,
-                    source.Track.DurationSeconds,
-                    source.Track.CoverUrl,
-                    "catalog-fallback");
-            }
+                DiscoverySource: "catalog-artist"));
         }
 
         return candidates;

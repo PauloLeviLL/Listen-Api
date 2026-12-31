@@ -123,9 +123,8 @@ public sealed class TrackRadioDefinitiveTests
             20,
             new HashSet<string>(StringComparer.OrdinalIgnoreCase));
 
-        Assert.Single(result.Candidates);
-        Assert.Equal("validVid001", result.Candidates[0].Track.ExternalId);
-        Assert.Equal(TrackRadioCandidateSource.CatalogFallback, result.Candidates[0].Source);
+        Assert.Empty(result.Candidates);
+        Assert.Equal("seed-artist-mbid-unavailable", result.Reason);
     }
 
     [Fact]
@@ -238,9 +237,8 @@ public sealed class TrackRadioDefinitiveTests
             20,
             new HashSet<string>(StringComparer.OrdinalIgnoreCase));
 
-        Assert.Single(result.Candidates);
+        Assert.Empty(result.Candidates);
         Assert.True(result.TemporarilyUnavailable);
-        Assert.Equal("fallback001", result.Candidates[0].Track.ExternalId);
     }
 
     [Fact]
