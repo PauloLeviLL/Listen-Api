@@ -72,6 +72,120 @@ public sealed record ListenBrainzTagRadioCandidate(
     IReadOnlyList<string> QueryTags,
     string Operator);
 
+public sealed record ListenBrainzExploreRadioQuery(
+    string Prompt,
+    string Mode = "easy")
+{
+    public const int MaxPromptLength = 240;
+
+    public string NormalizeMode() =>
+        (Mode ?? "easy").Trim().ToLowerInvariant();
+
+    public void Validate()
+    {
+        if (string.IsNullOrWhiteSpace(Prompt))
+            throw new ArgumentException("Explore prompt is required.", nameof(Prompt));
+        if (Prompt.Trim().Length > MaxPromptLength)
+            throw new ArgumentException($"Explore prompt exceeds {MaxPromptLength} characters.", nameof(Prompt));
+        var mode = NormalizeMode();
+        if (mode is not ("easy" or "medium" or "hard"))
+            throw new ArgumentException("ListenBrainz mode must be easy, medium, or hard.", nameof(Mode));
+    }
+}
+
+public sealed record ListenBrainzExploreRadioTrack(
+    string RecordingMbid,
+    string? Title,
+    string? Artist,
+    string Prompt);
+
+public static class ListenBrainzExplorePromptBuilder
+{
+    public const int MaxTags = 3;
+    public const int MaxPromptLength = ListenBrainzExploreRadioQuery.MaxPromptLength;
+
+    /// <summary>
+    /// Constrói um prompt seguro para <c>GET /1/explore/lb-radio</c> usando apenas
+    /// artista validado e tags normalizadas. Remove caracteres de sintaxe para evitar
+    /// injeção de diretivas adicionais no prompt.
+    /// </summary>
+    public static string? Build(
+        string? artistName,
+        IReadOnlyCollection<string>? tags = null,
+        string mode = "easy")
+    {
+        var cleanArtist = SanitizeToken(artistName);
+        if (string.IsNullOrWhiteSpace(cleanArtist))
+            return null;
+
+        var safeMode = (mode ?? "easy").Trim().ToLowerInvariant() switch
+        {
+            "medium" => "medium",
+            "hard" => "hard",
+            _ => "easy"
+        };
+
+        var artistTerm = $"artist:({cleanArtist}):3:{safeMode}";
+        if (artistTerm.Length > MaxPromptLength)
+            return null;
+
+        var cleanTags = (tags ?? Array.Empty<string>())
+            .Select(SanitizeToken)
+            .Where(t => !string.IsNullOrWhiteSpace(t))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .Take(MaxTags)
+            .OrderBy(t => t, StringComparer.OrdinalIgnoreCase)
+            .ToArray();
+
+        var builder = new System.Text.StringBuilder(artistTerm);
+        foreach (var tag in cleanTags)
+        {
+            var term = $" tag:({tag}):2";
+            if (builder.Length + term.Length > MaxPromptLength)
+                break;
+            builder.Append(term);
+        }
+
+        return builder.ToString();
+    }
+
+    internal static string SanitizeToken(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw))
+            return string.Empty;
+
+        var sb = new System.Text.StringBuilder(raw.Length);
+        var prevSpace = true;
+        foreach (var ch in raw.Trim())
+        {
+            if (char.IsControl(ch) || ch is '(' or ')' or '[' or ']' or ':' or '"' or '\\' or '\'' or ';' or '&' or ',')
+            {
+                if (!prevSpace)
+                {
+                    sb.Append(' ');
+                    prevSpace = true;
+                }
+                continue;
+            }
+
+            if (char.IsWhiteSpace(ch))
+            {
+                if (!prevSpace)
+                {
+                    sb.Append(' ');
+                    prevSpace = true;
+                }
+            }
+            else
+            {
+                sb.Append(char.ToLowerInvariant(ch));
+                prevSpace = false;
+            }
+        }
+        return sb.ToString().Trim();
+    }
+}
+
 public sealed record ListenBrainzRadioCandidate(
     string? RecordingMbid,
     string? SimilarArtistMbid,

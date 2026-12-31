@@ -190,12 +190,15 @@ public static class RecommendationEndpoints
                 : new MusicBrainzSeedResolution(seed, null, "feature-disabled");
             seed = seedResolution.Seed;
             seedArtistMbid = seedResolution.ArtistMbid;
+            var seedTags = listenBrainzOptions.Value.TrackRadioEnabled
+                ? await seedArtistResolver.ResolveSeedTagsAsync(seedResolution, ct)
+                : Array.Empty<string>();
             var musicBrainzUnavailable = seedResolution.Reason == "musicbrainz-unavailable";
             var seedArtistName = seed.Artist;
             logger.LogInformation(
-                "TrackRadio seed resolved correlation_id={CorrelationId} provider={Provider} externalId={ExternalId} title={Title} artist={Artist} catalogMatch={CatalogMatch} artistMbidPresent={ArtistMbidPresent} identityReason={IdentityReason}",
+                "TrackRadio seed resolved correlation_id={CorrelationId} provider={Provider} externalId={ExternalId} title={Title} artist={Artist} catalogMatch={CatalogMatch} artistMbidPresent={ArtistMbidPresent} seedTagsCount={SeedTagsCount} identityReason={IdentityReason}",
                 PerformanceCorrelation.CurrentId, provider, externalId, seed.Title, seed.Artist, source is not null,
-                seedArtistMbid is not null, seedResolution.Reason);
+                seedArtistMbid is not null, seedTags.Count, seedResolution.Reason);
             var candidates = await trackRadioPipeline.DiscoverAsync(
                 userId,
                 discoverySessionId,
@@ -205,6 +208,7 @@ public static class RecommendationEndpoints
                 baseUrl,
                 normalizedLimit,
                 excluded,
+                seedTags,
                 ct);
             var effectiveTemporarilyUnavailable = candidates.TemporarilyUnavailable || musicBrainzUnavailable;
             if (effectiveTemporarilyUnavailable && candidates.Candidates.Count == 0)

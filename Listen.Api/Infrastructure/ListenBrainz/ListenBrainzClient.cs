@@ -158,6 +158,130 @@ public sealed class ListenBrainzClient(
         return result;
     }
 
+    public async Task<IReadOnlyList<ListenBrainzExploreRadioTrack>> GetExploreRadioAsync(
+        ListenBrainzExploreRadioQuery query,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(query);
+        _options.Validate();
+        query.Validate();
+
+        var normalizedPrompt = query.Prompt.Trim();
+        var normalizedMode = query.NormalizeMode();
+        var cacheKey = BuildExploreRadioCacheKey(normalizedMode, normalizedPrompt);
+
+        if (_options.ExploreCacheMinutes > 0
+            && cache.TryGetValue(cacheKey, out IReadOnlyList<ListenBrainzExploreRadioTrack>? cached)
+            && cached is not null)
+        {
+            return cached;
+        }
+
+        var uri = $"/1/explore/lb-radio?prompt={Uri.EscapeDataString(normalizedPrompt)}&mode={Uri.EscapeDataString(normalizedMode)}";
+        using var request = new HttpRequestMessage(HttpMethod.Get, uri);
+        var json = await SendForJsonAsync(request, cancellationToken);
+
+        var tracks = new List<ListenBrainzExploreRadioTrack>();
+        var seenMbids = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        try
+        {
+            using var document = JsonDocument.Parse(json);
+            var root = document.RootElement;
+            ThrowIfApiError(root);
+            if (root.ValueKind != JsonValueKind.Object)
+            {
+                throw new ListenBrainzApiException(
+                    "ListenBrainz explore radio returned an unexpected JSON payload.",
+                    HttpStatusCode.OK);
+            }
+
+            if (root.TryGetProperty("payload", out var payloadEl)
+                && payloadEl.ValueKind == JsonValueKind.Object
+                && payloadEl.TryGetProperty("jspf", out var jspfEl)
+                && jspfEl.ValueKind == JsonValueKind.Object
+                && jspfEl.TryGetProperty("playlist", out var playlistEl)
+                && playlistEl.ValueKind == JsonValueKind.Object
+                && playlistEl.TryGetProperty("track", out var trackArray)
+                && trackArray.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var item in trackArray.EnumerateArray())
+                {
+                    if (item.ValueKind != JsonValueKind.Object)
+                        continue;
+
+                    var mbid = ExtractRecordingMbid(item);
+                    if (mbid is null || !seenMbids.Add(mbid))
+                        continue;
+
+                    var title = item.TryGetProperty("title", out var tEl) && tEl.ValueKind == JsonValueKind.String
+                        ? tEl.GetString()?.Trim()
+                        : null;
+                    var artist = item.TryGetProperty("creator", out var cEl) && cEl.ValueKind == JsonValueKind.String
+                        ? cEl.GetString()?.Trim()
+                        : null;
+
+                    tracks.Add(new ListenBrainzExploreRadioTrack(mbid, title, artist, normalizedPrompt));
+                }
+            }
+        }
+        catch (JsonException ex)
+        {
+            throw new ListenBrainzApiException(
+                $"ListenBrainz returned invalid explore radio JSON ({ex.GetType().Name}).",
+                HttpStatusCode.OK);
+        }
+
+        IReadOnlyList<ListenBrainzExploreRadioTrack> result = Array.AsReadOnly(tracks.ToArray());
+        if (_options.ExploreCacheMinutes > 0)
+            cache.Set(cacheKey, result, TimeSpan.FromMinutes(_options.ExploreCacheMinutes));
+
+        return result;
+    }
+
+    private static string? ExtractRecordingMbid(JsonElement trackElement)
+    {
+        if (!trackElement.TryGetProperty("identifier", out var idEl))
+            return null;
+
+        if (idEl.ValueKind == JsonValueKind.String)
+            return ParseRecordingMbid(idEl.GetString());
+
+        if (idEl.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var entry in idEl.EnumerateArray())
+            {
+                if (entry.ValueKind != JsonValueKind.String) continue;
+                var parsed = ParseRecordingMbid(entry.GetString());
+                if (parsed is not null) return parsed;
+            }
+        }
+
+        return null;
+    }
+
+    private static string? ParseRecordingMbid(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw))
+            return null;
+
+        var trimmed = raw.Trim();
+        if (Guid.TryParse(trimmed, out var direct))
+            return direct.ToString("D");
+
+        const string marker = "/recording/";
+        var idx = trimmed.IndexOf(marker, StringComparison.OrdinalIgnoreCase);
+        if (idx >= 0)
+        {
+            var tail = trimmed[(idx + marker.Length)..].TrimEnd('/');
+            var qIdx = tail.IndexOf('?');
+            if (qIdx >= 0) tail = tail[..qIdx];
+            if (Guid.TryParse(tail, out var fromUrl))
+                return fromUrl.ToString("D");
+        }
+
+        return null;
+    }
+
     public async Task<IReadOnlyDictionary<string, ListenBrainzRecordingMetadataDto>> GetRecordingMetadataAsync(
         IReadOnlyCollection<string> recordingMbids,
         CancellationToken cancellationToken = default)
@@ -297,6 +421,9 @@ public sealed class ListenBrainzClient(
         }
         return null;
     }
+
+    internal static string BuildExploreRadioCacheKey(string normalizedMode, string normalizedPrompt) =>
+        $"listenbrainz:explore:lb-radio:{normalizedMode}:{normalizedPrompt}";
 
     internal static string BuildTagRadioCacheKey(
         IReadOnlyList<string> normalizedTags,

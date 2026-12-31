@@ -1,14 +1,16 @@
 using Listen.Api.Infrastructure.Providers;
+using Listen.Api.Services;
 using Microsoft.Extensions.Options;
 
 namespace Listen.Api.Infrastructure.ListenBrainz;
 
-/// <summary>Uses ListenBrainz LB Radio as the only Track Radio discovery source.</summary>
+/// <summary>Uses ListenBrainz Explore / LB Radio as the Track Radio discovery source.</summary>
 public sealed class TrackRadioDiscoveryPipeline(
     IListenBrainzTrackRadioSource listenBrainz,
     IOptions<ListenBrainzOptions> options,
     ILogger<TrackRadioDiscoveryPipeline> logger,
-    ITrackRadioCatalogLookup? catalogLookup = null)
+    ITrackRadioCatalogLookup? catalogLookup = null,
+    IListenBrainzClient? exploreClient = null)
 {
     public Task<TrackRadioDiscoveryResult> DiscoverAsync(
         YouTubeCatalogTrack seed,
@@ -19,7 +21,20 @@ public sealed class TrackRadioDiscoveryPipeline(
         IReadOnlySet<string> excludedIdentifiers,
         CancellationToken cancellationToken = default) =>
         DiscoverAsync(Guid.Empty, "test-session", seed, seedArtistName, seedArtistMbid, baseUrl,
-            desiredCount, excludedIdentifiers, cancellationToken);
+            desiredCount, excludedIdentifiers, seedTags: null, cancellationToken);
+
+    public Task<TrackRadioDiscoveryResult> DiscoverAsync(
+        Guid userId,
+        string sessionId,
+        YouTubeCatalogTrack seed,
+        string seedArtistName,
+        string? seedArtistMbid,
+        string baseUrl,
+        int desiredCount,
+        IReadOnlySet<string> excludedIdentifiers,
+        CancellationToken cancellationToken = default) =>
+        DiscoverAsync(userId, sessionId, seed, seedArtistName, seedArtistMbid, baseUrl,
+            desiredCount, excludedIdentifiers, seedTags: null, cancellationToken);
 
     public async Task<TrackRadioDiscoveryResult> DiscoverAsync(
         Guid userId,
@@ -30,10 +45,12 @@ public sealed class TrackRadioDiscoveryPipeline(
         string baseUrl,
         int desiredCount,
         IReadOnlySet<string> excludedIdentifiers,
+        IReadOnlyCollection<string>? seedTags,
         CancellationToken cancellationToken = default)
     {
         var desired = Math.Clamp(desiredCount, 1, 100);
         var seedKey = YouTubeProvider.BuildCanonicalTrackKey(seed.Artist, seed.Title);
+        var seedBaseSongKey = RecommendationService.BuildBaseSongIdentityKey(seed);
         var candidates = Array.Empty<TrackRadioDiscoveryCandidate>();
         var resolvedCount = 0;
         var validCount = 0;
@@ -42,11 +59,139 @@ public sealed class TrackRadioDiscoveryPipeline(
         var temporarilyUnavailable = false;
         var hasMoreToProcess = false;
         TimeSpan? retryAfter = null;
+        string? exploreReason = null;
+        var exploreTemporarilyUnavailable = false;
+        TimeSpan? exploreRetryAfter = null;
         var reason = !options.Value.TrackRadioEnabled ? "feature-disabled"
             : !Guid.TryParse(seedArtistMbid, out _) ? "seed-artist-mbid-unavailable"
             : "listenbrainz-empty";
 
-        if (options.Value.TrackRadioEnabled && Guid.TryParse(seedArtistMbid, out _))
+        if (options.Value.TrackRadioEnabled && exploreClient is not null && catalogLookup is not null)
+        {
+            var explorePrompt = ListenBrainzExplorePromptBuilder.Build(seedArtistName, seedTags, mode: "easy");
+            if (explorePrompt is null)
+            {
+                exploreReason = "explore-prompt-skipped";
+            }
+            else
+            {
+                try
+                {
+                    var exploreTracks = await exploreClient.GetExploreRadioAsync(
+                        new ListenBrainzExploreRadioQuery(explorePrompt, "easy"),
+                        cancellationToken);
+                    var uniqueExplore = exploreTracks
+                        .Where(t => !string.IsNullOrWhiteSpace(t.RecordingMbid)
+                            && !string.IsNullOrWhiteSpace(t.Artist)
+                            && !string.IsNullOrWhiteSpace(t.Title))
+                        .GroupBy(t => t.RecordingMbid, StringComparer.OrdinalIgnoreCase)
+                        .Select(g => g.First())
+                        .ToArray();
+                    if (uniqueExplore.Length == 0)
+                    {
+                        exploreReason = "explore-empty";
+                    }
+                    else
+                    {
+                        var exploreResolved = new List<TrackRadioDiscoveryCandidate>(Math.Min(desired, uniqueExplore.Length));
+                        var seenTrackKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                        var seenBaseSongKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                        var artistCounts = new Dictionary<string, int>(StringComparer.Ordinal);
+
+                        foreach (var exploreTrack in uniqueExplore)
+                        {
+                            cancellationToken.ThrowIfCancellationRequested();
+                            var candidateKey = YouTubeProvider.BuildCanonicalTrackKey(exploreTrack.Artist!, exploreTrack.Title!);
+                            var candidateBaseKey = RecommendationService.BuildBaseSongIdentityKey(
+                                new YouTubeCatalogTrack("youtube", "tmp", exploreTrack.Title!, exploreTrack.Artist!, string.Empty, 0, string.Empty, string.Empty));
+                            if (candidateKey == seedKey || (!string.IsNullOrWhiteSpace(seedBaseSongKey) && candidateBaseKey == seedBaseSongKey))
+                            {
+                                excludedCount++;
+                                continue;
+                            }
+                            if (seenTrackKeys.Contains(candidateKey) || (!string.IsNullOrWhiteSpace(candidateBaseKey) && seenBaseSongKeys.Contains(candidateBaseKey)))
+                            {
+                                duplicateCount++;
+                                continue;
+                            }
+
+                            var playable = await catalogLookup.FindPlayableMatchAsync(
+                                exploreTrack.Artist!,
+                                exploreTrack.Title!,
+                                lengthMs: null,
+                                baseUrl,
+                                cancellationToken);
+                            if (playable is null || !TrackRadioProviderReference.HasValidShape(playable))
+                                continue;
+
+                            resolvedCount++;
+                            validCount++;
+                            if (IsSeedOrExcluded(playable, candidateArtistMbid: null, seedKey, seedBaseSongKey, seedArtistMbid, excludedIdentifiers))
+                            {
+                                excludedCount++;
+                                continue;
+                            }
+                            var playableKey = YouTubeProvider.BuildCanonicalTrackKey(playable.Artist, playable.Title);
+                            var playableBaseKey = RecommendationService.BuildBaseSongIdentityKey(playable);
+                            if (!seenTrackKeys.Add(playableKey)
+                                || (!string.IsNullOrWhiteSpace(playableBaseKey) && !seenBaseSongKeys.Add(playableBaseKey)))
+                            {
+                                duplicateCount++;
+                                continue;
+                            }
+
+                            var artistKey = NormalizeArtist(playable.Artist);
+                            artistCounts.TryGetValue(artistKey, out var count);
+                            if (count >= 2) continue;
+                            artistCounts[artistKey] = count + 1;
+
+                            exploreResolved.Add(new TrackRadioDiscoveryCandidate(
+                                playable,
+                                TrackRadioCandidateSource.ListenBrainz,
+                                RecordingMbid: exploreTrack.RecordingMbid,
+                                RelatedArtistName: exploreTrack.Artist,
+                                SeedArtistMbid: seedArtistMbid,
+                                DiscoverySource: "explore-lb-radio"));
+
+                            if (exploreResolved.Count >= desired)
+                                break;
+                        }
+
+                        if (exploreResolved.Count > 0)
+                        {
+                            candidates = exploreResolved.ToArray();
+                            reason = "explore-lb-radio";
+                        }
+                        else
+                        {
+                            exploreReason = "explore-empty";
+                        }
+                    }
+                }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
+                catch (ListenBrainzTimeoutException ex)
+                {
+                    exploreTemporarilyUnavailable = true;
+                    exploreReason = "explore-temporarily-unavailable";
+                    logger.LogWarning(ex, "TrackRadio ListenBrainz Explore timed out; falling back to artist radio. seedArtist={SeedArtist}", seedArtistName);
+                }
+                catch (ListenBrainzApiException ex)
+                {
+                    exploreTemporarilyUnavailable = true;
+                    exploreRetryAfter = ex.RetryAfter;
+                    exploreReason = "explore-temporarily-unavailable";
+                    logger.LogWarning(ex, "TrackRadio ListenBrainz Explore failed with HTTP {StatusCode}; falling back to artist radio. seedArtist={SeedArtist}", ex.StatusCode, seedArtistName);
+                }
+                catch (Exception ex)
+                {
+                    exploreTemporarilyUnavailable = true;
+                    exploreReason = "explore-temporarily-unavailable";
+                    logger.LogWarning(ex, "TrackRadio ListenBrainz Explore failed; falling back to artist radio. seedArtist={SeedArtist}", seedArtistName);
+                }
+            }
+        }
+
+        if (options.Value.TrackRadioEnabled && candidates.Length == 0 && Guid.TryParse(seedArtistMbid, out _))
         {
             try
             {
@@ -72,7 +217,7 @@ public sealed class TrackRadioDiscoveryPipeline(
                     .ToArray();
                 validCount = valid.Length;
                 var afterExclusions = valid.Where(candidate => !IsSeedOrExcluded(
-                    candidate.Track, candidate.RelatedArtistMbid, seedKey, seedArtistMbid, excludedIdentifiers)).ToArray();
+                    candidate.Track, candidate.RelatedArtistMbid, seedKey, seedBaseSongKey, seedArtistMbid, excludedIdentifiers)).ToArray();
                 excludedCount = valid.Length - afterExclusions.Length;
                 var unique = afterExclusions
                     .GroupBy(candidate => YouTubeProvider.BuildCanonicalTrackKey(candidate.Track.Artist, candidate.Track.Title), StringComparer.OrdinalIgnoreCase)
@@ -101,6 +246,19 @@ public sealed class TrackRadioDiscoveryPipeline(
             }
         }
 
+        if (options.Value.TrackRadioEnabled && candidates.Length == 0 && exploreTemporarilyUnavailable)
+        {
+            temporarilyUnavailable = true;
+            retryAfter ??= exploreRetryAfter;
+            if (string.IsNullOrWhiteSpace(reason) || reason is "listenbrainz-empty" or "no-valid-listenbrainz-candidates" or "seed-artist-mbid-unavailable")
+                reason = exploreReason ?? "explore-temporarily-unavailable";
+        }
+        else if (options.Value.TrackRadioEnabled && candidates.Length == 0 && exploreReason is not null
+            && reason is "listenbrainz-empty" or "seed-artist-mbid-unavailable")
+        {
+            reason = exploreReason;
+        }
+
         if (options.Value.TrackRadioEnabled && candidates.Length == 0 && catalogLookup is not null)
         {
             try
@@ -112,7 +270,7 @@ public sealed class TrackRadioDiscoveryPipeline(
                     var uniqueFallback = fallbackCandidates
                         .Where(candidate => TrackRadioProviderReference.HasValidShape(candidate.Track))
                         .Where(candidate => !IsSeedOrExcluded(
-                            candidate.Track, candidate.RelatedArtistMbid, seedKey, seedArtistMbid, excludedIdentifiers))
+                            candidate.Track, candidate.RelatedArtistMbid, seedKey, seedBaseSongKey, seedArtistMbid, excludedIdentifiers))
                         .GroupBy(candidate => YouTubeProvider.BuildCanonicalTrackKey(candidate.Track.Artist, candidate.Track.Title), StringComparer.OrdinalIgnoreCase)
                         .Select(group => group.First())
                         .ToArray();
@@ -143,8 +301,8 @@ public sealed class TrackRadioDiscoveryPipeline(
             resolvedCount, validCount, validCount - excludedCount, validCount - excludedCount - duplicateCount,
             candidates.Length);
         logger.LogInformation(
-            "TrackRadio discovery seedArtist={SeedArtist} seedArtistMbid={SeedArtistMbid} source={Source} resolved={Resolved} invalid={Invalid} excluded={Excluded} duplicates={Duplicates} afterArtistDiversity={AfterArtistDiversity} requested={Requested} finalCandidates={FinalCandidates}",
-            seedArtistName, seedArtistMbid, reason, resolvedCount, resolvedCount - validCount, excludedCount, duplicateCount, candidates.Length, desired, candidates.Length);
+            "TrackRadio discovery seedArtist={SeedArtist} seedArtistMbid={SeedArtistMbid} source={Source} exploreStatus={ExploreStatus} resolved={Resolved} invalid={Invalid} excluded={Excluded} duplicates={Duplicates} afterArtistDiversity={AfterArtistDiversity} requested={Requested} finalCandidates={FinalCandidates}",
+            seedArtistName, seedArtistMbid, reason, exploreReason ?? (reason == "explore-lb-radio" ? "explore-lb-radio" : "explore-not-used"), resolvedCount, resolvedCount - validCount, excludedCount, duplicateCount, candidates.Length, desired, candidates.Length);
         return new TrackRadioDiscoveryResult(candidates, counts, reason, temporarilyUnavailable, hasMoreToProcess, retryAfter);
     }
 
@@ -152,9 +310,12 @@ public sealed class TrackRadioDiscoveryPipeline(
         YouTubeCatalogTrack track,
         string? candidateArtistMbid,
         string seedKey,
+        string seedBaseSongKey,
         string? seedArtistMbid,
         IReadOnlySet<string> excluded) =>
         YouTubeProvider.BuildCanonicalTrackKey(track.Artist, track.Title) == seedKey
+        || (!string.IsNullOrWhiteSpace(seedBaseSongKey)
+            && RecommendationService.BuildBaseSongIdentityKey(track) == seedBaseSongKey)
         || !string.IsNullOrWhiteSpace(seedArtistMbid)
             && string.Equals(candidateArtistMbid, seedArtistMbid, StringComparison.OrdinalIgnoreCase)
         || excluded.Contains($"{track.Provider}::{track.ExternalId}");

@@ -15,4 +15,9 @@ public interface IListenBrainzClient
         ListenBrainzTagRadioQuery query,
         CancellationToken cancellationToken = default) =>
         Task.FromResult<IReadOnlyList<ListenBrainzTagRadioCandidate>>([]);
+
+    Task<IReadOnlyList<ListenBrainzExploreRadioTrack>> GetExploreRadioAsync(
+        ListenBrainzExploreRadioQuery query,
+        CancellationToken cancellationToken = default) =>
+        Task.FromResult<IReadOnlyList<ListenBrainzExploreRadioTrack>>([]);
 }
