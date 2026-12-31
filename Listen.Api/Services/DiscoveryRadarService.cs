@@ -57,8 +57,10 @@ public sealed class DiscoveryRadarService(
     IMemoryCache cache,
     ILogger<DiscoveryRadarService> logger)
 {
-    public const string CacheKeyVersion = "v1";
+    public const string CacheKeyVersion = "v2";
     public const int DefaultLimit = 12;
+    public const int DefaultPoolLimit = 40;
+    public const int DefaultMaxPoolPerTag = 10;
     public const int DefaultCandidatesPerTag = 25;
     public const int DefaultPopularityBegin = 20;
     public const int DefaultPopularityEnd = 90;
@@ -71,15 +73,55 @@ public sealed class DiscoveryRadarService(
     internal static readonly TimeSpan SuccessCacheDuration = TimeSpan.FromHours(6);
     internal static readonly TimeSpan DegradedCacheDuration = TimeSpan.FromMinutes(2);
 
-    public async Task<DiscoveryRadarResult> DiscoverAsync(
+    public Task<DiscoveryRadarResult> DiscoverPoolAsync(
+        IReadOnlyDictionary<string, double> artistScores,
+        string baseUrl,
+        int limit = DefaultPoolLimit,
+        int maxPerTag = DefaultMaxPoolPerTag,
+        DiscoveryRadarExclusions? exclusions = null,
+        DateTimeOffset? nowUtc = null,
+        CancellationToken cancellationToken = default) =>
+        DiscoverCoreAsync(
+            artistScores,
+            baseUrl,
+            limit: Math.Clamp(limit, 1, 100),
+            maxPerTag: Math.Clamp(maxPerTag, 1, 50),
+            maxPerArtist: int.MaxValue,
+            maxPerAlbum: int.MaxValue,
+            exclusions: exclusions,
+            nowUtc: nowUtc,
+            cancellationToken: cancellationToken);
+
+    public Task<DiscoveryRadarResult> DiscoverAsync(
         IReadOnlyDictionary<string, double> artistScores,
         string baseUrl,
         int limit = DefaultLimit,
         DiscoveryRadarExclusions? exclusions = null,
         DateTimeOffset? nowUtc = null,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default) =>
+        DiscoverCoreAsync(
+            artistScores,
+            baseUrl,
+            limit: Math.Clamp(limit, 1, 50),
+            maxPerTag: MaxPerTag,
+            maxPerArtist: MaxPerArtist,
+            maxPerAlbum: MaxPerAlbum,
+            exclusions: exclusions,
+            nowUtc: nowUtc,
+            cancellationToken: cancellationToken);
+
+    private async Task<DiscoveryRadarResult> DiscoverCoreAsync(
+        IReadOnlyDictionary<string, double> artistScores,
+        string baseUrl,
+        int limit,
+        int maxPerTag,
+        int maxPerArtist,
+        int maxPerAlbum,
+        DiscoveryRadarExclusions? exclusions,
+        DateTimeOffset? nowUtc,
+        CancellationToken cancellationToken)
     {
-        var effectiveLimit = Math.Clamp(limit, 1, 50);
+        var effectiveLimit = limit;
         var effectiveNow = nowUtc ?? DateTimeOffset.UtcNow;
         var effectiveExclusions = exclusions ?? DiscoveryRadarExclusions.Empty;
 
@@ -145,7 +187,10 @@ public sealed class DiscoveryRadarService(
             seedArtistKeys,
             seedArtistMbids,
             effectiveExclusions,
-            effectiveLimit);
+            effectiveLimit,
+            maxPerTag,
+            maxPerArtist,
+            maxPerAlbum);
 
         var temporarilyUnavailable = pooled.TagsSucceeded == 0 && pooled.TagsFailed > 0;
         var reason = temporarilyUnavailable
@@ -367,7 +412,10 @@ public sealed class DiscoveryRadarService(
         IReadOnlySet<string> seedArtistKeys,
         IReadOnlySet<string> seedArtistMbids,
         DiscoveryRadarExclusions exclusions,
-        int limit)
+        int limit,
+        int maxPerTag,
+        int maxPerArtist,
+        int maxPerAlbum)
     {
         var queues = tagOrder
             .Select(tag => new
@@ -398,7 +446,7 @@ public sealed class DiscoveryRadarService(
                 if (selected.Count >= limit)
                     break;
 
-                if (tagCounts.GetValueOrDefault(bucket.Tag) >= MaxPerTag)
+                if (tagCounts.GetValueOrDefault(bucket.Tag) >= maxPerTag)
                     continue;
 
                 while (bucket.Queue.Count > 0)
@@ -436,7 +484,7 @@ public sealed class DiscoveryRadarService(
                         continue;
                     }
 
-                    if (artistCounts.GetValueOrDefault(artistKey) >= MaxPerArtist)
+                    if (artistCounts.GetValueOrDefault(artistKey) >= maxPerArtist)
                         continue;
 
                     string? albumKey = null;
@@ -445,7 +493,7 @@ public sealed class DiscoveryRadarService(
                         && !track.Album.Equals(track.Title, StringComparison.OrdinalIgnoreCase))
                     {
                         albumKey = $"{artistKey}::{track.Album.Trim().ToLowerInvariant()}";
-                        if (albumCounts.GetValueOrDefault(albumKey) >= MaxPerAlbum)
+                        if (albumCounts.GetValueOrDefault(albumKey) >= maxPerAlbum)
                             continue;
                     }
 

@@ -257,6 +257,124 @@ public sealed class DiscoveryRadarIntegrationTests
         Assert.Empty(radar.Tracks);
     }
 
+    [Fact]
+    public async Task BuildRecommendationsAsync_RotatesFromEnlargedPoolAndEnforcesFinalMaxFourPerTagAndTwelveTotal()
+    {
+        await using var db = CreateDb();
+        var userA = Guid.NewGuid();
+        var userB = Guid.NewGuid();
+
+        db.CatalogArtists.Add(MakeCatalogArtist("Seed Band", SeedMbid));
+        foreach (var uid in new[] { userA, userB })
+        {
+            db.UserTrackSignals.Add(new UserTrackSignal
+            {
+                UserId = uid,
+                Provider = "youtube",
+                ExternalId = "seedvid0001",
+                Title = "Seed Track",
+                Artist = "Seed Band",
+                Album = "Seed Album",
+                DurationSeconds = 240,
+                PlayCount = 4,
+                CompletedCount = 3,
+                TotalListenedSeconds = 700,
+                LastInteractedAtUtc = DateTime.UtcNow
+            });
+        }
+
+        // User A already saw the first 4 tracks of tag-1 recently.
+        for (var i = 1; i <= 4; i++)
+        {
+            db.UserRecommendationExposures.Add(new UserRecommendationExposure
+            {
+                UserId = userA,
+                Provider = "youtube",
+                ExternalId = $"rad{i:00000000}",
+                ShelfId = "discovery-weekly",
+                ShownCount = 2,
+                LastShownAtUtc = DateTime.UtcNow.AddHours(-2)
+            });
+        }
+        await db.SaveChangesAsync();
+
+        using var cache = new MemoryCache(new MemoryCacheOptions());
+        var mbHttp = new HttpClient(new DelegateHandler((_, _) =>
+            Task.FromResult(Json("""
+                {"tags":[
+                    {"name":"tag-1","count":10},
+                    {"name":"tag-2","count":9},
+                    {"name":"tag-3","count":8},
+                    {"name":"tag-4","count":7}
+                ]}
+                """))))
+        {
+            BaseAddress = new Uri("https://musicbrainz.org/ws/2/")
+        };
+        var resolver = new MusicBrainzSeedArtistResolver(mbHttp, cache, new MusicBrainzRequestGate(), NullLogger<MusicBrainzSeedArtistResolver>.Instance);
+        var selector = new DiscoveryRadarTagSelector(db, resolver, NullLogger<DiscoveryRadarTagSelector>.Instance);
+
+        var metadataMap = new Dictionary<string, ListenBrainzRecordingMetadataDto>(StringComparer.OrdinalIgnoreCase);
+        var tracksMap = new Dictionary<string, YouTubeCatalogTrack>(StringComparer.OrdinalIgnoreCase);
+        var byTag = new Dictionary<string, List<ListenBrainzTagRadioCandidate>>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["tag-1"] = [],
+            ["tag-2"] = [],
+            ["tag-3"] = [],
+            ["tag-4"] = []
+        };
+        var tagByTrackId = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
+        var seq = 1;
+        foreach (var tag in byTag.Keys.ToArray())
+        {
+            for (var i = 1; i <= 6; i++)
+            {
+                var mbid = $"00000000-0000-4000-8000-{seq:000000000000}";
+                var artist = $"Radar Artist {seq}";
+                var title = $"Radar Title {seq}";
+                var ytId = $"rad{seq:00000000}";
+                metadataMap[mbid] = Meta(artist, title, $"00000000-0000-4000-9000-{seq:000000000000}");
+                tracksMap[$"{artist}::{title}"] = MakeTrack(ytId, artist, title, $"Radar Album {seq}");
+                byTag[tag].Add(new ListenBrainzTagRadioCandidate(mbid, 100 - i, 2, [tag], "OR"));
+                tagByTrackId[ytId] = tag;
+                seq++;
+            }
+        }
+
+        var lb = new FakeListenBrainzClient(
+            (q, _) => Task.FromResult<IReadOnlyList<ListenBrainzTagRadioCandidate>>(byTag[q.Tags[0]]),
+            (mbids, _) => Task.FromResult<IReadOnlyDictionary<string, ListenBrainzRecordingMetadataDto>>(
+                mbids.Where(metadataMap.ContainsKey).ToDictionary(m => m, m => metadataMap[m], StringComparer.OrdinalIgnoreCase)));
+
+        var radarService = new DiscoveryRadarService(
+            selector,
+            lb,
+            new FakeCatalogLookup((a, t) => tracksMap.GetValueOrDefault($"{a}::{t}")),
+            cache,
+            NullLogger<DiscoveryRadarService>.Instance);
+
+        var youtube = new FakeYouTubeProvider([MakeTrack("trendvid001", "Generic", "Hit", "Hit Album")]);
+        var service = new RecommendationService(db, youtube, cache, NullLogger<RecommendationService>.Instance, radarService);
+
+        var respA = await service.BuildRecommendationsAsync(userA, "https://example.com");
+        var respB = await service.BuildRecommendationsAsync(userB, "https://example.com");
+
+        var radarA = Assert.Single(respA.Shelves, s => s.Id == "discovery-weekly");
+        var radarB = Assert.Single(respB.Shelves, s => s.Id == "discovery-weekly");
+
+        Assert.Equal(12, radarA.Tracks.Count);
+        Assert.Equal(12, radarB.Tracks.Count);
+        // Exposed tracks rad00000001..rad00000004 are pushed out of User A's top 12 in favor of fresh tracks.
+        Assert.DoesNotContain(radarA.Tracks, t => t.ExternalId is "rad00000001" or "rad00000002" or "rad00000003" or "rad00000004");
+        // User B is unaffected and still receives the original top track from tag-1.
+        Assert.Contains(radarB.Tracks, t => t.ExternalId == "rad00000001");
+        // Both users respect max 4 per tag, 1 per artist, 1 per album.
+        Assert.All(radarA.Tracks.GroupBy(t => tagByTrackId[t.ExternalId]), g => Assert.True(g.Count() <= DiscoveryRadarService.MaxPerTag));
+        Assert.All(radarB.Tracks.GroupBy(t => tagByTrackId[t.ExternalId]), g => Assert.True(g.Count() <= DiscoveryRadarService.MaxPerTag));
+        Assert.All(radarA.Tracks.GroupBy(t => t.Artist), g => Assert.Single(g));
+    }
+
     private static HttpResponseMessage Json(string content) => new(HttpStatusCode.OK)
     {
         Content = new StringContent(content, Encoding.UTF8, "application/json")

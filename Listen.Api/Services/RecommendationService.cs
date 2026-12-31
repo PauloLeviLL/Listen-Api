@@ -725,12 +725,14 @@ public sealed class RecommendationService(
             BaseSongKeys: dailyBaseSongKeys);
 
         IReadOnlyList<YouTubeCatalogTrack> radarCandidates = Array.Empty<YouTubeCatalogTrack>();
+        Dictionary<string, string>? radarTagsByIdentity = null;
         try
         {
-            var radarResult = await discoveryRadar.DiscoverAsync(
+            var radarResult = await discoveryRadar.DiscoverPoolAsync(
                 artistScores,
                 baseUrl,
-                limit: 24,
+                limit: DiscoveryRadarService.DefaultPoolLimit,
+                maxPerTag: DiscoveryRadarService.DefaultMaxPoolPerTag,
                 exclusions: radarExclusions,
                 nowUtc: nowUtc,
                 cancellationToken: ct);
@@ -742,10 +744,17 @@ public sealed class RecommendationService(
                     userId, radarResult.Reason);
             }
 
-            radarCandidates = radarResult.Candidates
-                .Select(c => c.Track)
-                .Where(CatalogPlaybackReference.HasPlayableYouTubeReference)
+            var playableRadar = radarResult.Candidates
+                .Where(c => CatalogPlaybackReference.HasPlayableYouTubeReference(c.Track))
                 .ToArray();
+
+            radarCandidates = playableRadar.Select(c => c.Track).ToArray();
+            if (playableRadar.Length > 0)
+            {
+                radarTagsByIdentity = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                foreach (var item in playableRadar)
+                    radarTagsByIdentity.TryAdd(BuildTrackIdentityKey(item.Track), item.SourceTag);
+            }
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
@@ -767,12 +776,14 @@ public sealed class RecommendationService(
                 albumScores,
                 excludedIdentityKeys: dailyIdentityKeys,
                 excludedMusicalKeys: dailyMusicalKeys,
-                maxPerArtist: 1,
-                maxPerAlbum: 1,
-                limit: 12,
+                maxPerArtist: DiscoveryRadarService.MaxPerArtist,
+                maxPerAlbum: DiscoveryRadarService.MaxPerAlbum,
+                limit: DiscoveryRadarService.DefaultLimit,
                 exposures: radarExposures,
                 nowUtc: nowUtc,
-                excludedBaseSongKeys: dailyBaseSongKeys)
+                excludedBaseSongKeys: dailyBaseSongKeys,
+                trackTagsByIdentity: radarTagsByIdentity,
+                maxPerTag: DiscoveryRadarService.MaxPerTag)
             : [];
 
         var albums = await BuildRecommendedAlbumsWithArtistFallbackAsync(
@@ -1593,7 +1604,9 @@ public sealed class RecommendationService(
         IReadOnlyDictionary<string, UserRecommendationExposure>? exposures = null,
         DateTime? nowUtc = null,
         IReadOnlySet<string>? excludedMusicalKeys = null,
-        IReadOnlySet<string>? excludedBaseSongKeys = null)
+        IReadOnlySet<string>? excludedBaseSongKeys = null,
+        IReadOnlyDictionary<string, string>? trackTagsByIdentity = null,
+        int? maxPerTag = null)
     {
         var effectiveNow = nowUtc ?? DateTime.UtcNow;
         var scored = new List<(YouTubeCatalogTrack Track, double FinalScore)>();
@@ -1662,7 +1675,9 @@ public sealed class RecommendationService(
             excludedBaseSongKeys: excludedBaseSongKeys,
             maxPerArtist: maxPerArtist,
             maxPerAlbum: maxPerAlbum,
-            limit: limit);
+            limit: limit,
+            trackTagsByIdentity: trackTagsByIdentity,
+            maxPerTag: maxPerTag);
     }
 
     private static List<YouTubeCatalogTrack> ApplyDiversitySelection(
@@ -1672,10 +1687,13 @@ public sealed class RecommendationService(
         IReadOnlySet<string>? excludedBaseSongKeys,
         int maxPerArtist,
         int maxPerAlbum,
-        int limit)
+        int limit,
+        IReadOnlyDictionary<string, string>? trackTagsByIdentity = null,
+        int? maxPerTag = null)
     {
         var artistCounts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
         var albumCounts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        var tagCounts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
         var selectedIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var selectedMusicalKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var selectedBaseSongKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -1715,9 +1733,22 @@ public sealed class RecommendationService(
                     continue;
             }
 
+            string? tagKey = null;
+            if (maxPerTag is > 0
+                && trackTagsByIdentity is not null
+                && trackTagsByIdentity.TryGetValue(identityKey, out var resolvedTag)
+                && !string.IsNullOrWhiteSpace(resolvedTag))
+            {
+                tagKey = resolvedTag.Trim().ToLowerInvariant();
+                if (tagCounts.GetValueOrDefault(tagKey) >= maxPerTag.Value)
+                    continue;
+            }
+
             artistCounts[artistKey] = artistCount + 1;
             if (albumKey is not null)
                 albumCounts[albumKey] = albumCounts.GetValueOrDefault(albumKey) + 1;
+            if (tagKey is not null)
+                tagCounts[tagKey] = tagCounts.GetValueOrDefault(tagKey) + 1;
 
             selected.Add(track);
             if (selected.Count >= limit)

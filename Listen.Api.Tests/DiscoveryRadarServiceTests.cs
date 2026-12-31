@@ -304,8 +304,8 @@ public sealed class DiscoveryRadarServiceTests
         var sig = DiscoveryRadarService.BuildTagSignature(["progressive metal"]);
         var okKey = DiscoveryRadarService.BuildSuccessCacheKey(sig, DiscoveryRadarService.GetTimeBucket(bucket1));
         var degKey = DiscoveryRadarService.BuildDegradedCacheKey(sig, DiscoveryRadarService.GetTimeBucket(bucket1));
-        Assert.StartsWith("discovery-radar:v1:ok:", okKey, StringComparison.Ordinal);
-        Assert.StartsWith("discovery-radar:v1:degraded:", degKey, StringComparison.Ordinal);
+        Assert.StartsWith("discovery-radar:v2:ok:", okKey, StringComparison.Ordinal);
+        Assert.StartsWith("discovery-radar:v2:degraded:", degKey, StringComparison.Ordinal);
         Assert.NotEqual(okKey, degKey);
     }
 
@@ -385,6 +385,88 @@ public sealed class DiscoveryRadarServiceTests
 
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
             service.DiscoverAsync(new Dictionary<string, double> { ["Opeth"] = 10.0 }, "https://example.com", cancellationToken: cts.Token));
+    }
+
+    [Fact]
+    public async Task DiscoverPoolAsync_ReturnsMoreThanSixteenCandidatesAllowsSameArtistAndIsolatesUserExclusions()
+    {
+        await using var db = CreateDb();
+        db.CatalogArtists.Add(MakeArtist("Seed Artist", SeedMbidA));
+        await db.SaveChangesAsync();
+
+        using var cache = new MemoryCache(new MemoryCacheOptions());
+        var mb = CreateMbResolver(_ => Json("""
+            {"tags":[
+                {"name":"tag-1","count":10},
+                {"name":"tag-2","count":9},
+                {"name":"tag-3","count":8},
+                {"name":"tag-4","count":7}
+            ]}
+            """), cache);
+        var selector = new DiscoveryRadarTagSelector(db, mb, NullLogger<DiscoveryRadarTagSelector>.Instance);
+
+        var metadataMap = new Dictionary<string, ListenBrainzRecordingMetadataDto>(StringComparer.OrdinalIgnoreCase);
+        var tracksMap = new Dictionary<string, YouTubeCatalogTrack>(StringComparer.OrdinalIgnoreCase);
+        var byTag = new Dictionary<string, List<ListenBrainzTagRadioCandidate>>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["tag-1"] = [],
+            ["tag-2"] = [],
+            ["tag-3"] = [],
+            ["tag-4"] = []
+        };
+
+        var seq = 1;
+        foreach (var tag in byTag.Keys.ToArray())
+        {
+            for (var i = 1; i <= 6; i++)
+            {
+                var mbid = Mbid(seq);
+                // Intentionally repeat "Shared Artist" / "Shared Album" on items 1 and 2 of tag-1.
+                var artist = tag == "tag-1" && i <= 2 ? "Shared Artist" : $"Artist {seq}";
+                var album = tag == "tag-1" && i <= 2 ? "Shared Album" : $"Album {seq}";
+                var title = $"Track {seq}";
+                var ytId = $"vid{seq:00000000}";
+                metadataMap[mbid] = Meta(artist, title, Mbid(1000 + seq));
+                tracksMap[$"{artist}::{title}"] = MakeTrack(ytId, artist, title, album);
+                byTag[tag].Add(new ListenBrainzTagRadioCandidate(mbid, 100 - i, 2, [tag], "OR"));
+                seq++;
+            }
+        }
+
+        var lb = new FakeListenBrainzClient(
+            (q, _) => Task.FromResult<IReadOnlyList<ListenBrainzTagRadioCandidate>>(byTag[q.Tags[0]]),
+            (mbids, _) => Task.FromResult<IReadOnlyDictionary<string, ListenBrainzRecordingMetadataDto>>(
+                mbids.Where(metadataMap.ContainsKey).ToDictionary(m => m, m => metadataMap[m], StringComparer.OrdinalIgnoreCase)));
+
+        var service = new DiscoveryRadarService(
+            selector,
+            lb,
+            new FakeCatalogLookup((a, t) => tracksMap.GetValueOrDefault($"{a}::{t}")),
+            cache,
+            NullLogger<DiscoveryRadarService>.Instance);
+
+        var now = new DateTimeOffset(2026, 12, 30, 12, 0, 0, TimeSpan.Zero);
+        var userAExclusions = new DiscoveryRadarExclusions(
+            IdentityKeys: new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "youtube:vid00000001" });
+
+        var poolA = await service.DiscoverPoolAsync(
+            new Dictionary<string, double> { ["Seed Artist"] = 10.0 },
+            "https://example.com",
+            exclusions: userAExclusions,
+            nowUtc: now);
+        var poolB = await service.DiscoverPoolAsync(
+            new Dictionary<string, double> { ["Seed Artist"] = 10.0 },
+            "https://example.com",
+            nowUtc: now);
+
+        Assert.False(poolA.CacheHit);
+        Assert.True(poolB.CacheHit);
+        Assert.Equal(23, poolA.Candidates.Count);
+        Assert.Equal(24, poolB.Candidates.Count);
+        Assert.DoesNotContain(poolA.Candidates, c => c.Track.ExternalId == "vid00000001");
+        Assert.Contains(poolB.Candidates, c => c.Track.ExternalId == "vid00000001");
+        Assert.All(poolB.Candidates.GroupBy(c => c.SourceTag), g => Assert.Equal(6, g.Count()));
+        Assert.Equal(2, poolB.Candidates.Count(c => c.Track.Artist == "Shared Artist"));
     }
 
     private static HttpResponseMessage Json(string content) => new(HttpStatusCode.OK)
