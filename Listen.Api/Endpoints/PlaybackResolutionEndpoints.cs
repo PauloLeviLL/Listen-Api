@@ -20,6 +20,24 @@ public static partial class PlaybackResolutionEndpoints
             .WithName("ResolvePlayback")
             .Produces<PlaybackResolutionDto>(StatusCodes.Status200OK);
 
+        group.MapPost("/resolve-alternatives", async (
+                PlaybackResolveAlternativesRequest request,
+                HttpContext http,
+                PlaybackAlternativeResolver resolver,
+                CancellationToken ct) =>
+            {
+                var validationError = PlaybackAlternativeResolver.ValidateRequest(request);
+                if (validationError is not null)
+                    return Results.BadRequest(new { message = validationError });
+
+                var baseUrl = $"{http.Request.Scheme}://{http.Request.Host}";
+                var response = await resolver.ResolveAsync(request, baseUrl, ct);
+                return Results.Ok(response);
+            })
+            .WithName("ResolvePlaybackAlternatives")
+            .Produces<PlaybackResolveAlternativesResponse>(StatusCodes.Status200OK)
+            .Produces(StatusCodes.Status400BadRequest);
+
         group.MapPost("/availability", CheckAvailability)
             .WithName("CheckTrackAvailability")
             .Produces<TrackAvailabilityDto>(StatusCodes.Status200OK);
@@ -124,7 +142,7 @@ public static partial class PlaybackResolutionEndpoints
         ));
     }
 
-    private static string? ExtractYouTubeVideoId(
+    internal static string? ExtractYouTubeVideoId(
         string provider,
         string externalId)
     {
@@ -210,6 +228,22 @@ public sealed record PlaybackResolveRequest(
     string? Album,
     double? DurationSeconds,
     string? StreamUrl
+);
+
+public sealed record PlaybackResolveAlternativesRequest(
+    string? Provider,
+    string? ExternalId,
+    string? Title,
+    string? Artist,
+    string? Album = null,
+    double? DurationSeconds = null,
+    IReadOnlyList<string>? VideoIdsAlreadyTried = null
+);
+
+public sealed record PlaybackResolveAlternativesResponse(
+    string Provider,
+    string ExternalId,
+    IReadOnlyList<PlaybackEmbedCandidateDto> EmbedCandidates
 );
 
 public sealed record PlaybackEmbedCandidateDto(

@@ -16,6 +16,7 @@ public sealed class PlaybackEmbedCandidateCache(IMemoryCache cache)
 
     private const string IdentityKeyPrefix = "yt:embed-alts:id:";
     private const string VideoKeyPrefix = "yt:embed-alts:vid:";
+    private readonly object _storeLock = new();
 
     internal sealed record CachedEmbedCandidate(
         string VideoId,
@@ -52,60 +53,138 @@ public sealed class PlaybackEmbedCandidateCache(IMemoryCache cache)
         if (indexed.Count < 2)
             return;
 
-        foreach (var group in indexed.GroupBy(
-            item => TrackRankingService.BuildSearchIdentity(item.Candidate.Track),
-            StringComparer.OrdinalIgnoreCase))
+        lock (_storeLock)
         {
-            if (string.IsNullOrWhiteSpace(group.Key))
-                continue;
-
-            var distinctOrdered = new List<(YouTubeSearchCandidate Candidate, int Order)>();
-            var seenVideoIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-
-            foreach (var item in group.OrderBy(i => i.Order).ThenBy(i => i.Candidate.Track.ExternalId, StringComparer.OrdinalIgnoreCase))
+            foreach (var group in indexed.GroupBy(
+                item => TrackRankingService.BuildSearchIdentity(item.Candidate.Track),
+                StringComparer.OrdinalIgnoreCase))
             {
-                var videoId = CatalogPlaybackReference.NormalizeExternalId(item.Candidate.Track.ExternalId);
-                if (seenVideoIds.Add(videoId))
-                    distinctOrdered.Add(item);
-            }
-
-            if (distinctOrdered.Count < 2)
-                continue;
-
-            var primary = distinctOrdered[0].Candidate.Track;
-            var validated = new List<CachedEmbedCandidate>
-            {
-                ToCachedCandidate(distinctOrdered[0].Candidate.Track, distinctOrdered[0].Order)
-            };
-
-            foreach (var item in distinctOrdered.Skip(1))
-            {
-                if (!AreCompatibleRecordings(
-                    primary.Title,
-                    primary.Artist,
-                    primary.DurationSeconds,
-                    item.Candidate.Track.Title,
-                    item.Candidate.Track.Artist,
-                    item.Candidate.Track.DurationSeconds))
-                {
+                if (string.IsNullOrWhiteSpace(group.Key))
                     continue;
+
+                var distinctOrdered = new List<(YouTubeSearchCandidate Candidate, int Order)>();
+                var seenVideoIds = new HashSet<string>(StringComparer.Ordinal);
+
+                foreach (var item in group.OrderBy(i => i.Order).ThenBy(i => i.Candidate.Track.ExternalId, StringComparer.Ordinal))
+                {
+                    var videoId = CatalogPlaybackReference.NormalizeExternalId(item.Candidate.Track.ExternalId);
+                    if (seenVideoIds.Add(videoId))
+                        distinctOrdered.Add(item);
                 }
 
-                validated.Add(ToCachedCandidate(item.Candidate.Track, item.Order));
-                if (validated.Count >= MaxAlternatives + 1)
-                    break;
-            }
+                if (distinctOrdered.Count < 2)
+                    continue;
 
-            if (validated.Count < 2)
-                continue;
+                var identityKey = group.Key;
+                cache.TryGetValue(IdentityKeyPrefix + identityKey, out CachedEmbedCandidateGroup? existingGroup);
 
-            var identityKey = group.Key;
-            var groupEntry = new CachedEmbedCandidateGroup(identityKey, validated);
-            cache.Set(IdentityKeyPrefix + identityKey, groupEntry, effectiveTtl);
+                var primary = distinctOrdered[0].Candidate.Track;
+                var validated = new List<CachedEmbedCandidate>();
+                var mergedSeenIds = new HashSet<string>(StringComparer.Ordinal);
 
-            foreach (var candidate in validated)
-            {
-                cache.Set(VideoKeyPrefix + candidate.VideoId.ToLowerInvariant(), identityKey, effectiveTtl);
+                // Keep existing compatible candidates first when the existing group is at least as rich,
+                // or merge compatible items from both groups without ever losing valid alternatives.
+                var anchorTitle = primary.Title;
+                var anchorArtist = primary.Artist;
+                var anchorDuration = primary.DurationSeconds;
+
+                if (existingGroup is { Candidates.Count: > 0 })
+                {
+                    var existingPrimary = existingGroup.Candidates[0];
+                    if (AreCompatibleRecordings(
+                        existingPrimary.Title,
+                        existingPrimary.Artist,
+                        existingPrimary.DurationSeconds,
+                        primary.Title,
+                        primary.Artist,
+                        primary.DurationSeconds))
+                    {
+                        if (existingGroup.Candidates.Count >= distinctOrdered.Count)
+                        {
+                            anchorTitle = existingPrimary.Title;
+                            anchorArtist = existingPrimary.Artist;
+                            anchorDuration = existingPrimary.DurationSeconds;
+                            foreach (var existing in existingGroup.Candidates)
+                            {
+                                if (mergedSeenIds.Add(existing.VideoId))
+                                    validated.Add(existing);
+                                if (validated.Count >= MaxAlternatives + 1)
+                                    break;
+                            }
+                        }
+                        else
+                        {
+                            foreach (var item in distinctOrdered)
+                            {
+                                var vid = CatalogPlaybackReference.NormalizeExternalId(item.Candidate.Track.ExternalId);
+                                if (!mergedSeenIds.Add(vid))
+                                    continue;
+                                if (validated.Count > 0 && !AreCompatibleRecordings(
+                                    anchorTitle, anchorArtist, anchorDuration,
+                                    item.Candidate.Track.Title, item.Candidate.Track.Artist, item.Candidate.Track.DurationSeconds))
+                                {
+                                    mergedSeenIds.Remove(vid);
+                                    continue;
+                                }
+                                validated.Add(ToCachedCandidate(item.Candidate.Track, validated.Count));
+                                if (validated.Count >= MaxAlternatives + 1)
+                                    break;
+                            }
+
+                            if (validated.Count < MaxAlternatives + 1)
+                            {
+                                foreach (var existing in existingGroup.Candidates)
+                                {
+                                    if (!AreCompatibleRecordings(
+                                        anchorTitle, anchorArtist, anchorDuration,
+                                        existing.Title, existing.Artist, existing.DurationSeconds))
+                                    {
+                                        continue;
+                                    }
+                                    if (mergedSeenIds.Add(existing.VideoId))
+                                        validated.Add(existing with { Order = validated.Count });
+                                    if (validated.Count >= MaxAlternatives + 1)
+                                        break;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                foreach (var item in distinctOrdered)
+                {
+                    if (validated.Count >= MaxAlternatives + 1)
+                        break;
+
+                    var vid = CatalogPlaybackReference.NormalizeExternalId(item.Candidate.Track.ExternalId);
+                    if (mergedSeenIds.Contains(vid))
+                        continue;
+
+                    if (validated.Count > 0 && !AreCompatibleRecordings(
+                        anchorTitle,
+                        anchorArtist,
+                        anchorDuration,
+                        item.Candidate.Track.Title,
+                        item.Candidate.Track.Artist,
+                        item.Candidate.Track.DurationSeconds))
+                    {
+                        continue;
+                    }
+
+                    mergedSeenIds.Add(vid);
+                    validated.Add(ToCachedCandidate(item.Candidate.Track, validated.Count));
+                }
+
+                if (validated.Count < 2)
+                    continue;
+
+                var groupEntry = new CachedEmbedCandidateGroup(identityKey, validated);
+                cache.Set(IdentityKeyPrefix + identityKey, groupEntry, effectiveTtl);
+
+                foreach (var candidate in validated)
+                {
+                    cache.Set(VideoKeyPrefix + candidate.VideoId, identityKey, effectiveTtl);
+                }
             }
         }
     }
@@ -133,7 +212,7 @@ public sealed class PlaybackEmbedCandidateCache(IMemoryCache cache)
         }
 
         if (group is null &&
-            cache.TryGetValue(VideoKeyPrefix + cleanPrimaryId.ToLowerInvariant(), out string? reverseIdentityKey) &&
+            cache.TryGetValue(VideoKeyPrefix + cleanPrimaryId, out string? reverseIdentityKey) &&
             !string.IsNullOrWhiteSpace(reverseIdentityKey))
         {
             cache.TryGetValue(IdentityKeyPrefix + reverseIdentityKey, out group);
@@ -144,25 +223,25 @@ public sealed class PlaybackEmbedCandidateCache(IMemoryCache cache)
 
         var targetDuration = durationSeconds is { } dur && dur > 0
             ? (int)Math.Round(dur)
-            : group.Candidates.FirstOrDefault(c => string.Equals(c.VideoId, cleanPrimaryId, StringComparison.OrdinalIgnoreCase))?.DurationSeconds
+            : group.Candidates.FirstOrDefault(c => string.Equals(c.VideoId, cleanPrimaryId, StringComparison.Ordinal))?.DurationSeconds
               ?? group.Candidates[0].DurationSeconds;
 
         var referenceTitle = !string.IsNullOrWhiteSpace(title)
             ? title.Trim()
-            : group.Candidates.FirstOrDefault(c => string.Equals(c.VideoId, cleanPrimaryId, StringComparison.OrdinalIgnoreCase))?.Title
+            : group.Candidates.FirstOrDefault(c => string.Equals(c.VideoId, cleanPrimaryId, StringComparison.Ordinal))?.Title
               ?? group.Candidates[0].Title;
 
         var referenceArtist = !string.IsNullOrWhiteSpace(artist)
             ? artist.Trim()
-            : group.Candidates.FirstOrDefault(c => string.Equals(c.VideoId, cleanPrimaryId, StringComparison.OrdinalIgnoreCase))?.Artist
+            : group.Candidates.FirstOrDefault(c => string.Equals(c.VideoId, cleanPrimaryId, StringComparison.Ordinal))?.Artist
               ?? group.Candidates[0].Artist;
 
         var alternatives = new List<PlaybackEmbedCandidateDto>();
-        var seenVideoIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { cleanPrimaryId };
+        var seenVideoIds = new HashSet<string>(StringComparer.Ordinal) { cleanPrimaryId };
 
         var ordered = group.Candidates
             .OrderBy(c => c.Order)
-            .ThenBy(c => c.VideoId, StringComparer.OrdinalIgnoreCase);
+            .ThenBy(c => c.VideoId, StringComparer.Ordinal);
 
         foreach (var candidate in ordered)
         {
