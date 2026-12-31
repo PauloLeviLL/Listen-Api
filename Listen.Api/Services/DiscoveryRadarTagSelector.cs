@@ -38,6 +38,19 @@ public sealed class DiscoveryRadarTagSelector(
     internal const int MaxCandidateArtistsForLocalLookup = 20;
     internal const int MaxTagsPerArtist = 8;
     internal const double SharedTagBonusPerAdditionalArtist = 0.35;
+    internal const double BroadTagWeightMultiplier = 0.65;
+
+    private static readonly HashSet<string> BroadGenericTags = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "rock",
+        "pop",
+        "metal",
+        "electronic",
+        "hip hop",
+        "indie",
+        "rap",
+        "jazz"
+    };
 
     private static readonly HashSet<string> IgnoredNonMusicalTags = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -160,7 +173,7 @@ public sealed class DiscoveryRadarTagSelector(
                 continue;
 
             var seenForArtist = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            var validRank = 0;
+            var artistTags = new List<string>(MaxTagsPerArtist);
             foreach (var rawTag in rawTags)
             {
                 var normalizedTag = NormalizeTag(rawTag);
@@ -169,8 +182,23 @@ public sealed class DiscoveryRadarTagSelector(
                 if (!seenForArtist.Add(normalizedTag))
                     continue;
 
+                artistTags.Add(normalizedTag);
+                if (artistTags.Count >= MaxTagsPerArtist)
+                    break;
+            }
+
+            if (artistTags.Count == 0)
+                continue;
+
+            var hasSpecificTag = artistTags.Any(t => !BroadGenericTags.Contains(t));
+            for (var validRank = 0; validRank < artistTags.Count; validRank++)
+            {
+                var normalizedTag = artistTags[validRank];
                 var rankWeight = 1.0 - Math.Min(validRank, MaxTagsPerArtist - 1) * 0.05;
-                var contribution = seed.AffinityScore * rankWeight;
+                var specificityWeight = hasSpecificTag && BroadGenericTags.Contains(normalizedTag)
+                    ? BroadTagWeightMultiplier
+                    : 1.0;
+                var contribution = seed.AffinityScore * rankWeight * specificityWeight;
                 if (tagAccumulators.TryGetValue(normalizedTag, out var acc))
                 {
                     acc.WeightedAffinity += contribution;
@@ -180,10 +208,6 @@ public sealed class DiscoveryRadarTagSelector(
                 {
                     tagAccumulators[normalizedTag] = new TagAccumulator(normalizedTag, contribution, 1);
                 }
-
-                validRank++;
-                if (validRank >= MaxTagsPerArtist)
-                    break;
             }
         }
 

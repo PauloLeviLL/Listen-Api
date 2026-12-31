@@ -235,6 +235,52 @@ public sealed class DiscoveryRadarTagSelectorTests
         Assert.Equal(result1.TagNames, result2.TagNames);
     }
 
+    [Fact]
+    public async Task SelectTagsAsync_DownWeightsBroadTagsWhenSpecificTagsExistWithoutPenalizingSubgenres()
+    {
+        await using var db = CreateDb();
+        db.CatalogArtists.Add(MakeArtist("Dream Theater", MbidA));
+        await db.SaveChangesAsync();
+
+        var resolver = CreateResolver(_ => Json("""
+            {"tags":[
+                {"name":"rock","count":10},
+                {"name":"progressive metal","count":9},
+                {"name":"metal","count":8}
+            ]}
+            """));
+        var selector = new DiscoveryRadarTagSelector(db, resolver, NullLogger<DiscoveryRadarTagSelector>.Instance);
+
+        var result = await selector.SelectTagsAsync(new Dictionary<string, double> { ["Dream Theater"] = 10.0 });
+
+        // "progressive metal" must NOT be penalized for containing "metal" (rank 1 -> 10 * 0.95 * 1.0 = 9.5).
+        // "rock" IS broad (rank 0 -> 10 * 1.0 * 0.65 = 6.5).
+        // "metal" IS broad (rank 2 -> 10 * 0.90 * 0.65 = 5.85).
+        Assert.Equal(["progressive metal", "rock", "metal"], result.TagNames);
+        Assert.Equal(9.5, result.Tags[0].Score, 6);
+        Assert.Equal(6.5, result.Tags[1].Score, 6);
+        Assert.Equal(5.85, result.Tags[2].Score, 6);
+    }
+
+    [Fact]
+    public async Task SelectTagsAsync_PreservesBroadTagsAtFullWeightWhenNoSpecificTagsExist()
+    {
+        await using var db = CreateDb();
+        db.CatalogArtists.Add(MakeArtist("Classic Band", MbidA));
+        await db.SaveChangesAsync();
+
+        var resolver = CreateResolver(_ => Json("""
+            {"tags":[{"name":"rock","count":10}]}
+            """));
+        var selector = new DiscoveryRadarTagSelector(db, resolver, NullLogger<DiscoveryRadarTagSelector>.Instance);
+
+        var result = await selector.SelectTagsAsync(new Dictionary<string, double> { ["Classic Band"] = 10.0 });
+
+        var single = Assert.Single(result.Tags);
+        Assert.Equal("rock", single.Tag);
+        Assert.Equal(10.0, single.Score, 6);
+    }
+
     private static HttpResponseMessage Json(string content) => new(HttpStatusCode.OK)
     {
         Content = new StringContent(content, Encoding.UTF8, "application/json")

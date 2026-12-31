@@ -32,6 +32,8 @@ public sealed class RecommendationService(
 
     private const int SignalAffinityLimit = 250;
     private const int PlaylistAffinityLimit = 120;
+    private const int LikedAlbumAffinityLimit = 100;
+    internal const double LikedAlbumScore = 4.5;
 
     private static readonly ConditionalWeakTable<IMemoryCache, ConcurrentDictionary<string, RecommendationFlightEntry>>
         SharedFlightsByCache = new();
@@ -396,6 +398,14 @@ public sealed class RecommendationService(
                 .ToList();
         }
 
+        var likedAlbums = await db.LikedAlbums
+            .AsNoTracking()
+            .Where(a => a.UserId == userId)
+            .OrderByDescending(a => a.CreatedAtUtc)
+            .ThenByDescending(a => a.Id)
+            .Take(LikedAlbumAffinityLimit)
+            .ToListAsync(ct);
+
         var sharedResult = await RunSingleFlightAsync(cacheKey, async sharedCt =>
         {
             if (cache.TryGetValue(cacheKey, out RecommendationsResponse? doubleChecked) && doubleChecked is not null)
@@ -410,6 +420,7 @@ public sealed class RecommendationService(
                 signals,
                 recentSearches,
                 playlistTracks,
+                likedAlbums,
                 requestTimer,
                 sharedCt);
         }, ct);
@@ -426,6 +437,7 @@ public sealed class RecommendationService(
         List<UserTrackSignal> signals,
         List<string> recentSearches,
         List<PlaylistTrack> playlistTracks,
+        List<LikedAlbum> likedAlbums,
         Stopwatch requestTimer,
         CancellationToken ct)
     {
@@ -445,7 +457,7 @@ public sealed class RecommendationService(
             trendingTask = Task.FromResult<IReadOnlyList<YouTubeCatalogTrack>>(Array.Empty<YouTubeCatalogTrack>());
         }
 
-        if (signals.Count == 0 && playlistTracks.Count == 0)
+        if (signals.Count == 0 && playlistTracks.Count == 0 && likedAlbums.Count == 0)
         {
             IReadOnlyList<YouTubeCatalogTrack> coldTrendingRaw;
             try
@@ -635,6 +647,8 @@ public sealed class RecommendationService(
                     trackAffinities[key] = existingPlaylistAffinity with { Track = preferredTrack };
             }
         }
+
+        ApplyLikedAlbumAffinities(likedAlbums, artistScores, albumScores);
 
         var topArtists = artistScores
             .OrderByDescending(kv => kv.Value)
@@ -2018,6 +2032,49 @@ public sealed class RecommendationService(
             track.Artist,
             track.DurationSeconds,
             rawQuery: string.Empty);
+
+    internal static void ApplyLikedAlbumAffinities(
+        IReadOnlyList<LikedAlbum> likedAlbums,
+        IDictionary<string, double> artistScores,
+        IDictionary<string, double> albumScores)
+    {
+        if (likedAlbums.Count == 0)
+            return;
+
+        var seenAlbumRefs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var seenAlbumKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        foreach (var album in likedAlbums)
+        {
+            var artist = album.Artist?.Trim() ?? string.Empty;
+            var title = album.Title?.Trim() ?? string.Empty;
+            var provider = album.Provider?.Trim().ToLowerInvariant() ?? string.Empty;
+            var externalId = album.ExternalId?.Trim() ?? string.Empty;
+
+            if (!string.IsNullOrWhiteSpace(provider) && !string.IsNullOrWhiteSpace(externalId))
+            {
+                if (!seenAlbumRefs.Add($"{provider}:{externalId}"))
+                    continue;
+            }
+
+            if (string.IsNullOrWhiteSpace(artist) || artist.Equals("Artista", StringComparison.OrdinalIgnoreCase))
+                continue;
+
+            if (!string.IsNullOrWhiteSpace(title) && !title.Equals("YouTube", StringComparison.OrdinalIgnoreCase))
+            {
+                var albumKey = $"{artist}::{title}";
+                if (!seenAlbumKeys.Add(albumKey))
+                    continue;
+
+                AddScore(albumScores, albumKey, LikedAlbumScore);
+                AddScore(artistScores, artist, LikedAlbumScore * 0.75);
+            }
+            else
+            {
+                AddScore(artistScores, artist, LikedAlbumScore * 0.75);
+            }
+        }
+    }
 
     private static void AddScore(IDictionary<string, double> map, string key, double delta)
     {
