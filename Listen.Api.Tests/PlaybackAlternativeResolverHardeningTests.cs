@@ -113,12 +113,12 @@ public class PlaybackAlternativeResolverHardeningTests
     }
 
     [Fact]
-    public async Task SingleFlight_AllCallersCancelled_InternalTimeoutCleansUpEntry()
+    public async Task SingleFlight_LastCallerCancelled_CancelsSharedOperationAndCleansUpEntry()
     {
         using var memory = new MemoryCache(new MemoryCacheOptions());
         var cache = new PlaybackEmbedCandidateCache(memory);
         var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var sharedTimedOut = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var sharedCancelled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var calls = 0;
 
         var resolver = new PlaybackAlternativeResolver(
@@ -134,7 +134,7 @@ public class PlaybackAlternativeResolverHardeningTests
                     }
                     catch (OperationCanceledException)
                     {
-                        sharedTimedOut.TrySetResult();
+                        sharedCancelled.TrySetResult();
                         throw;
                     }
                 }
@@ -150,8 +150,8 @@ public class PlaybackAlternativeResolverHardeningTests
         ctsA.Cancel();
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => taskA);
 
-        // Shared search completes via its own timeout and releases the slot
-        await sharedTimedOut.Task;
+        // Last participant left: abandonment cancellation stops the shared operation and releases the slot.
+        await sharedCancelled.Task.WaitAsync(TimeSpan.FromSeconds(2));
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => inFlight!);
         var subsequent = await resolver.ResolveAsync(Request(), "https://api.test");
         Assert.Equal(2, calls);

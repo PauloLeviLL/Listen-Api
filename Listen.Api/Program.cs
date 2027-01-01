@@ -31,7 +31,17 @@ builder.Services.AddTransient<YouTubeRateLimitCircuitHandler>();
 
 builder.Services.AddMemoryCache();
 builder.Services.AddSingleton<PlaybackEmbedCandidateCache>();
+builder.Services.AddSingleton<YouTubeDataApiSearchClient>();
 builder.Services.AddSingleton<PlaybackAlternativeResolver>();
+builder.Services.AddHttpClient("YouTubeDataApi", client =>
+{
+    // Aligned with the Data API phase budget (half of PlaybackAlternativeResolver.DefaultSearchTimeout)
+    // so an HttpClient timeout leaves the remaining half of the shared budget for the fallback.
+    client.Timeout = YouTubeDataApiSearchClient.DefaultHttpTimeout;
+    client.DefaultRequestHeaders.UserAgent.ParseAdd("ListenApi/1.0");
+    client.DefaultRequestHeaders.Accept.ParseAdd("application/json");
+}).ConfigurePrimaryHttpMessageHandler(CreatePooledHandler)
+    .AddHttpMessageHandler<ExternalHttpMetricsHandler>();
 
 static SocketsHttpHandler CreatePooledHandler() => new()
 {

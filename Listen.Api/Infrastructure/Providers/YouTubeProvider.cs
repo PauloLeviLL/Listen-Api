@@ -117,7 +117,8 @@ public sealed partial class YouTubeProvider : IDisposable, Listen.Api.Services.I
         int DeduplicatedCandidates,
         bool IsPartial = false,
         bool IsRateLimited = false,
-        bool IsTerminalFailure = false);
+        bool IsTerminalFailure = false,
+        IReadOnlyList<YouTubeSearchCandidate>? AllFilteredCandidates = null);
 
     internal sealed record SearchBatchConsumption(int ItemsConsumed, bool IsPartial, bool IsRateLimited, bool IsTerminalFailure = false);
     private sealed record PlaylistTracklistResolution(AlbumTracklistResponse Response, bool IsPartial);
@@ -906,6 +907,24 @@ public sealed partial class YouTubeProvider : IDisposable, Listen.Api.Services.I
         return (await SearchDetailedResultAsync(query, baseUrl, limit, officialOnly, ct)).Candidates;
     }
 
+    internal async Task<IReadOnlyList<YouTubeSearchCandidate>> SearchEmbedAlternativesAsync(
+        string query,
+        string? expectedArtist,
+        string baseUrl,
+        int limit = 18,
+        CancellationToken ct = default)
+    {
+        var result = await SearchDetailedResultAsync(
+            query,
+            baseUrl,
+            limit,
+            officialOnly: true,
+            ct,
+            expectedArtist: expectedArtist,
+            operation: "youtube_embed_alternative_search");
+        return result.AllFilteredCandidates ?? result.Candidates;
+    }
+
     public async Task<IReadOnlyList<YouTubeSearchCandidate>> SearchTrackMetadataAsync(
         string query,
         int limit = 18,
@@ -1247,7 +1266,8 @@ public sealed partial class YouTubeProvider : IDisposable, Listen.Api.Services.I
                 .ToList();
             var candidates = TakeRankedCandidates(distinctCandidates, limit);
             var detailed = new DetailedCandidateSearchResult(candidates, rawResultCount, filtered.Count,
-                Math.Max(0, filtered.Count - distinctCandidates.Count), consumption.IsPartial, consumption.IsRateLimited, consumption.IsTerminalFailure);
+                Math.Max(0, filtered.Count - distinctCandidates.Count), consumption.IsPartial, consumption.IsRateLimited, consumption.IsTerminalFailure,
+                AllFilteredCandidates: filtered);
 
             if (consumption.IsPartial)
             {

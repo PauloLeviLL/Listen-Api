@@ -1,3 +1,4 @@
+using System.Text.RegularExpressions;
 using Listen.Api.Endpoints;
 using Listen.Api.Infrastructure.Providers;
 using Microsoft.Extensions.Caching.Memory;
@@ -9,7 +10,7 @@ namespace Listen.Api.Services;
 /// Uses the existing <see cref="IMemoryCache"/> instance so search ingestion and
 /// <c>/api/playback/resolve</c> always read and write the exact same backing store.
 /// </summary>
-public sealed class PlaybackEmbedCandidateCache(IMemoryCache cache)
+public sealed partial class PlaybackEmbedCandidateCache(IMemoryCache cache)
 {
     public const int MaxAlternatives = 4;
     public static readonly TimeSpan DefaultTtl = TimeSpan.FromMinutes(20);
@@ -56,7 +57,7 @@ public sealed class PlaybackEmbedCandidateCache(IMemoryCache cache)
         lock (_storeLock)
         {
             foreach (var group in indexed.GroupBy(
-                item => TrackRankingService.BuildSearchIdentity(item.Candidate.Track),
+                item => BuildIdentityKey(item.Candidate.Track.Artist, item.Candidate.Track.Title),
                 StringComparer.OrdinalIgnoreCase))
             {
                 if (string.IsNullOrWhiteSpace(group.Key))
@@ -277,48 +278,97 @@ public sealed class PlaybackEmbedCandidateCache(IMemoryCache cache)
         int referenceDurationSeconds,
         string candidateTitle,
         string candidateArtist,
-        int candidateDurationSeconds)
+        int candidateDurationSeconds,
+        bool allowStudioOriginalForRemasterReference = false) =>
+        ExplainIncompatibility(
+            referenceTitle,
+            referenceArtist,
+            referenceDurationSeconds,
+            candidateTitle,
+            candidateArtist,
+            candidateDurationSeconds,
+            allowStudioOriginalForRemasterReference) is null;
+
+    internal static string? ExplainIncompatibility(
+        string referenceTitle,
+        string referenceArtist,
+        int referenceDurationSeconds,
+        string candidateTitle,
+        string candidateArtist,
+        int candidateDurationSeconds,
+        bool allowStudioOriginalForRemasterReference = false)
     {
         if (string.IsNullOrWhiteSpace(referenceTitle) || string.IsNullOrWhiteSpace(referenceArtist) ||
             string.IsNullOrWhiteSpace(candidateTitle) || string.IsNullOrWhiteSpace(candidateArtist))
         {
-            return false;
+            return "empty_metadata";
         }
 
         if (TrackRankingService.ContainsRejectedKeyword(candidateTitle, candidateArtist))
-            return false;
+            return "rejected_keyword";
 
         if (!string.Equals(
             BuildIdentityKey(referenceArtist, referenceTitle),
             BuildIdentityKey(candidateArtist, candidateTitle),
             StringComparison.OrdinalIgnoreCase))
         {
-            return false;
+            return "incompatible_identity";
         }
 
-        if (!YouTubeProvider.VersionsMatchForAlbum(candidateTitle, referenceTitle))
-            return false;
+        var versionsMatch = YouTubeProvider.VersionsMatchForAlbum(candidateTitle, referenceTitle);
+        if (!versionsMatch && allowStudioOriginalForRemasterReference && HasRemasterMarker(referenceTitle) && !HasRemasterMarker(candidateTitle))
+        {
+            var baseReferenceTitle = StripRemasterAndPresentationLabels(referenceTitle);
+            versionsMatch = !string.IsNullOrWhiteSpace(baseReferenceTitle) &&
+                            YouTubeProvider.VersionsMatchForAlbum(candidateTitle, baseReferenceTitle);
+        }
+
+        if (!versionsMatch)
+            return "incompatible_version";
 
         if (referenceDurationSeconds > 0 && candidateDurationSeconds > 0)
         {
             var tolerance = Math.Max(15, (int)Math.Ceiling(referenceDurationSeconds * 0.08));
             if (Math.Abs(candidateDurationSeconds - referenceDurationSeconds) > tolerance)
-                return false;
+                return "incompatible_duration";
         }
 
-        return true;
+        return null;
     }
 
     internal static string BuildIdentityKey(string artist, string title) =>
         TrackRankingService.BuildSearchIdentity(new YouTubeCatalogTrack(
             Provider: CatalogPlaybackReference.YouTubeProviderName,
             ExternalId: string.Empty,
-            Title: title,
+            Title: StripRemasterAndPresentationLabels(title),
             Artist: artist,
             Album: string.Empty,
             DurationSeconds: 0,
             ArtworkUrl: string.Empty,
             StreamUrl: string.Empty));
+
+    internal static string StripPresentationLabels(string? title)
+    {
+        if (string.IsNullOrWhiteSpace(title))
+            return string.Empty;
+
+        var cleaned = PresentationLabelRegex().Replace(title, " ");
+        return MultiWhitespaceRegex().Replace(cleaned, " ").Trim();
+    }
+
+    internal static string StripRemasterAndPresentationLabels(string? title)
+    {
+        if (string.IsNullOrWhiteSpace(title))
+            return string.Empty;
+
+        var withoutPresentation = StripPresentationLabels(title);
+        var withoutBracketedRemaster = BracketedRemasterRegex().Replace(withoutPresentation, " ");
+        var withoutInlineRemaster = InlineRemasterRegex().Replace(withoutBracketedRemaster, " ");
+        return MultiWhitespaceRegex().Replace(withoutInlineRemaster, " ").Trim(' ', '-', '–', '—');
+    }
+
+    internal static bool HasRemasterMarker(string? title) =>
+        !string.IsNullOrWhiteSpace(title) && InlineRemasterRegex().IsMatch(title);
 
     private static CachedEmbedCandidate ToCachedCandidate(YouTubeCatalogTrack track, int order) =>
         new(
@@ -327,4 +377,16 @@ public sealed class PlaybackEmbedCandidateCache(IMemoryCache cache)
             Artist: track.Artist,
             DurationSeconds: track.DurationSeconds,
             Order: order);
+
+    [GeneratedRegex(@"[\(\[]\s*(?:official\s*(?:music\s*video|video|audio|visualizer)|áudio\s*oficial|audio\s*oficial|clipe\s*oficial|v[ií]deo\s*oficial|hd|hq|4k|visualizer|audio|album\s*version)\s*[\)\]]", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex PresentationLabelRegex();
+
+    [GeneratedRegex(@"[\(\[]\s*(?:(?:19|20)\d{2}\s+)?remaster(?:ed)?(?:\s+(?:19|20)\d{2})?\s*[\)\]]", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex BracketedRemasterRegex();
+
+    [GeneratedRegex(@"\b(?:(?:19|20)\d{2}\s+)?remaster(?:ed)?(?:\s+(?:19|20)\d{2})?\b", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex InlineRemasterRegex();
+
+    [GeneratedRegex(@"\s{2,}")]
+    private static partial Regex MultiWhitespaceRegex();
 }
